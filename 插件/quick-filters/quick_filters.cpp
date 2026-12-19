@@ -4,16 +4,17 @@
  *
  * 做什么:
  *   侧栏一组条件, 点一下就加进/拿出当前搜索 (宿主 hosted.toggle 落地, 一颗胶囊内 `|` = 或,
- *   再点同一个 = 取消)。**这一组是用户自己的一份清单**: 首次运行铺九条常用的 (今天改过 / 最近7天 /
- *   本月改过 / 大于100MB / 大于1GB / 隐藏项 / 只读项 / 图片 / 视频), 之后随他改 —— 右键任意一条
+ *   再点同一个 = 取消)。**这一组是用户自己的一份清单**: 首次运行铺十三条常用的 (今天改过 / 昨天改过 /
+ *   最近7天 / 本月改过 / 空文件 / 小于 10MB / 小于 100MB / 大于100MB / 大于1GB / 隐藏项 / 只读项 /
+ *   图片 / 视频), 之后随他改 —— 右键任意一条
  *   = 重命名 / 上移 / 下移 / 移除; 在搜索框任意一颗胶囊上右键 = "添加到快捷条件"
  *   (BuildMenu kind="tag") 钉一条新的进来; 也可以**按住胶囊拖出搜索框丢到这一组上**, 或从外部
  *   选中一段文字直接拖进来 (OnDrop, 2026-10-28)。整份清单存在本插件自己目录里 (不写宿主配置、不联网)。
  *
- *   九条预置的值取自宿主那几档预设清单里的**同一批规范字面量** (XJS_TIME_OPTS / XJS_SIZE_OPTS /
- *   XJS_ATTR_OPTS / XJS_EXT_OPTS 的数据串), 所以与手打 @修改时间:今天 产出完全一样的东西。
+ *   预置的值取自宿主能读懂的**规范字面量** (时间/大小/属性/扩展名各档同一口径), 所以与手打
+ *   @修改时间:今天 / @大小:<100MB 产出完全一样的东西。
  *   预置只是"第一次运行铺出来的条目", 不是另一类条目: 铺完就和钉进来的一条一样可改可删,
- *   改过/删过之后也没有"恢复默认"会把它冲回来。
+ *   改过/删过之后也没有"恢复默认"会把它冲回来 (1.3.0 的九条原样旧清单升级时按新预置换一次)。
  *
  * 一条怎么落回搜索 (两条路, 先试前者):
  *   ① hosted.toggle(档, 值) —— 能并进那一档的 (时间/大小/属性/评分/分类/扩展名/路径…) 全走这条,
@@ -23,7 +24,7 @@
  *      链上已经有这一颗 = 只提示不重复挂 (宿主没有"插件摘掉某一颗"的口子, 摘它请用胶囊上的 ×;
  *      拿重拼整条链去冒充"取消" = 改用户搜索框里别的东西, 不做)。
  *
- * 字段闸门: 条目自带"依赖字段" (只有九条预置有, 用户钉的没有) —— 修改时间/大小/属性 依赖索引可选
+ * 字段闸门: 条目自带"依赖字段" (只有预置条目带, 用户钉的没有) —— 修改时间/大小/属性 依赖索引可选
  *   字段, 字段没开时那几条不推 (推了点也点不成, 比看不见更烦), 详情页说清去哪开。
  *   用户自己钉的那条不过这道闸: 那是他的条目, 不该在这里替他藏掉。
  *
@@ -152,10 +153,27 @@ static const wchar_t* const QF_STORE_KEY = L"快捷条件";
 static QfCond g_pending;
 static bool   g_pendingOk = false;
 
-/* 首次运行铺的九条: 值 = 宿主预设同一批数据串 (与手打 @修改时间:今天 产出完全一样的东西) */
+/* 首次运行铺的十三条: 值 = 宿主规范字面量 (与手打 @修改时间:今天 / @大小:<100MB 产出完全一样的东西) */
 struct QfSeed { const wchar_t* dim; const wchar_t* field; const wchar_t* value;
                 const wchar_t* title; const wchar_t* icon; const wchar_t* color; };
 static const QfSeed QF_SEEDS[] = {
+    { L"修改时间", L"修改时间", L"今天",     L"今天改过",     L"🕐", L"#42a5f5" },
+    { L"修改时间", L"修改时间", L"昨天",     L"昨天改过",     L"🕐", L"#42a5f5" },
+    { L"修改时间", L"修改时间", L"最近7天",  L"最近7天",      L"🕐", L"#42a5f5" },
+    { L"修改时间", L"修改时间", L"本月",     L"本月改过",     L"🕐", L"#42a5f5" },
+    { L"大小",     L"文件大小", L"空文件",   L"空文件",       L"📦", L"#e8a33d" },
+    { L"大小",     L"文件大小", L"<10MB",    L"小于 10MB",    L"📦", L"#e8a33d" },
+    { L"大小",     L"文件大小", L"<100MB",   L"小于 100MB",   L"📦", L"#e8a33d" },
+    { L"大小",     L"文件大小", L">100MB",   L"大于 100MB",   L"📦", L"#e8a33d" },
+    { L"大小",     L"文件大小", L">1GB",     L"大于 1GB",     L"📦", L"#e8a33d" },
+    { L"属性",     L"文件属性", L"隐藏",     L"隐藏项",       L"👁", L"#a855f7" },
+    { L"属性",     L"文件属性", L"只读",     L"只读项",       L"🔒", L"#a855f7" },
+    { L"扩展名",   NULL,        L"图片",     L"图片",         L"🖼", L"#9acd32" },
+    { L"扩展名",   NULL,        L"视频",     L"视频",         L"🎬", L"#e5484d" },
+};
+static const int QF_SEED_N = (int)(sizeof(QF_SEEDS) / sizeof(QF_SEEDS[0]));
+/* 1.3.0 及以前铺的旧九条: 只用于升级时认出"用户没动过的旧默认清单"，原样换一次新预置 */
+static const QfSeed QF_SEEDS_V1[] = {
     { L"修改时间", L"修改时间", L"今天",     L"今天改过",   L"🕐", L"#42a5f5" },
     { L"修改时间", L"修改时间", L"最近7天",  L"最近7天",    L"🕐", L"#42a5f5" },
     { L"修改时间", L"修改时间", L"本月",     L"本月改过",   L"🕐", L"#42a5f5" },
@@ -166,7 +184,7 @@ static const QfSeed QF_SEEDS[] = {
     { L"扩展名",   NULL,        L"图片",     L"图片",       L"🖼", L"#9acd32" },
     { L"扩展名",   NULL,        L"视频",     L"视频",       L"🎬", L"#e5484d" },
 };
-static const int QF_SEED_N = (int)(sizeof(QF_SEEDS) / sizeof(QF_SEEDS[0]));
+static const int QF_SEED_V1_N = (int)(sizeof(QF_SEEDS_V1) / sizeof(QF_SEEDS_V1[0]));
 
 static int QfIndexOfUid(long long uid) {
     for (int i = 0; i < (int)g_conds.size(); i++) if (g_conds[i].uid == uid) return i;
@@ -303,11 +321,24 @@ static void QfFixUid(QfCond* u) {
     else if (u->uid >= g_nextUid) g_nextUid = u->uid + 1;
 }
 
-/* 存储形状 = {"条目":[..]}。首次运行 (还没有这一键) = 铺九条预置并落盘; 存着空清单 = 他全删了,
+/* 存的正好是 1.3.0 的九条默认清单且一条没改过 = 升级时换成新预置；改过/删过/加过的都不动 */
+static bool QfIsUntouchedV1() {
+    if ((int)g_conds.size() != QF_SEED_V1_N) return false;
+    for (int i = 0; i < QF_SEED_V1_N; i++) {
+        const QfSeed& s = QF_SEEDS_V1[i];
+        const QfCond& u = g_conds[(size_t)i];
+        if (u.dim != s.dim || u.value != s.value || u.title != s.title ||
+            u.field != (s.field ? s.field : L""))
+            return false;
+    }
+    return true;
+}
+
+/* 存储形状 = {"条目":[..]}。首次运行 (还没有这一键) = 铺预置并落盘; 存着空清单 = 他全删了,
    照旧留空 (默认值只在"从没有过"时给, 不许把用户的选择覆盖回去)。坏档 = 保持空, 不替他猜也不动文件。
-   **顶层是裸数组 = 1.1 及以前的旧档**: 那时九条预置不在存储里 (它们不可改), 数组里只有他钉的几条
+   **顶层是裸数组 = 1.1 及以前的旧档**: 那时预置不在存储里 (它们不可改), 数组里只有他钉的几条
    → 整份按旧形状迁移: 先铺预置再接上他钉的 (判重吞掉重复), 迁移后第一次保存就换成新形状。
-   不这么分 = 旧档里的空数组会被当成"他把九条都删了", 升级后侧栏整组消失 */
+   不这么分 = 旧档里的空数组会被当成"他把预置都删了", 升级后侧栏整组消失 */
 static void QfLoad() {
     g_conds.clear();
     g_nextUid = 1;
@@ -337,7 +368,11 @@ static void QfLoad() {
         QfFixUid(&u);
         g_conds.push_back(u);
     }
-    if (legacy) QfSave();
+    if (legacy || QfIsUntouchedV1()) {
+        if (!legacy) { g_conds.clear(); g_nextUid = 1; }
+        if (!legacy) QfSeedDefaults();
+        QfSave();
+    }
 }
 
 /* ==================== 侧栏推送 ==================== */

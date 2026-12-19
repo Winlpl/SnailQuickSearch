@@ -126,12 +126,17 @@ void PluginHost::Startup(XjsWindowToken mainWindow) {
         } else {
             e->manifestOk = true;
         }
-        /* 启用表：mcp-service / 空间地图默认开，其余默认关；Qt 还没有侧栏/菜单/商城等
-           全部消费面，批量全开会把未移植能力变成“加载成功但没有任何入口”的假象。 */
+        /* 启用表：mcp-service / 空间地图 / SQL 生成器 / 批量重命名 + 默认侧栏的四个分组来源
+           （常用位置 / 磁盘卷 / 文件类型 / 快捷条件）默认开，其余默认关；侧栏没展开时这些分组
+           不占界面，展开即得默认布局。 */
         bool enabled = (e->id == QLatin1String("mcp-service") ||
                         e->id == QLatin1String("space-map") ||
                         e->id == QLatin1String("sql-generator") ||
-                        e->id == QLatin1String("batch-rename"));
+                        e->id == QLatin1String("batch-rename") ||
+                        e->id == QLatin1String("common-places") ||
+                        e->id == QLatin1String("volumes") ||
+                        e->id == QLatin1String("type-stats") ||
+                        e->id == QLatin1String("quick-filters"));
         if (enabledTable.contains(e->id)) enabled = enabledTable.value(e->id).toBool(enabled);
         e->enabled = enabled && e->manifestOk;
         Runtime().Entries().push_back(e);
