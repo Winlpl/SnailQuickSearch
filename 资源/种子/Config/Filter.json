@@ -1,0 +1,60 @@
+[
+  {
+    "名称": "全部",
+    "类型": 0,
+    "图标": "内置:全部"
+  },
+  {
+    "名称": "文件夹",
+    "类型": 255,
+    "图标": "内置:文件夹"
+  },
+  {
+    "名称": "快捷方式",
+    "类型": 100,
+    "后缀": "LNK",
+    "图标": "内置:LNK"
+  },
+  {
+    "名称": "程序",
+    "类型": 99,
+    "后缀": "EXE,BAT,MSI",
+    "图标": "内置:EXE"
+  },
+  {
+    "名称": "音频",
+    "类型": 98,
+    "后缀": "AAC,APE,CDA,CUE,FLAC,M4A,MP3,NCM,OGG,WAV,WMA",
+    "图标": "内置:MP3"
+  },
+  {
+    "名称": "视频",
+    "类型": 97,
+    "后缀": "AVI,MP4,MOV,WMV,FLV,MKV,RMVB,3GP,ASF,M4V,VOB,M2TS,WEBM,F4V,M4P,MPEG,MPG,DIVX,XVID,M2T,M2V,MTS,MPV,OGV,RM,QT,H3D,NSV",
+    "图标": "内置:MP4"
+  },
+  {
+    "名称": "图片",
+    "类型": 96,
+    "后缀": "BMP,GIF,JPG,JPEG,PNG,ICO,TIFF,PSD,SVG,WEBP,PCX,TGA,EXIF,FPX,CDR,PCD,DXF,UFO,EPS,AI,HDRI,RAW,WMF,FLIC,EMF",
+    "图标": "内置:PNG"
+  },
+  {
+    "名称": "文档",
+    "类型": 80,
+    "后缀": "txt,html,cpp,ini,xml,csc,md,markdown,ts,tsx",
+    "图标": "内置:TXT"
+  },
+  {
+    "名称": "办公",
+    "类型": 79,
+    "后缀": "doc,csv,pdf,pptx,ppt,docx,doc,xlsx,xls,et,ett,xlt,xlsm,dbf,prn",
+    "图标": "内置:DOCX"
+  },
+  {
+    "名称": "压缩包",
+    "类型": 60,
+    "后缀": "RAR,ZIP,ZIPX,7Z,ISO,IMG,ISZ,CAB,ARJ,ACE,ALZ,UUE,TAR,GZ,GZIP,TGZ,TPZ,BZIP2,BZ2,BZ,TBZ,XPI,WIM,SWM,XAR,DEB,DMG,HFS,CPIO,LZMA,LZMA86,SPLIT,001",
+    "图标": "内置:ZIP"
+  }
+]

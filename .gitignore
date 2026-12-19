@@ -1,0 +1,46 @@
+# 构建产物
+build/
+build-*/
+.doc-build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Testing/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.res
+*.exe
+*.dll
+*.lib
+*.a
+*.so
+*.dylib
+*.app
+*.dmg
+*.msi
+*.log
+
+
+# IDE / 系统杂项
+.vs/
+.vscode/
+.idea/
+*.user
+*.user.*
+.DS_Store
+Thumbs.db
+
+# 本地参考目录（不入库）
+/参考源码/
+
+# 文档（本地使用，不入库）
+/文档/
+
+# 临时文件
+.screenshots/
+*.tmp
+*.bak

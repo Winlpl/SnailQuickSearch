@@ -1,0 +1,49 @@
+{
+  "URL协议启用": false,
+  "插件": [
+    {
+      "标识": "ai-assistant",
+      "启用": true
+    },
+    {
+      "标识": "space-map",
+      "启用": true
+    },
+    {
+      "标识": "sql-generator",
+      "启用": true
+    },
+    {
+      "标识": "open-folders",
+      "启用": true
+    },
+    {
+      "标识": "common-places",
+      "启用": true
+    },
+    {
+      "标识": "volumes",
+      "启用": true
+    },
+    {
+      "标识": "type-stats",
+      "启用": true
+    },
+    {
+      "标识": "top-folders",
+      "启用": false
+    },
+    {
+      "标识": "quick-filters",
+      "启用": false
+    },
+    {
+      "标识": "saved-searches",
+      "启用": false
+    },
+    {
+      "标识": "ratings",
+      "启用": false
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+#pragma code_page(65001)
+/* 由 CMakeLists.txt 的 project(VERSION) 配置生成；不要在本文件另写版本号。 */
+#include <winres.h>
+#include <verrsrc.h>
+
+/* 应用图标必须编进 exe：任务栏/资源管理器/固定到开始菜单读的是 PE 图标资源，
+   不能只依赖运行期 QApplication::setWindowIcon 的旁置 ico。 */
+101 ICON "@XJS_APP_ICON@"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,@PROJECT_VERSION_TWEAK@
+ PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,@PROJECT_VERSION_TWEAK@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "龙鹏林(小蜗牛)"
+            VALUE "FileDescription",  "蜗牛快搜 - 全盘文件搜索"
+            VALUE "FileVersion",      "@PROJECT_VERSION@"
+            VALUE "InternalName",     "SnailQuickSearch"
+            VALUE "LegalCopyright",   "Copyright © 2026 龙鹏林(小蜗牛) 保留所有权利"
+            VALUE "LegalTrademarks",  "蜗牛快搜"
+            VALUE "OriginalFilename", "snailqt.exe"
+            VALUE "ProductName",      "蜗牛快搜"
+            VALUE "ProductVersion",   "@PROJECT_VERSION@"
+            VALUE "Comments",         "纯本地全盘索引, 秒级定位文件; 支持插件扩展与 snailsearch:// 协议调用"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

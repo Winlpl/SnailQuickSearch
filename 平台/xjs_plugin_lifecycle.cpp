@@ -1,0 +1,420 @@
+/*
+ * xjs_plugin_lifecycle.cpp — 插件生命周期：清单扫描、加载/卸载、ABI 校验、启用表
+ *
+ * 边界：本文件只管“插件怎么进来、怎么出去”，不接插件命令/菜单/事件。
+ * 所有进程级状态仍归 PluginRuntime；PluginHost 只是 facade。
+ */
+#include "xjs_plugin_runtime.h"
+#include "xjs_path.h"
+#include "xjs_plugin_window_port.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLibrary>
+#include <QDebug>
+#include <QSharedPointer>
+
+#include "xjs_app.h"
+
+namespace xjs {
+
+namespace {
+
+/* 插件退出前把本插件的 modes.add 运行时模式一起收走：会话级条目只活在 customModes，
+   先从列表摘掉，再清各窗胶囊并按当前输入重搜，避免插件禁用后留下失效来源（参照
+   XjsPluginApiPruneOwners → XjsHostedPurgeMode）。 */
+void PurgeRuntimeModes(const QString& pluginId) {
+    const QString prefix = QStringLiteral("p:%1:").arg(pluginId);
+    QVector<QString> ids;
+    auto& list = App::Get().customModes;
+    for (int i = list.size() - 1; i >= 0; --i) {
+        if (!list[i].id.startsWith(prefix)) continue;
+        ids.prepend(list[i].id);
+        list.removeAt(i);
+    }
+    if (IPluginWindowPort* port = Port())
+        for (const QString& id : ids) port->PurgeModeTags(id);
+}
+
+} // namespace
+
+void PluginHost::Startup(XjsWindowToken mainWindow) {
+    if (Runtime().Started()) return;
+    Runtime().SetMainToken(mainWindow);
+    if (!HasMainWindow()) {
+        qWarning() << "插件宿主启动失败：首窗令牌无效";
+        return;
+    }
+    Runtime().BuildHostTable();
+    Runtime().SetEnabledPath(XjsPathJoin(DataDir(), QStringLiteral("plugins.json")));
+
+    const QDir pluginsDir(XjsPathJoin(QCoreApplication::applicationDirPath(), QStringLiteral("plugins")));
+    const QJsonObject enabledTable = ReadJsonObject(Runtime().EnabledPath())
+                                          .value(QStringLiteral("启用")).toObject();
+
+    const QFileInfoList dirs = pluginsDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    for (const QFileInfo& di : dirs) {
+        const QString manifestPath = XjsPathJoin(di.absoluteFilePath(), QStringLiteral("manifest.json"));
+        if (!QFileInfo::exists(manifestPath)) continue;
+        QSharedPointer<PluginEntry> e(new PluginEntry);
+        e->dir = di.absoluteFilePath();
+        e->id = di.fileName();
+        e->dataDir = XjsPathJoin(e->dir, QStringLiteral("data"));
+        e->manifest = ReadJsonObject(manifestPath);
+        e->name = e->manifest.value(QStringLiteral("名称")).toString(e->id);
+        e->version = e->manifest.value(QStringLiteral("版本")).toString();
+        e->author = e->manifest.value(QStringLiteral("作者")).toString();
+        e->desc = e->manifest.value(QStringLiteral("简介")).toString();
+        e->type = e->manifest.value(QStringLiteral("类型")).toString(QStringLiteral("library"));
+        e->abi = e->manifest.value(QStringLiteral("接口版本")).toInt(0);
+        e->configSchema = e->manifest.value(QStringLiteral("配置")).toArray();
+        e->configDefaults = ConfigDefaults(e->configSchema);
+        e->configValues = MergeConfig(e->configDefaults,
+                                      ReadJsonObject(XjsPathJoin(e->dataDir, QStringLiteral("配置.json"))));
+        e->capabilities = e->manifest.value(QStringLiteral("能力")).toArray();
+        /* 清单「分类图标」：设置-分类与别名的图标选择器用它填充「插件图标」组。
+           只认 标识/名称/文件 三键；文件按插件目录归一，越界或不存在的整项跳过。 */
+        const QJsonArray iconDefs = e->manifest.value(QStringLiteral("分类图标")).toArray();
+        if (iconDefs.size() <= 64) {
+            for (const QJsonValue& iv : iconDefs) {
+                if (!iv.isObject()) continue;
+                const QJsonObject io = iv.toObject();
+                const QString iconId = io.value(QStringLiteral("标识")).toString().trimmed();
+                if (iconId.isEmpty() || iconId.size() > 64 || iconId.contains(QLatin1Char('/'))) continue;
+                bool dup = false;
+                for (const PluginIconInfo& old : e->categoryIcons)
+                    if (old.iconId == iconId) { dup = true; break; }
+                if (dup) continue;
+                PluginIconInfo info;
+                info.pluginId = e->id;
+                info.pluginName = e->name;
+                info.iconId = iconId;
+                info.name = io.value(QStringLiteral("名称")).toString(iconId);
+                info.filePath = ResolveInsidePlugin(e->dir, io.value(QStringLiteral("文件")).toString());
+                if (info.filePath.isEmpty()) continue;
+                e->categoryIcons.push_back(info);
+            }
+        }
+        QString dyn = e->manifest.value(QStringLiteral("动态库")).toString();
+        e->staticPlugin = dyn.isEmpty();
+        if (e->staticPlugin) dyn = e->id + QStringLiteral(".dll");
+#if !defined(Q_OS_WIN)
+        /* 同一份 manifest 跨平台复用：Windows 的 xxx.dll 在 Linux/macOS 换成本地后缀。 */
+        if (!e->staticPlugin && dyn.endsWith(QStringLiteral(".dll"))) {
+            dyn.chop(4);
+#ifdef Q_OS_MACOS
+            dyn += QStringLiteral(".dylib");
+#else
+            dyn += QStringLiteral(".so");
+#endif
+        }
+#endif
+        e->dllPath = XjsPathJoin(e->dir, dyn);
+        const QString manifestId = e->manifest.value(QStringLiteral("标识")).toString();
+        if (manifestId != e->id) {
+            e->error = QStringLiteral("清单标识与目录名不一致");
+        } else if (e->type != QLatin1String("library") && e->type != QLatin1String("app")) {
+            e->error = QStringLiteral("Qt 宿主只加载 library / app 型插件（未知类型: %1）").arg(e->type);
+        } else if (e->abi <= 0 || e->abi > XJS_PLUGIN_ABI_VERSION) {
+            e->error = QStringLiteral("接口版本 %1 超出宿主 ABI %2").arg(e->abi).arg(XJS_PLUGIN_ABI_VERSION);
+        } else if (!e->staticPlugin && !QFileInfo::exists(e->dllPath)) {
+            e->error = QStringLiteral("动态库不存在: %1").arg(e->dllPath);
+        } else {
+            e->manifestOk = true;
+        }
+        /* 启用表：mcp-service / 空间地图默认开，其余默认关；Qt 还没有侧栏/菜单/商城等
+           全部消费面，批量全开会把未移植能力变成“加载成功但没有任何入口”的假象。 */
+        bool enabled = (e->id == QLatin1String("mcp-service") ||
+                        e->id == QLatin1String("space-map") ||
+                        e->id == QLatin1String("sql-generator") ||
+                        e->id == QLatin1String("batch-rename"));
+        if (enabledTable.contains(e->id)) enabled = enabledTable.value(e->id).toBool(enabled);
+        e->enabled = enabled && e->manifestOk;
+        Runtime().Entries().push_back(e);
+    }
+
+    Runtime().SetStarted(true);
+
+    for (const auto& e : Runtime().Entries()) {
+        if (!e->enabled) continue;
+        QString err;
+        SetEnabled(e->id, true, &err);
+    }
+    qInfo().noquote() << "插件宿主: 扫描" << Runtime().Entries().size() << "个清单，"
+                      << "已加载" << ([](const QVector<QSharedPointer<PluginEntry>>& es) {
+                             int n = 0; for (const auto& e : es) if (e->loaded) ++n; return n;
+                         })(Runtime().Entries()) << "个";
+    PushSidebar();
+}
+
+void PluginHost::Shutdown() {
+    if (!Runtime().Started()) return;
+    for (const auto& e : Runtime().Entries()) {
+        if (!e || (!e->loaded && !e->retained)) continue;
+        if (e->fnOnHostGone) e->fnOnHostGone(e->ctx);
+        if (e->fnShutdown) e->fnShutdown(e->ctx);
+        e->loaded = false;
+        e->retained = false;
+        if (e->lib) { e->lib->unload(); delete e->lib; e->lib = nullptr; }
+        delete e->ctx;
+        e->ctx = nullptr;
+    }
+    Runtime().ClearPanels();
+    Runtime().ClearPreviewSessions();
+    Runtime().ClearEntries();
+    Runtime().SetMainToken(0);
+    Runtime().SetDialogPort(nullptr);
+    Runtime().SetWindowPort(nullptr);
+    Runtime().SetStarted(false);
+}
+bool PluginHost::SetEnabled(const QString& id, bool enabled, QString* err) {
+    QSharedPointer<PluginEntry> target;
+    for (const auto& e : Runtime().Entries()) if (e->id == id) { target = e; break; }
+    if (!target) {
+        if (err) *err = QStringLiteral("插件不存在: %1").arg(id);
+        return false;
+    }
+    if (enabled == target->enabled && enabled == target->loaded) return true;
+
+    if (!enabled) {
+        PurgeRuntimeModes(target->id);
+        if (target->loaded) {
+            const int panelsClosed = Runtime().ClosePanelsFor(target.data());
+            /* 带原生子窗的插件（如 AI 助手的 WebView2）在 DLL 卸载后仍有异步回调，
+               立即 Shutdown/unload 会把回调打进已卸载模块。这里保留 ctx 与 DLL，
+               只做“热禁用”；下次启用直接恢复，进程退出时统一收尾。 */
+            if ((target->retained || target->panelSeen || panelsClosed > 0) &&
+                target->lib && target->ctx && !target->fnOnDisabled) {
+                target->retained = true;
+                target->loaded = false;
+                target->enabled = false;
+                target->error.clear();
+                QJsonObject table = ReadJsonObject(Runtime().EnabledPath()).value(QStringLiteral("启用")).toObject();
+                table.insert(id, false);
+                WriteJsonObject(Runtime().EnabledPath(), QJsonObject{{QStringLiteral("启用"), table}});
+                PushSidebar();
+                DispatchEvent(XJS_PLUGIN_EVT_PLUGINS, 0, nullptr);
+                return true;
+            }
+            if (target->fnOnDisabled) target->fnOnDisabled(target->ctx);
+            if (target->fnShutdown) target->fnShutdown(target->ctx);
+            target->loaded = false;
+            if (target->lib) { target->lib->unload(); delete target->lib; target->lib = nullptr; }
+            delete target->ctx;
+            target->ctx = nullptr;
+        }
+        target->enabled = false;
+        target->error.clear();
+          QJsonObject table = ReadJsonObject(Runtime().EnabledPath()).value(QStringLiteral("启用")).toObject();
+        table.insert(id, false);
+        WriteJsonObject(Runtime().EnabledPath(), QJsonObject{{QStringLiteral("启用"), table}});
+        PushSidebar();
+        DispatchEvent(XJS_PLUGIN_EVT_PLUGINS, 0, nullptr);
+        return true;
+    }
+
+    if (target->retained && target->lib && target->ctx) {
+        target->enabled = true;
+        target->loaded = true;
+        target->error.clear();
+        QJsonObject table = ReadJsonObject(Runtime().EnabledPath()).value(QStringLiteral("启用")).toObject();
+        table.insert(id, true);
+        WriteJsonObject(Runtime().EnabledPath(), QJsonObject{{QStringLiteral("启用"), table}});
+        PushSidebar();
+        DispatchEvent(XJS_PLUGIN_EVT_PLUGINS, 0, nullptr);
+        return true;
+    }
+
+    target->enabled = true;
+    if (target->staticPlugin) {
+        /* 纯声明式插件没有动态库也没有生命周期回调；启用即“已加载”，
+           侧栏/菜单等能力全部从清单读取。 */
+        target->loaded = true;
+        target->error.clear();
+        QJsonObject table = ReadJsonObject(Runtime().EnabledPath()).value(QStringLiteral("启用")).toObject();
+        table.insert(id, true);
+        WriteJsonObject(Runtime().EnabledPath(), QJsonObject{{QStringLiteral("启用"), table}});
+        PushSidebar();
+        DispatchEvent(XJS_PLUGIN_EVT_PLUGINS, 0, nullptr);
+        return true;
+    }
+
+    QLibrary* lib = new QLibrary(target->dllPath);
+    lib->setLoadHints(QLibrary::ResolveAllSymbolsHint);
+    if (!lib->load()) {
+        target->enabled = false;
+        target->error = QStringLiteral("加载动态库失败: %1").arg(lib->errorString());
+        delete lib;
+        if (err) *err = target->error;
+        return false;
+    }
+    auto getInfo = reinterpret_cast<const XjsPluginInfo* (XJS_PLUGIN_CALL*)()>(
+        lib->resolve("XjsPlugin_GetInfo"));
+    auto init = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const XjsPluginHost*)>(
+        lib->resolve("XjsPlugin_Init"));
+    auto shutdown = reinterpret_cast<void (XJS_PLUGIN_CALL*)(XjsPluginCtx*)>(
+        lib->resolve("XjsPlugin_Shutdown"));
+    if (!getInfo || !init || !shutdown) {
+        target->enabled = false;
+        target->error = QStringLiteral("缺少固定导出 GetInfo/Init/Shutdown");
+        lib->unload();
+        delete lib;
+        if (err) *err = target->error;
+        return false;
+    }
+    const XjsPluginInfo* info = getInfo();
+    if (!info || !info->id || target->id != QString::fromUtf8(info->id) ||
+        info->abiVersion > XJS_PLUGIN_ABI_VERSION) {
+        target->enabled = false;
+        target->error = QStringLiteral("GetInfo 的标识/ABI 与清单不一致");
+        lib->unload();
+        delete lib;
+        if (err) *err = target->error;
+        return false;
+    }
+    target->lib = lib;
+    target->fnGetInfo = getInfo;
+    target->fnInit = init;
+    target->fnShutdown = shutdown;
+    target->fnOnDisabled = reinterpret_cast<void (XJS_PLUGIN_CALL*)(XjsPluginCtx*)>(
+        lib->resolve("XjsPlugin_OnDisabled"));
+    target->fnOnHostGone = reinterpret_cast<void (XJS_PLUGIN_CALL*)(XjsPluginCtx*)>(
+        lib->resolve("XjsPlugin_OnHostGone"));
+    target->fnOnConfigChanged = reinterpret_cast<void (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*)>(
+        lib->resolve("XjsPlugin_OnConfigChanged"));
+    target->fnOnPluginMessage = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*,
+                                                                       const char*, char*, int)>(
+        lib->resolve("XjsPlugin_OnPluginMessage"));
+    target->fnOnCommand = reinterpret_cast<void (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*,
+                                                                  XjsWindowToken, const int*, int, int)>(
+        lib->resolve("XjsPlugin_OnCommand"));
+    target->fnBuildMenu = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*,
+                                                                 XjsWindowToken, const int*, int,
+                                                                 const char*, char*, int)>(
+        lib->resolve("XjsPlugin_BuildMenu"));
+    target->fnOnSearchMode = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*,
+                                                                    XjsWindowToken, const char*)>(
+        lib->resolve("XjsPlugin_OnSearchMode"));
+    target->fnOnInput = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*, XjsWindowToken,
+                                                               const char*)>(
+        lib->resolve("XjsPlugin_OnInput"));
+    target->fnOnPreview = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*, int,
+                                                                 XjsWindowToken, int)>(
+        lib->resolve("XjsPlugin_OnPreview"));
+    target->fnOnEvent = reinterpret_cast<void (XJS_PLUGIN_CALL*)(XjsPluginCtx*, int,
+                                                                XjsWindowToken, void*)>(
+        lib->resolve("XjsPlugin_OnEvent"));
+    target->fnOnPanelEvent = reinterpret_cast<void (XJS_PLUGIN_CALL*)(XjsPluginCtx*,
+                                                                     XjsWindowToken,
+                                                                     const XjsPanelEvent*)>(
+        lib->resolve("XjsPlugin_OnPanelEvent"));
+    target->fnOnTagRequest = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*,
+                                                                    char*, int)>(
+        lib->resolve("XjsPlugin_OnTagRequest"));
+    target->fnOnDrop = reinterpret_cast<void (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*,
+                                                               XjsWindowToken, const char*,
+                                                               const char*)>(
+        lib->resolve("XjsPlugin_OnDrop"));
+    target->fnOnOpenRequest = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*,
+                                                                     XjsWindowToken,
+                                                                     const char*)>(
+        lib->resolve("XjsPlugin_OnOpenRequest"));
+    target->info = const_cast<XjsPluginInfo*>(info);
+    target->ctx = new XjsPluginCtx;
+    target->ctx->entry = target.data();
+    target->loaded = true;
+    const int rc = init(target->ctx, &Runtime().HostTable());
+    if (rc != XJS_PLUGIN_OK) {
+        target->loaded = false;
+        target->enabled = false;
+        target->error = QStringLiteral("XjsPlugin_Init 返回 %1").arg(rc);
+        if (shutdown) shutdown(target->ctx);
+        delete target->ctx;
+        target->ctx = nullptr;
+        lib->unload();
+        delete lib;
+        target->lib = nullptr;
+        if (err) *err = target->error;
+        return false;
+    }
+    target->error.clear();
+    {
+        QJsonObject table = ReadJsonObject(Runtime().EnabledPath()).value(QStringLiteral("启用")).toObject();
+        table.insert(id, true);
+        WriteJsonObject(Runtime().EnabledPath(), QJsonObject{{QStringLiteral("启用"), table}});
+    }
+    PushSidebar();
+    BootstrapSearchEvents();
+    DispatchEvent(XJS_PLUGIN_EVT_PLUGINS, 0, nullptr);
+    return true;
+}
+
+bool PluginHost::Uninstall(const QString& id, QString* err) {
+    QSharedPointer<PluginEntry> target;
+    for (const auto& e : Runtime().Entries()) {
+        if (e->id == id) { target = e; break; }
+    }
+    if (!target) {
+        if (err) *err = QStringLiteral("插件不存在: %1").arg(id);
+        return false;
+    }
+    const bool prevEnabled = target->enabled;
+
+    /* 先走正常停用路径：插件自己收窗、Shutdown、QLibrary::unload。
+       直接删目录会在 DLL 仍映射时失败，也会留下已禁用的僵尸侧栏/菜单项。 */
+    if (target->enabled || target->loaded) {
+        QString stopErr;
+        if (!SetEnabled(id, false, &stopErr)) {
+            if (err) *err = stopErr;
+            return false;
+        }
+    }
+
+    /* 同卷改名到 plugins/.trash：DLL 句柄释放后仍可能被其它进程短暂占用，
+       直接递归删除会半途失败；待删区不参与扫描（无 manifest 的子目录会被跳过）。 */
+    const QString pluginsRoot = XjsPathJoin(QCoreApplication::applicationDirPath(), QStringLiteral("plugins"));
+    const QString trashRoot = XjsPathJoin(pluginsRoot, QStringLiteral(".trash"));
+    QDir().mkpath(trashRoot);
+    const QString destBase = XjsPathJoin(trashRoot, target->id);
+    QString dest = destBase;
+    for (int n = 1; QFileInfo::exists(dest); ++n)
+        dest = destBase + QLatin1Char('_') + QString::number(n);
+
+    if (!QDir().rename(target->dir, dest)) {
+        /* 目录没挪走 = 卸载没发生。回滚启用态，别让用户看到“卸载失败”却已被静默禁用。 */
+        if (prevEnabled) {
+            QString rollbackErr;
+            SetEnabled(id, true, &rollbackErr);
+        }
+        if (err) *err = QStringLiteral("插件目录移动失败（文件被其它程序占用？）");
+        PushSidebar();
+        DispatchEvent(XJS_PLUGIN_EVT_PLUGINS, 0, nullptr);
+        return false;
+    }
+
+    /* 面板 owner 是 PluginEntry* 裸指针，摘条目之前必须清掉，否则宿主窗下一次
+       面板事件会踩已释放的条目。预览会话只带窗口/文件，不持有条目指针。 */
+    Runtime().ClearPanels();
+
+    QVector<QSharedPointer<PluginEntry>>& entries = Runtime().Entries();
+    for (int i = 0; i < entries.size(); ++i) {
+        if (entries.at(i) == target) {
+            entries.removeAt(i);
+            break;
+        }
+    }
+
+    QJsonObject table = ReadJsonObject(Runtime().EnabledPath()).value(QStringLiteral("启用")).toObject();
+    table.remove(id);
+    WriteJsonObject(Runtime().EnabledPath(), QJsonObject{{QStringLiteral("启用"), table}});
+
+    PushSidebar();
+    DispatchEvent(XJS_PLUGIN_EVT_PLUGINS, 0, nullptr);
+    return true;
+}
+
+} // namespace xjs
