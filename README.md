@@ -1,20 +1,70 @@
+<div align="center">
+
 # 蜗牛快搜（SnailQuickSearch）
 
-跨平台本地文件即时搜索工具，使用 Qt 6 编写的桌面宿主，Windows、Linux、macOS 共用一套源码。MIT 许可，开源免费，自愿赞助。
+**跨平台本地文件即时搜索工具** —— Windows / Linux / macOS 共用一套源码，输入即搜、全盘索引、内置可编程插件系统。
 
-官网：<https://www.xunjieso.com/>  
-搜索引擎：[Winlpl/xunjieso](https://github.com/Winlpl/xunjieso)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2f81f7)](#-下载)
+[![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#构建)
+[![Qt](https://img.shields.io/badge/Qt-6-41CD52?logo=qt&logoColor=white)](#构建)
+[![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Winlpl/SnailQuickSearch?color=3fb950)](https://github.com/Winlpl/SnailQuickSearch/releases/latest)
 
-## 特点
+[**⬇ 下载最新版**](https://github.com/Winlpl/SnailQuickSearch/releases/latest) · [官网](https://www.xunjieso.com/) · [搜索引擎 xunjieso](https://github.com/Winlpl/xunjieso)
 
-- **输入即搜**：打开窗口直接打字，结果实时跟随；支持多窗口和托盘常驻。
-- **五种搜索模式**：通配符（关键词）、正则（PCRE2）、SQL（PostgreSQL 语法，只读 SELECT）、Lua 过滤、Lua 执行，也可保存自定义模式。
-- **条件胶囊**：在搜索框输入 `@` 添加 `文件名:`、`修改时间:`、`路径:` 等条件，与主搜索词组合过滤。
-- **结果预览**：右侧预览面板支持图片、纯文本、Markdown、PDF 首页、视频首帧、音频标签与封面等格式，支持灯箱查看。
-- **插件系统**：内置 AI 助手、MCP 服务、everything 兼容服务、媒体预览、批量重命名、空间地图、快捷筛选、保存的搜索、SQL 生成器、类型统计、卷信息、常用位置、侧栏分组等插件。
-- **多语言界面**：简体中文、繁体中文、English、한국어、Bahasa Melayu、ไทย 共 6 种界面语言。
-- **系统集成**：支持 `snailsearch://` URL 协议唤起搜索，支持资源管理器右键菜单与随系统启动。
-- **三端索引**：索引与查询由 [xunjieso](https://github.com/Winlpl/xunjieso) 引擎完成；Windows 支持 NTFS MFT 全盘索引与 USN 增量同步，Linux/macOS 使用目录遍历。
+![蜗牛快搜演示：分组统计、图片预览与按大小排序](assets/demo.gif)
+
+<sub>演示使用虚构的 `D:\SnailDemo` 示例目录，全部文件均为演示素材。</sub>
+
+</div>
+
+---
+
+## 🗣️ 一句话就能调起全部功能
+
+打一个 `@`，然后直接说人话。`@一句话:` 会把你说的那句话当场拆成普通条件胶囊（时间 / 格式 / 大小 / 路径 / 名字特征 / 正文 / 属性 / 包含 / 统计 / 分组 / 排序），拆出来的条件一颗颗排在后面，**一颗颗看得见、点 `∨` 能换值、也能手改**。
+
+| 想干什么 | 直接这么说 |
+|---|---|
+| 按名字、按位置找 | `桌面的扫描件` · `D盘里的视频` · `除C盘外` · `文件名包含中文和不包含数字` |
+| **搜文件正文** | `里面写着TODO的文件` · `提到预算的文件` · `内容不含水印` |
+| 按时间找 | `我老婆昨晚下载的` · `三年没动过的文件` · `国庆那七天` · `入秋以后` |
+| 按大小、格式找 | `几十兆的视频` · `一个半G以上` · `空文件` · `4K的电影` · `图片以外的其他都要` |
+| **分组 / 查重** | `每种格式有多少个` · `重复文件,至少3份` · `按月份分组` · `哪些目录最占地方` |
+| **数一数** | `每个文件夹里有多少个图片` · `统计视频总大小` |
+| 排序 | `按大小排序` · `以修改时间倒序` · `按扩展名排序` · `从旧到新` |
+| 手写兜底 | 打 `@` 弹出全部档位清单（继续打字即过滤、`↑↓` 挑、`Enter` 接受）；也可手写 `@SQL:SELECT …` 或切换五种搜索模式 |
+
+> `@一句话` 是本地规则解析器，不是大模型：你说的原话、文件名、正文片段都不出这台机器。读不懂的字会标红并说明哪里没读懂，不瞎猜。
+
+## 🖼️ 界面一览
+
+| 分组统计 + 饼图 | 图片预览 |
+| :---: | :---: |
+| ![分组统计](assets/screenshot-group.png) | ![图片预览](assets/screenshot-preview.png) |
+
+## ✨ 特性一览
+
+- **输入即搜** —— 打字的同时出结果，无防抖延迟；支持多窗口和托盘常驻。
+- **五种搜索模式** —— 通配符（关键词，内置拼音首拼/全拼）、正则（PCRE2）、SQL（PostgreSQL 语法，只读 SELECT）、Lua 过滤、Lua 执行，也可保存自定义模式。
+- **一句话与条件胶囊** —— `@一句话:` 中文自然语言拆句；`@文件名:`、`@修改时间:`、`@路径:`、`@分组:`、`@统计:` 等条件胶囊与主搜索词自由组合，可追加、可改值。
+- **分组与统计** —— `@分组:` 把列表变成可展开的组树，预览面板同步画出饼图；`@统计:` 把「有多少个 / 加起来多大」变成一列并可排序。
+- **结果预览** —— 右侧预览面板支持图片、纯文本、Markdown、PDF 首页、视频首帧、音频标签与封面等格式，支持灯箱查看。
+- **插件系统** —— 内置 AI 助手、MCP 服务、everything 兼容服务、媒体预览、批量重命名、空间地图、快捷筛选、保存的搜索、SQL 生成器、类型统计、卷信息、常用位置、侧栏分组等插件。
+- **多语言界面** —— 简体中文、繁体中文、English、한국어、Bahasa Melayu、ไทย 共 6 种界面语言。
+- **本地运行** —— 索引、搜索与拆句都在本机完成，不依赖联网；AI 助手是可选插件，不装也不影响任何搜索能力。
+- **系统集成** —— 支持 `snailsearch://` URL 协议唤起搜索，支持资源管理器右键菜单与随系统启动。
+- **三端索引** —— 索引与查询由 [xunjieso](https://github.com/Winlpl/xunjieso) 引擎完成；Windows 支持 NTFS MFT 全盘索引与 USN 增量同步，Linux/macOS 使用目录遍历。
+
+## 📥 下载
+
+到 [Releases](https://github.com/Winlpl/SnailQuickSearch/releases/latest) 下载对应平台的压缩包，解压即用：
+
+| 平台 | 压缩包 | 启动 |
+|---|---|---|
+| Windows 10/11 x64 | `SnailQuickSearch-<版本>-windows-x64.zip` | 解压后运行 `snailqt.exe` |
+| Linux x64 | `SnailQuickSearch-<版本>-linux-x64.tar.gz` | 解压后运行 `snailqt.sh` |
+| macOS x64 | `SnailQuickSearch-<版本>-macos-x64.zip` | 解压后打开 `snailqt.app` |
 
 > Windows 下全盘索引需要管理员权限；标准权限可在「设置 → 索引」中添加常用文件夹或分区索引。
 
@@ -69,6 +119,7 @@ cmake --build build/macos-arm64
 | `资源/` | 图标与种子资源（皮肤、语言包、默认配置） |
 | `测试/` | 核心回归与部署检查 |
 | `third_party/` | 第三方组件及许可文件 |
+| `assets/` | README 演示图与项目封面 |
 
 ## 许可证
 
