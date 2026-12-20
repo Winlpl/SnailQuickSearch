@@ -11,6 +11,7 @@
 [![Qt](https://img.shields.io/badge/Qt-6-41CD52?logo=qt&logoColor=white)](#构建)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Winlpl/SnailQuickSearch?color=3fb950)](https://github.com/Winlpl/SnailQuickSearch/releases/latest)
+[![Discussions](https://img.shields.io/badge/Discussions-参与讨论-2f81f7?logo=github)](https://github.com/Winlpl/SnailQuickSearch/discussions)
 
 [**⬇ 下载最新版**](https://github.com/Winlpl/SnailQuickSearch/releases/latest) · [官网](https://www.xunjieso.com/) · [搜索引擎 xunjieso](https://github.com/Winlpl/xunjieso)
 
@@ -122,6 +123,11 @@ cmake --build build/macos-arm64
 | `测试/` | 核心回归与部署检查 |
 | `third_party/` | 第三方组件及许可文件 |
 | `assets/` | README 演示图与项目封面 |
+
+## 💬 参与讨论
+
+- 有问题、想法或使用反馈：欢迎到 [Discussions](https://github.com/Winlpl/SnailQuickSearch/discussions) 交流（Announcements、General、Ideas、Q&A、Show and tell、Polls）。
+- 遇到可复现的 Bug：请到 [Issues](https://github.com/Winlpl/SnailQuickSearch/issues) 提交，并附上系统版本与复现步骤。
 
 ## 许可证
 

@@ -11,6 +11,7 @@
 [![Qt](https://img.shields.io/badge/Qt-6-41CD52?logo=qt&logoColor=white)](#build)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Winlpl/SnailQuickSearch?color=3fb950)](https://github.com/Winlpl/SnailQuickSearch/releases/latest)
+[![Discussions](https://img.shields.io/badge/Discussions-Join-2f81f7?logo=github)](https://github.com/Winlpl/SnailQuickSearch/discussions)
 
 [**⬇ Download latest**](https://github.com/Winlpl/SnailQuickSearch/releases/latest) · [Website](https://www.xunjieso.com/) · [Search engine xunjieso](https://github.com/Winlpl/xunjieso)
 
@@ -123,6 +124,11 @@ cmake --build build/macos-arm64
 | `测试/` | Core regression and deployment checks |
 | `third_party/` | Third-party components and license files |
 | `assets/` | README demo media and project cover |
+
+## 💬 Community
+
+- Questions, ideas, and feedback: join [Discussions](https://github.com/Winlpl/SnailQuickSearch/discussions) (Announcements, General, Ideas, Q&A, Show and tell, Polls).
+- Reproducible bugs: open an [Issue](https://github.com/Winlpl/SnailQuickSearch/issues) and include your OS version and steps to reproduce.
 
 ## License
 
