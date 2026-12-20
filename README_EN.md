@@ -12,6 +12,7 @@
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Winlpl/SnailQuickSearch?color=3fb950)](https://github.com/Winlpl/SnailQuickSearch/releases/latest)
 [![Discussions](https://img.shields.io/badge/Discussions-Join-2f81f7?logo=github)](https://github.com/Winlpl/SnailQuickSearch/discussions)
+[![Contributing](https://img.shields.io/badge/Contributing-welcome-3fb950)](CONTRIBUTING.md)
 
 [**⬇ Download latest**](https://github.com/Winlpl/SnailQuickSearch/releases/latest) · [Website](https://www.xunjieso.com/) · [Search engine xunjieso](https://github.com/Winlpl/xunjieso)
 
@@ -129,7 +130,8 @@ cmake --build build/macos-arm64
 
 - Questions, ideas, and feedback: join [Discussions](https://github.com/Winlpl/SnailQuickSearch/discussions) (Announcements, General, Ideas, Q&A, Show and tell, Polls).
 - Reproducible bugs: open an [Issue](https://github.com/Winlpl/SnailQuickSearch/issues) and include your OS version and steps to reproduce.
-- Want to contribute: please read [CONTRIBUTING.md](CONTRIBUTING.md) first.
+- Want to contribute: please read [CONTRIBUTING.md](CONTRIBUTING.md) first; participation means agreeing to follow the [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- More help channels are listed in [SUPPORT.md](SUPPORT.md). For security issues, report privately as described in [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
 ## License
 

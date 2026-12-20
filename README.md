@@ -12,6 +12,7 @@
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Winlpl/SnailQuickSearch?color=3fb950)](https://github.com/Winlpl/SnailQuickSearch/releases/latest)
 [![Discussions](https://img.shields.io/badge/Discussions-参与讨论-2f81f7?logo=github)](https://github.com/Winlpl/SnailQuickSearch/discussions)
+[![Contributing](https://img.shields.io/badge/Contributing-welcome-3fb950)](CONTRIBUTING.md)
 
 [**⬇ 下载最新版**](https://github.com/Winlpl/SnailQuickSearch/releases/latest) · [官网](https://www.xunjieso.com/) · [搜索引擎 xunjieso](https://github.com/Winlpl/xunjieso)
 
@@ -128,7 +129,8 @@ cmake --build build/macos-arm64
 
 - 有问题、想法或使用反馈：欢迎到 [Discussions](https://github.com/Winlpl/SnailQuickSearch/discussions) 交流（Announcements、General、Ideas、Q&A、Show and tell、Polls）。
 - 遇到可复现的 Bug：请到 [Issues](https://github.com/Winlpl/SnailQuickSearch/issues) 提交，并附上系统版本与复现步骤。
-- 想参与改进：请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- 想参与改进：请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，参与社区即表示同意遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+- 更多帮助入口见 [SUPPORT.md](SUPPORT.md)；安全漏洞请按 [SECURITY.md](SECURITY.md) 私密报告，不要公开提交 Issue。
 
 ## 许可证
 
