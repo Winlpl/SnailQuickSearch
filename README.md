@@ -2,6 +2,8 @@
 
 # 蜗牛快搜（SnailQuickSearch）
 
+**简体中文** | [English](README_EN.md)
+
 **跨平台本地文件即时搜索工具** —— Windows / Linux / macOS 共用一套源码，输入即搜、全盘索引、内置可编程插件系统。
 
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2f81f7)](#-下载)

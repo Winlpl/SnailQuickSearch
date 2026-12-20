@@ -1,0 +1,129 @@
+<div align="center">
+
+# SnailQuickSearch
+
+**Instant local file search for Windows, Linux, and macOS** — one shared codebase, search-as-you-type, full-disk indexing, and a built-in programmable plugin system.
+
+[简体中文](README.md) | **English**
+
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2f81f7)](#-download)
+[![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#build)
+[![Qt](https://img.shields.io/badge/Qt-6-41CD52?logo=qt&logoColor=white)](#build)
+[![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Winlpl/SnailQuickSearch?color=3fb950)](https://github.com/Winlpl/SnailQuickSearch/releases/latest)
+
+[**⬇ Download latest**](https://github.com/Winlpl/SnailQuickSearch/releases/latest) · [Website](https://www.xunjieso.com/) · [Search engine xunjieso](https://github.com/Winlpl/xunjieso)
+
+![SnailQuickSearch demo: grouped results, image preview, and sorting by size](assets/demo.gif)
+
+<sub>The demo uses a fictional `D:\SnailDemo` folder; all files are sample data.</sub>
+
+</div>
+
+---
+
+## 🗣️ One sentence is enough
+
+Type `@` and describe what you need in plain language. The `@一句话:` tag parses Chinese natural-language input into ordinary condition chips (date / type / size / path / name / content / attributes / grouping / statistics / sorting). Every parsed condition stays visible, can be edited by hand, and its value can be changed from the `∨` menu.
+
+| What you want | Example input |
+|---|---|
+| Find by name or location | `桌面的扫描件` (scans on the desktop) · `D盘里的视频` (videos on drive D) · `除C盘外` (everything except drive C) |
+| **Search inside file contents** | `里面写着TODO的文件` (files containing TODO) · `提到预算的文件` (files mentioning "budget") · `内容不含水印` (content without a watermark) |
+| Find by date | `我老婆昨晚下载的` (downloaded last night) · `三年没动过的文件` (untouched for three years) · `国庆那七天` (the seven days of National Day) · `入秋以后` (since autumn began) |
+| Find by size or format | `几十兆的视频` (videos tens of MB in size) · `一个半G以上` (1.5 GB or larger) · `空文件` (empty files) · `4K的电影` (4K movies) · `图片以外的其他都要` (everything except images) |
+| **Group / find duplicates** | `每种格式有多少个` (how many of each format) · `重复文件,至少3份` (duplicate files with at least 3 copies) · `按月份分组` (group by month) · `哪些目录最占地方` (which folders take the most space) |
+| **Count and sum** | `每个文件夹里有多少个图片` (how many images are in each folder) · `统计视频总大小` (total size of videos) |
+| Sort | `按大小排序` (sort by size) · `以修改时间倒序` (newest modified first) · `按扩展名排序` (sort by extension) · `从旧到新` (oldest first) |
+| Manual fallback | Type `@` to see every condition type (keep typing to filter, `↑↓` to choose, `Enter` to accept); you can also write `@SQL:SELECT …` or switch between five search modes |
+
+> `@一句话` is a local rule-based parser, not a large language model: your input, file names, and file contents never leave your machine. Unrecognized text is highlighted in red with an explanation instead of being guessed.
+
+## 🖼️ Gallery
+
+| Grouped results with a pie chart | Image preview |
+| :---: | :---: |
+| ![Grouped results](assets/screenshot-group.png) | ![Image preview](assets/screenshot-preview.png) |
+
+## ✨ Features
+
+- **Search as you type** — results appear while typing, with no debounce delay; supports multiple windows and a tray icon.
+- **Five search modes** — Wildcard (keywords with built-in pinyin initials/full pinyin), Regex (PCRE2), SQL (PostgreSQL syntax, read-only SELECT), Lua filter, and Lua execute; custom modes can be saved.
+- **`@一句话` and condition chips** — Chinese natural-language parsing plus condition chips such as `@文件名:`, `@修改时间:`, `@路径:`, `@分组:`, and `@统计:` that combine freely with normal keywords, can be edited, and accept new values.
+- **Grouping and statistics** — `@分组:` turns the list into an expandable group tree and draws a pie chart in the preview pane; `@统计:` turns "how many / how large in total" into a sortable column.
+- **Result preview** — the preview pane handles images, plain text, Markdown, the first page of PDF files, video first frames, audio tags and cover art, plus a lightbox view.
+- **Plugin system** — bundled plugins include an AI assistant, an MCP server, an Everything-compatible service, media preview, batch rename, a disk space map, quick filters, saved searches, a SQL generator, type statistics, volume information, common locations, and sidebar groups.
+- **Six UI languages** — Simplified Chinese, Traditional Chinese, English, Korean, Bahasa Melayu, and Thai.
+- **Local-first** — indexing, search, and sentence parsing all run locally with no internet dependency; the AI assistant is an optional plugin and is not required for any search feature.
+- **System integration** — supports the `snailsearch://` URL protocol, an Explorer context menu entry, and launch at login.
+- **Indexing on all three platforms** — indexing and queries are powered by the [xunjieso](https://github.com/Winlpl/xunjieso) engine; Windows uses NTFS MFT full-disk indexing with USN incremental sync, while Linux and macOS use directory traversal.
+
+## 📥 Download
+
+Download the archive for your platform from [Releases](https://github.com/Winlpl/SnailQuickSearch/releases/latest) and run it directly:
+
+| Platform | Archive | Launch |
+|---|---|---|
+| Windows 10/11 x64 | `SnailQuickSearch-<version>-windows-x64.zip` | Extract and run `snailqt.exe` |
+| Linux x64 | `SnailQuickSearch-<version>-linux-x64.tar.gz` | Extract and run `snailqt.sh` |
+| macOS x64 | `SnailQuickSearch-<version>-macos-x64.zip` | Extract and open `snailqt.app` |
+
+> Full-disk indexing on Windows requires administrator privileges. With standard privileges, add the folders or drives you want to index in Settings → Index.
+
+## Build
+
+Requirements: CMake 3.24+, a C++20 compiler, and Qt 6.5+ with the Core, Gui, Widgets, and Network modules.
+
+The search engine lives next to this repository in `../xunjieso`, or you can point to it with `-DXJS_ENGINE_DIR=<engine directory>`.
+Runtime artifacts are written to `../输出/<platform>/` by default and can be changed with `-DXJS_OUTPUT_DIR=<directory>`.
+
+### Windows
+
+```powershell
+$env:QT_ROOT = 'C:\Qt\6.8.3\msvc2022_64'
+cmake --preset windows-x64
+cmake --build build/windows-x64 --config Release --target snailqt --parallel 8
+```
+
+Or configure explicitly:
+
+```powershell
+cmake -S . -B build/windows-x64 -G "Visual Studio 17 2022" -A x64 `
+      -DCMAKE_PREFIX_PATH=<Qt6 directory>
+cmake --build build/windows-x64 --config Release --target snailqt --parallel 8
+```
+
+To package the runtime, deploy the Qt libraries and platform plugins with `windeployqt`.
+
+### Linux
+
+```bash
+cmake --preset linux-x64
+cmake --build build/linux-x64
+```
+
+### macOS
+
+```bash
+cmake --preset macos-arm64
+cmake --build build/macos-arm64
+```
+
+## Repository layout
+
+| Directory | Contents |
+|---|---|
+| `应用/` | Application services and startup flow |
+| `核心/` | Configuration, natural-language parser, and core data structures |
+| `界面/` | Main window and UI components |
+| `绘图/` | Skins and drawing |
+| `平台/` | Platform host adapters and engine bridge |
+| `插件/` | Runtime plugins built from this repository |
+| `资源/` | Icons and seed resources (skins, language packs, default configuration) |
+| `测试/` | Core regression and deployment checks |
+| `third_party/` | Third-party components and license files |
+| `assets/` | README demo media and project cover |
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). Third-party components remain under their respective licenses; see the license files under `third_party/`.
