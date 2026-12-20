@@ -129,6 +129,7 @@ cmake --build build/macos-arm64
 
 - Questions, ideas, and feedback: join [Discussions](https://github.com/Winlpl/SnailQuickSearch/discussions) (Announcements, General, Ideas, Q&A, Show and tell, Polls).
 - Reproducible bugs: open an [Issue](https://github.com/Winlpl/SnailQuickSearch/issues) and include your OS version and steps to reproduce.
+- Want to contribute: please read [CONTRIBUTING.md](CONTRIBUTING.md) first.
 
 ## License
 

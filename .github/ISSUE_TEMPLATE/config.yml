@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 使用问题 / 功能讨论（Discussions）
+    url: https://github.com/Winlpl/SnailQuickSearch/discussions
+    about: 提问、想法、使用技巧与作品分享，欢迎到 Discussions 交流 / Questions, ideas, tips, and showcases
+  - name: English README
+    url: https://github.com/Winlpl/SnailQuickSearch/blob/main/README_EN.md
+    about: Documentation for English-speaking users
