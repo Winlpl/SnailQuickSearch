@@ -1,0 +1,251 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  QT_VERSION: '6.8.3'
+
+jobs:
+  linux:
+    name: Linux x64 (GCC, Release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # 宿主 CMake 默认 XJS_ENGINE_DIR=${sourceDir}/../xunjieso，所以两个仓库检出成同级目录：host 与 xunjieso。
+      - name: 检出宿主
+        uses: actions/checkout@v5
+        with:
+          path: host
+
+      - name: 检出引擎
+        uses: actions/checkout@v5
+        with:
+          repository: Winlpl/xunjieso
+          path: xunjieso
+
+      # 引擎：libtbb-dev / libpcre2-dev；宿主：libpng-dev（mcp-service）、X11 / xcb / DBus（宿主链接）。
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libtbb-dev libpcre2-dev libpng-dev \
+            libx11-dev libxcb1-dev libdbus-1-dev \
+            libgl1-mesa-dev libegl1 libxkbcommon-dev libxkbcommon-x11-0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxcb-cursor0 libfontconfig1
+
+      - name: 安装 Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: linux_gcc_64
+          cache: true
+
+      # 宿主从 ../xunjieso/build/linux-x64 找 libxunjieso.so，先构建引擎（引擎自带测试由引擎仓库的 CI 负责）。
+      - name: 配置引擎
+        working-directory: xunjieso
+        run: cmake --preset linux-x64 -DXJS_BUILD_TESTS=OFF
+
+      - name: 构建引擎
+        working-directory: xunjieso
+        run: cmake --build build/linux-x64 -j"$(nproc)"
+
+      - name: 配置宿主
+        working-directory: host
+        run: cmake --preset linux-x64 -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR"
+
+      - name: 构建宿主
+        working-directory: host
+        run: cmake --build build/linux-x64 -j"$(nproc)"
+
+      - name: 运行测试
+        working-directory: host
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build/linux-x64 -j2 --output-on-failure --timeout 600
+
+  windows:
+    name: Windows x64 (MSVC, Release)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: 检出宿主
+        uses: actions/checkout@v5
+        with:
+          path: host
+
+      - name: 检出引擎
+        uses: actions/checkout@v5
+        with:
+          repository: Winlpl/xunjieso
+          path: xunjieso
+
+      - name: 安装 Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: true
+
+      # windows-x64 预设里 CMAKE_PREFIX_PATH=$env{QT_ROOT}，这里把动作导出的 QT_ROOT_DIR 接过去；
+      # Qt bin 同时写入 PATH，测试程序（qt_core_tests.exe）运行时要能找到 Qt6*.dll。
+      - name: 导出 QT_ROOT
+        shell: pwsh
+        run: |
+          echo "QT_ROOT=$env:QT_ROOT_DIR" >> $env:GITHUB_ENV
+          echo "$env:QT_ROOT_DIR\bin" >> $env:GITHUB_PATH
+
+      # 引擎仓库 .gitignore 不入库第三方预编译 .lib；全新检出上先补齐（与引擎仓库 ci.yml 同一套步骤）：
+      #   libpg_query 走仓库内 build_x64.bat；PCRE2 10.47 与 oneTBB 2022.2.0 用 CMake 静态 /MT 构建。
+      - name: 构建 libpg_query
+        working-directory: xunjieso
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location 依赖/libpg_query/源码
+          cmd /c "echo 1| ..\build_x64.bat"
+          if ($LASTEXITCODE -ne 0) { throw "libpg_query build_x64.bat failed" }
+          New-Item -ItemType Directory -Force -Path ../x64 | Out-Null
+          Copy-Item build_x64/pg_query.lib ../x64/pg_query.lib -Force
+          Pop-Location
+
+      - name: 构建 PCRE2 与 oneTBB
+        working-directory: xunjieso
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path ($env:RUNNER_TEMP ? $env:RUNNER_TEMP : $env:TEMP) 'xjs-deps'
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
+
+          Write-Host '== PCRE2 10.47 =='
+          curl.exe -sSL --retry 3 -o "$deps\pcre2.tar.gz" "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.47/pcre2-10.47.tar.gz"
+          if ($LASTEXITCODE -ne 0) { throw "download pcre2 failed" }
+          tar.exe -xzf "$deps\pcre2.tar.gz" -C $deps
+          if ($LASTEXITCODE -ne 0) { throw "extract pcre2 failed" }
+          cmake -S "$deps\pcre2-10.47" -B "$deps\pcre2-build" -G "Visual Studio 17 2022" -A x64 `
+            -DBUILD_SHARED_LIBS=OFF -DPCRE2_BUILD_PCRE2_8=ON -DPCRE2_BUILD_PCRE2_16=OFF `
+            -DPCRE2_BUILD_TESTS=OFF -DPCRE2_BUILD_PCRE2GREP=OFF -DPCRE2_SUPPORT_JIT=ON `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "configure pcre2 failed" }
+          cmake --build "$deps\pcre2-build" --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "build pcre2 failed" }
+          $pcreLib = Get-ChildItem "$deps\pcre2-build" -Recurse -Filter "pcre2-8-static.lib" | Select-Object -First 1
+          if (-not $pcreLib) { throw "pcre2-8-static.lib not found" }
+          New-Item -ItemType Directory -Force -Path 依赖/pcre2/lib/x64 | Out-Null
+          Copy-Item $pcreLib.FullName 依赖/pcre2/lib/x64/pcre2-8-static.lib -Force
+
+          Write-Host '== oneTBB 2022.2.0 =='
+          curl.exe -sSL --retry 3 -o "$deps\tbb.tar.gz" "https://github.com/uxlfoundation/oneTBB/archive/refs/tags/v2022.2.0.tar.gz"
+          if ($LASTEXITCODE -ne 0) { throw "download oneTBB failed" }
+          tar.exe -xzf "$deps\tbb.tar.gz" -C $deps
+          if ($LASTEXITCODE -ne 0) { throw "extract oneTBB failed" }
+          cmake -S "$deps\oneTBB-2022.2.0" -B "$deps\tbb-build" -G "Visual Studio 17 2022" -A x64 `
+            -DTBB_TEST=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "configure oneTBB failed" }
+          cmake --build "$deps\tbb-build" --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "build oneTBB failed" }
+          $tbbLib = Get-ChildItem "$deps\tbb-build" -Recurse -File | Where-Object { $_.Name -eq 'tbb12.lib' } | Select-Object -First 1
+          if (-not $tbbLib) { throw "tbb12.lib not found" }
+          New-Item -ItemType Directory -Force -Path 依赖/TBB/lib | Out-Null
+          Copy-Item $tbbLib.FullName 依赖/TBB/lib/tbb12.lib -Force
+
+      - name: 配置引擎
+        working-directory: xunjieso
+        run: cmake --preset windows-x64 -DXJS_BUILD_TESTS=OFF
+
+      - name: 构建引擎
+        working-directory: xunjieso
+        run: cmake --build build/windows-x64 --config Release --parallel
+
+      # 宿主 Windows 链接只认引擎仓库根的 xunjieso.lib / xunjieso.dll（构建产物在 build/windows-x64/Release）。
+      - name: 同步引擎 DLL 与导入库到引擎根
+        working-directory: xunjieso
+        shell: pwsh
+        run: |
+          Copy-Item build/windows-x64/Release/xunjieso.dll . -Force
+          Copy-Item build/windows-x64/Release/xunjieso.lib . -Force
+
+      - name: 配置宿主
+        working-directory: host
+        run: cmake --preset windows-x64
+
+      - name: 构建宿主
+        working-directory: host
+        run: cmake --build build/windows-x64 --config Release --parallel
+
+      - name: 运行测试
+        working-directory: host
+        run: ctest --test-dir build/windows-x64 -C Release -j2 --output-on-failure --timeout 600
+
+  macos:
+    name: macOS ARM64 (AppleClang, Release)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: 检出宿主
+        uses: actions/checkout@v5
+        with:
+          path: host
+
+      - name: 检出引擎
+        uses: actions/checkout@v5
+        with:
+          repository: Winlpl/xunjieso
+          path: xunjieso
+
+      - name: 安装系统依赖
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: brew install tbb pcre2
+
+      - name: 安装 Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: clang_64
+          cache: true
+
+      # 与引擎仓库 ci.yml 相同：先显式构建静态库，避免 7GB ARM64 机器上 make -j 无上限并发。
+      - name: 构建 libpg_query
+        working-directory: xunjieso
+        run: make -C 依赖/libpg_query/源码 -j"$(sysctl -n hw.ncpu)" build
+
+      - name: 配置引擎
+        working-directory: xunjieso
+        run: cmake --preset macos-arm64 -DXJS_BUILD_TESTS=OFF -DCMAKE_PREFIX_PATH="$(brew --prefix tbb);$(brew --prefix pcre2)"
+
+      - name: 构建引擎
+        working-directory: xunjieso
+        run: cmake --build build/macos-arm64 -j"$(sysctl -n hw.ncpu)"
+
+      - name: 配置宿主
+        working-directory: host
+        run: |
+          cmake --preset macos-arm64 \
+            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$(brew --prefix tbb);$(brew --prefix pcre2)" \
+            -DXJS_TBB_DIR="$(brew --prefix tbb)/lib" \
+            -DXJS_PCRE2_DIR="$(brew --prefix pcre2)/lib"
+
+      - name: 构建宿主
+        working-directory: host
+        run: cmake --build build/macos-arm64 -j"$(sysctl -n hw.ncpu)"
+
+      - name: 运行测试
+        working-directory: host
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          # qt_core_tests 不是 .app，不经 macdeployqt；让 dyld 直接到 Qt 安装目录找 Qt6 框架。
+          export DYLD_FRAMEWORK_PATH="$QT_ROOT_DIR/lib:$DYLD_FRAMEWORK_PATH"
+          ctest --test-dir build/macos-arm64 -j2 --output-on-failure --timeout 600

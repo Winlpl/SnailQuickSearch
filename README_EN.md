@@ -11,6 +11,7 @@
 [![Qt](https://img.shields.io/badge/Qt-6-41CD52?logo=qt&logoColor=white)](#build)
 [![License](https://img.shields.io/badge/license-MITNC--1.0-red)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Winlpl/SnailQuickSearch?color=3fb950)](https://github.com/Winlpl/SnailQuickSearch/releases/latest)
+[![CI](https://github.com/Winlpl/SnailQuickSearch/actions/workflows/ci.yml/badge.svg)](https://github.com/Winlpl/SnailQuickSearch/actions/workflows/ci.yml)
 [![Discussions](https://img.shields.io/badge/Discussions-Join-2f81f7?logo=github)](https://github.com/Winlpl/SnailQuickSearch/discussions)
 [![Contributing](https://img.shields.io/badge/Contributing-welcome-3fb950)](CONTRIBUTING.md)
 
