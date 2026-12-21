@@ -339,12 +339,14 @@ PreviewLoadResult PreviewService::Load(const PreviewLoadRequest& req) {
                         if (all.at(i) == '\n' && ++nl == 200000) { cut = i + 1; break; }
                     }
                     if (cut >= 0) all.truncate(cut);
-                    /* 5MB 边界劈开多字节字符时回退到完整序列，余下字节留给下一块 */
+                    /* 5MB 边界劈开多字节字符时回退到完整序列，余下字节留给下一块。
+                       k == 0 时不回退：只剩 1~3 字节（64MB 上限正好落在字符里）时截空会让
+                       nextOffset 原地不动却仍 hasMore=true，面板反复请求同一偏移。 */
                     if (off + all.size() < size) {
                         int n = all.size();
                         int k = n - 1;
                         while (k >= 0 && (uchar(all.at(k)) & 0xC0) == 0x80) --k;
-                        if (k >= 0) {
+                        if (k > 0) {
                             const uchar lead = uchar(all.at(k));
                             const int need = lead < 0x80 ? 1 : (lead >> 5) == 0x6 ? 2
                                             : (lead >> 4) == 0xE ? 3 : (lead >> 3) == 0x1E ? 4 : 1;

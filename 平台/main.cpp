@@ -47,6 +47,7 @@
 #endif
 
 #include "xjs_app.h"
+#include "xjs_build_version.h"
 #include "xjs_path.h"
 #include "xjs_crash.h"
 #include "xjs_columns.h"

@@ -70,6 +70,8 @@
 | Linux x64 | `SnailQuickSearch-<版本>-linux-x64.tar.gz` | 解压后运行 `snailqt.sh` |
 | macOS x64 | `SnailQuickSearch-<版本>-macos-x64.zip` | 解压后打开 `snailqt.app` |
 
+> 运行环境：Windows 包已内置所需的 VC++ 运行库，无需另行安装。Linux 包面向 Ubuntu 22.04+ / Debian 12+ / Fedora 36+ 等同代或更新的 64 位桌面发行版（glibc ≥ 2.34），Qt 与常用运行库均已随包附带。macOS 包为 Intel x64（Apple Silicon 可通过 Rosetta 2 运行），最低 macOS 11；应用为本地签名，首次打开若提示“无法验证开发者”，请右键 `snailqt.app` 选「打开」，或执行 `xattr -dr com.apple.quarantine snailqt.app`。
+>
 > Windows 下全盘索引需要管理员权限；标准权限可在「设置 → 索引」中添加常用文件夹或分区索引。
 
 ## 构建

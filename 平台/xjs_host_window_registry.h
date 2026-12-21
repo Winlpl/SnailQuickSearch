@@ -25,7 +25,8 @@ public:
     void UpdateAll();
 
     /* 引擎写队列落库后广播：评分/别名/词典写进库，各窗行缓存里的 alias/rating
-       可能已过期，必须清缓存再重绘（参照现有版 XjsInvalidateAllLists）。 */
+       可能已过期，必须清缓存再重绘（参照现有版 XjsInvalidateAllLists）；
+       评分还会让引擎结果重排，同时按文件ID把各窗选中/焦点/滚动归位。 */
     void BroadcastWritesLanded();
 
     /* 全部窗口当前搜索待渲染图标之和（设置-性能页）。 */

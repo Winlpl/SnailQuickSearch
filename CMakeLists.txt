@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(snailqt VERSION 1.0.0.5 LANGUAGES CXX)
+project(snailqt LANGUAGES CXX)
 enable_language(C)   # md4c 第三方 Markdown 解析器以 C 源编译（AI 助手 Qt 面板仍用它转 HTML）
 
 # ============================================================================
@@ -79,7 +79,6 @@ target_include_directories(xjs_core PUBLIC
     核心
  "${XJS_ENGINE_DIR}"
 )
-target_compile_definitions(xjs_core PRIVATE XJS_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(xjs_core PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
 
 add_library(xjs_app STATIC ${APP_SRCS})
@@ -88,7 +87,6 @@ target_include_directories(xjs_app PUBLIC
     核心
     "${XJS_ENGINE_DIR}"
 )
-target_compile_definitions(xjs_app PRIVATE XJS_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(xjs_app PUBLIC xjs_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
 
 # 界面层静态库：目录内已无平台宿主/插件实现头 include；平台实现只在 exe 与端口适配器里。
@@ -100,7 +98,6 @@ target_include_directories(xjs_ui PUBLIC
     绘图
     "${XJS_ENGINE_DIR}"
 )
-target_compile_definitions(xjs_ui PRIVATE XJS_APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(xjs_ui PUBLIC xjs_app xjs_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
 
 # 最小核心回归：不启动 Qt GUI 事件循环，只跑核心/应用的纯函数与文件存储。
@@ -130,19 +127,35 @@ set_target_properties(snailqt PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${XJS_OUTPUT_DIR}"
     RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${XJS_OUTPUT_DIR}")
 
-# 软件版本唯一来源 = 本文件 project(VERSION)。C++ 只读 applicationVersion；
-# Windows 再把同一份数值编进 VERSIONINFO，资源管理器“详细信息”与关于页同源。
-target_compile_definitions(snailqt PRIVATE XJS_APP_VERSION="${PROJECT_VERSION}")
+# 软件版本唯一来源 = 构建时刻（年.月.日.小时，如 2026.12.21.21）。
+# 不再手维护版本号：每次构建由 snailqt_build_version 重算，C++ 读生成的 xjs_build_version.h，
+# Windows 的 VERSIONINFO 与 macOS 的 Info.plist 同步同一份版本。
+# 时刻统一按北京时间（UTC+8）取，三平台构建机时区不同也不会让版本号漂移。
+set(XJS_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(XJS_VERSION_HEADER "${XJS_GEN_DIR}/xjs_build_version.h")
+file(MAKE_DIRECTORY "${XJS_GEN_DIR}")
+set(_xjs_ver_args "-DXJS_VERSION_HEADER=${XJS_VERSION_HEADER}")
 if(WIN32)
     set(XJS_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/资源/snailsearch.ico")
     if(NOT EXISTS "${XJS_APP_ICON}")
         message(FATAL_ERROR "找不到应用图标: ${XJS_APP_ICON}")
     endif()
-    configure_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/资源/win/snailqt_version.rc.in"
-        "${CMAKE_CURRENT_BINARY_DIR}/snailqt_version.rc"
-        @ONLY)
-    target_sources(snailqt PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/snailqt_version.rc")
+    set(XJS_VERSION_RC "${XJS_GEN_DIR}/snailqt_version.rc")
+    set_source_files_properties("${XJS_VERSION_RC}" PROPERTIES GENERATED TRUE)
+    list(APPEND _xjs_ver_args
+        "-DXJS_VERSION_RC=${XJS_VERSION_RC}"
+        "-DXJS_VERSION_TEMPLATE=${CMAKE_CURRENT_SOURCE_DIR}/资源/win/snailqt_version.rc.in"
+        "-DXJS_APP_ICON=${XJS_APP_ICON}")
+endif()
+add_custom_target(snailqt_build_version
+    COMMAND ${CMAKE_COMMAND} ${_xjs_ver_args}
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildVersion.cmake"
+    COMMENT "计算构建版本号（编译时刻 年.月.日.小时）"
+    VERBATIM)
+add_dependencies(snailqt snailqt_build_version)
+target_include_directories(snailqt PRIVATE "${XJS_GEN_DIR}")
+if(WIN32)
+    target_sources(snailqt PRIVATE "${XJS_VERSION_RC}")
 endif()
 
 if(APPLE)
@@ -153,12 +166,13 @@ if(APPLE)
         PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
     target_sources(snailqt PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/资源/mac/snailsearch.icns")
+    string(TIMESTAMP XJS_BUNDLE_VERSION_INITIAL "%Y.%m.%d.%H")
     set_target_properties(snailqt PROPERTIES
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_BUNDLE_NAME "蜗牛快搜"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.snailquicksearch.snailqt"
-        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
-        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${XJS_BUNDLE_VERSION_INITIAL}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${XJS_BUNDLE_VERSION_INITIAL}"
         MACOSX_BUNDLE_ICON_FILE "snailsearch.icns"
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/资源/mac/Info.plist.in"
     )
@@ -175,6 +189,14 @@ if(APPLE)
                 VERBATIM)
         endif()
     endif()
+    # 链接时 CMake 会用配置期版本重写 Info.plist；这里同步成构建期生成头里的同一份版本号。
+    add_custom_command(TARGET snailqt POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            "-DXJS_PATCH_PLIST=$<TARGET_BUNDLE_DIR:snailqt>/Contents/Info.plist"
+            "-DXJS_VERSION_HEADER=${XJS_VERSION_HEADER}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildVersion.cmake"
+        COMMENT "同步 Info.plist 版本号为构建版本号"
+        VERBATIM)
 endif()
 
 target_include_directories(snailqt PRIVATE
@@ -205,6 +227,31 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/资源/snailsearch.ico" "$<TARGET_FILE_DIR:snailqt>/snailsearch.ico"
         COMMENT "拷贝引擎 DLL 与窗口图标到输出目录")
+
+    # VC 运行库随包（app-local）：snailqt.exe 与 Qt6*.dll 都链动态 CRT，windeployqt 只部署
+    # Qt 自己的 DLL，不带 MSVCP140 / VCRUNTIME140 这一组；目标机没装「VC++ 2015-2022 运行库」
+    # 时双击直接报「找不到 MSVCP140.dll，无法继续执行代码」。微软允许把这组 redist DLL 与
+    # 程序同目录分发，这里从 VS 安装目录的 Redist 拷一份到输出目录，输出目录即可直接打包。
+    # 做成每次构建都对齐的独立目标（不是 POST_BUILD）：输出目录被清空而 exe 没重链时也要补回来。
+    string(REGEX REPLACE "/VC/Tools/MSVC/.*$" "/VC/Redist/MSVC"
+        XJS_VC_REDIST_ROOT "${CMAKE_CXX_COMPILER}")
+    file(GLOB XJS_VC_CRT_DIRS "${XJS_VC_REDIST_ROOT}/[0-9]*/x64/Microsoft.VC*.CRT")
+    list(SORT XJS_VC_CRT_DIRS)
+    list(LENGTH XJS_VC_CRT_DIRS _xjs_crt_n)
+    if(_xjs_crt_n EQUAL 0)
+        message(FATAL_ERROR
+            "找不到 VS 的 VC 运行库 redist 目录（期望 ${XJS_VC_REDIST_ROOT}/<版本号>/x64/Microsoft.VC*.CRT）："
+            "输出目录必须随包携带 MSVCP140/VCRUNTIME140 等 DLL，否则没装 VC++ 运行库的机器无法启动")
+    endif()
+    math(EXPR _xjs_crt_last "${_xjs_crt_n} - 1")
+    list(GET XJS_VC_CRT_DIRS ${_xjs_crt_last} XJS_VC_CRT_DIR)   # 版本号目录按名称排序，取最新一份
+    file(GLOB XJS_VC_CRT_DLLS "${XJS_VC_CRT_DIR}/*.dll")
+    add_custom_target(snailqt_vc_runtime ALL
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${XJS_VC_CRT_DLLS} "$<TARGET_FILE_DIR:snailqt>/"
+        DEPENDS snailqt
+        COMMENT "补齐 VC 运行库（MSVCP140/VCRUNTIME140 等）到输出目录"
+        VERBATIM)
 else()
     find_library(XJS_ENGINE_LIB NAMES xunjieso
         PATHS

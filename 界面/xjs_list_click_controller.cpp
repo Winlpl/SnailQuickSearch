@@ -107,4 +107,11 @@ ListClickController::AggRelease ListClickController::ResolveAgg(const AggRelease
     return out;
 }
 
+void ListClickController::Cancel() {
+    m_slowRenPendIdx = -1;
+    m_openPendIdx = -1;
+    m_openPendId = -1;
+    m_aggTogglePend = -1;
+}
+
 }   // namespace xjs

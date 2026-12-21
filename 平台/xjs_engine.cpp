@@ -96,10 +96,10 @@ QString Engine::Version() const {
 
 QString Engine::DatabasePath() const { return DbPath(); }
 
-/* 软件版本（关于页复制版本信息/检查更新共用）：唯一来源 = CMake `project(VERSION)`，
-   启动时写入 QCoreApplication::applicationVersion；Windows 同一数值由 CMake 配置进
-   VERSIONINFO，资源管理器“详细信息”与这里同源。引擎版本只作“搜索核心版本”显示，
-   不再冒充软件版本。 */
+/* 软件版本（关于页复制版本信息/检查更新共用）：唯一来源 = 编译时刻（年.月.日.小时，
+   构建期由 cmake/BuildVersion.cmake 生成 xjs_build_version.h），启动时写入
+   QCoreApplication::applicationVersion；Windows VERSIONINFO / macOS Info.plist 同源。
+   引擎版本只作“搜索核心版本”显示，不再冒充软件版本。 */
 QString AppVersionText() {
     return QCoreApplication::applicationVersion();
 }

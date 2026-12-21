@@ -2027,7 +2027,7 @@ void UrlProtocol::ApplyRequest(XjsHostWindow* w, const UrlReq& req, bool existed
     if (searchNow) {
         w->StartSearch(true, record);
     } else if (!sortPendField.isEmpty()) {
-        w->ApplyDirSortField(sortPendField, sortPendAsc);
+        w->ApplyUrlSortField(sortPendField, sortPendAsc);
     }
 
     /* 文件动作与搜索可并存；失败只回执，不打断查询。 */
@@ -2107,9 +2107,8 @@ void XjsHostWindow::OpenUrlRunTarget(const QString& path) {
         return;
     }
     if (fileId >= 0 && m_session.Cfg().openScore > 0) {
-        /* 与列表打开同一入口：写队列忙时排队，落库后注册表统一清缓存 */
-        if (m_win.Eng().SubmitRating(fileId, m_session.Cfg().openScore) == Engine::WriteResult::Done)
-            m_win.ClearRowCache();
+        /* 与列表打开同一入口：写队列忙时排队，落库后注册表统一清缓存并按文件ID归位选中 */
+        m_win.Eng().SubmitRating(fileId, m_session.Cfg().openScore);
     }
     OpenPath(path, m_session.Cfg().elevation, m_session.Cfg().asyncOpen);
     if (m_session.Cfg().openHide) hide();

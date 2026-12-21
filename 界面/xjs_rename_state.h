@@ -18,6 +18,7 @@ class RenameState {
 public:
     bool Active() const { return m_active; }
     int  Index() const { return m_idx; }
+    int  FileId() const { return m_fileId; }   /* 正在改名的文件ID（结果重排后按它找回新行号） */
     int  TargetIndex() const { return m_active ? m_idx : -1; }
     bool Dragging() const { return m_dragging; }
     const QString& OldPath() const { return m_oldPath; }
@@ -25,19 +26,24 @@ public:
     bool IsDir() const { return m_isDir; }
 
     /* 进入编辑态：旧路径/旧名/目录标志定格；drag 复位。文本编辑状态由调用方初始化。 */
-    void Begin(int idx, const QString& oldPath, const QString& oldName, bool isDir) {
+    void Begin(int idx, int fileId, const QString& oldPath, const QString& oldName, bool isDir) {
         m_active = true;
         m_idx = idx;
+        m_fileId = fileId;
         m_oldPath = oldPath;
         m_oldName = oldName;
         m_isDir = isDir;
         m_dragging = false;
     }
 
+    /* 结果换血后行号位移：按文件ID找回同一文件的新行号（编辑态不动）。 */
+    void SetIndex(int idx) { m_idx = idx; }
+
     /* 退出编辑态：只清会话三态，旧路径/旧名按原实现保留。 */
     void EndEditing() {
         m_active = false;
         m_idx = -1;
+        m_fileId = -1;
         m_dragging = false;
     }
 
@@ -53,6 +59,7 @@ public:
 private:
     bool    m_active = false;
     int     m_idx = -1;
+    int     m_fileId = -1;
     bool    m_dragging = false;
     QString m_oldPath;
     QString m_oldName;

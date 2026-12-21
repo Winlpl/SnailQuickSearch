@@ -31,8 +31,9 @@ struct xjs_sql_group_batch_row;
 namespace xjs {
 
 /* 软件版本唯一来源：关于页/复制版本信息/检查更新共用。
-   CMake project(VERSION) 是唯一事实源，启动时写入 applicationVersion；Windows 的
-   VERSIONINFO 也由同一数值生成。引擎版本单独保留，只作搜索核心版本显示。 */
+   版本号 = 编译时刻（年.月.日.小时，cmake/BuildVersion.cmake 构建期生成），启动时写入
+   applicationVersion；Windows 的 VERSIONINFO 也由同一时刻生成。引擎版本单独保留，
+   只作搜索核心版本显示。 */
 QString AppVersionText();
 
 /* 引擎适配：全程序唯一允许出现 xjs_* 引擎 API 的地方（界面对它一无所知）。 */

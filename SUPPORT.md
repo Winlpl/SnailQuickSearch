@@ -9,7 +9,7 @@
 请使用 [Issue 模板](https://github.com/Winlpl/SnailQuickSearch/issues/new/choose) 提交，并附上：
 
 - 操作系统与版本（Windows 10/11、Linux 发行版、macOS 版本）
-- 蜗牛快搜版本（例如 v1.0.0.5）
+- 蜗牛快搜版本（例如 v2026.12.21.21）
 - 复现步骤、实际结果与预期结果
 - 相关截图、日志或搜索条件（注意打码隐私信息）
 

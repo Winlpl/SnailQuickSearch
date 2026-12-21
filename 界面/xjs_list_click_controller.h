@@ -90,6 +90,9 @@ public:
     /* 聚合组行松开；hadPending=false 时宿主继续走框选/其他分支。 */
     AggRelease ResolveAgg(const AggReleaseInput& in);
 
+    /* 松开丢失后候选已死：只清“本次按下”的三类待定，双击时序（上一击的行/时刻）不动。 */
+    void Cancel();
+
 private:
     int     m_slowRenPendIdx = -1;
     QPointF m_slowRenPt;

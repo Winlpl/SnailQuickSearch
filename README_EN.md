@@ -70,6 +70,8 @@ Download the archive for your platform from [Releases](https://github.com/Winlpl
 | Linux x64 | `SnailQuickSearch-<version>-linux-x64.tar.gz` | Extract and run `snailqt.sh` |
 | macOS x64 | `SnailQuickSearch-<version>-macos-x64.zip` | Extract and open `snailqt.app` |
 
+> Requirements: the Windows archive bundles the required VC++ runtime, so nothing else needs to be installed. The Linux archive targets 64-bit desktop distributions comparable to or newer than Ubuntu 22.04 / Debian 12 / Fedora 36 (glibc ≥ 2.34); Qt and common runtime libraries are bundled. The macOS archive is Intel x64 (runs on Apple Silicon via Rosetta 2) and requires macOS 11+. The app is ad-hoc signed; if macOS warns that the developer cannot be verified on first launch, right-click `snailqt.app` and choose Open, or run `xattr -dr com.apple.quarantine snailqt.app`.
+>
 > Full-disk indexing on Windows requires administrator privileges. With standard privileges, add the folders or drives you want to index in Settings → Index.
 
 ## Build

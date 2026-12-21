@@ -84,4 +84,11 @@ void ListGestureController::EndMarquee() {
     m_marqueeOn = false;
 }
 
+void ListGestureController::Cancel() {
+    m_dragFiles = false;
+    m_rowPendIdx = -1;
+    m_rowPendId = -1;
+    m_marqueeOn = false;
+}
+
 } // namespace xjs

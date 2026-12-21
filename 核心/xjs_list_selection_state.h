@@ -17,20 +17,26 @@ namespace xjs {
 
 class ListSelectionState {
 public:
-    void ClearAnchor() { m_anchor = -1; }
-    void SetAnchor(int row) { m_anchor = row; }
-    /* 只在没有锚点时落一个（原 `if (m_selAnchor < 0) m_selAnchor = idx`）。 */
-    void EnsureAnchor(int row) { if (m_anchor < 0) m_anchor = row; }
+    void ClearAnchor() { m_anchor = -1; m_anchorId = -1; }
+    /* 锚点行号与那一刻的文件ID一起记：引擎结果重排后旧行号可能已是别的文件，
+       恢复锚点必须按文件ID找回（锚点!=焦点行时没有别的快照可依）。 */
+    void SetAnchor(int row, int fileId) { m_anchor = row; m_anchorId = row >= 0 ? fileId : -1; }
+    /* 只在没有锚点时才落，语义同 SetAnchor。 */
+    void EnsureAnchor(int row, int fileId) { if (m_anchor < 0) SetAnchor(row, fileId); }
     int Anchor() const { return m_anchor; }
+    int AnchorId() const { return m_anchorId; }
     bool HasAnchor() const { return m_anchor >= 0; }
 
-    /* SetResults 之前：旧锚点行对应的文件ID；越界/无锚点回 -1。 */
-    int AnchorFileId(const QVector<int>& oldIds) const { return oldIds.value(m_anchor, -1); }
+    /* SetResults 之前：按文件ID恢复锚点时的首选来源（锚点不是文件行时回 -1）。 */
+    int AnchorFileId(const QVector<int>& oldIds) const {
+        return m_anchorId >= 0 ? m_anchorId : oldIds.value(m_anchor, -1);
+    }
 
     /* SetResults 之后：按旧文件ID落到新行号。focusValid=false 时清锚点
        （结果换血后不拿旧锚点扩选）；树重建在没有焦点行时仍允许按文件ID恢复。 */
     void RemapAnchor(int fileId, int newRow, bool focusValid) {
         m_anchor = (focusValid && fileId >= 0) ? newRow : -1;
+        m_anchorId = m_anchor >= 0 ? fileId : -1;
     }
 
     void MarkFirstPending() { m_firstPending = true; }
@@ -45,6 +51,7 @@ public:
 
 private:
     int  m_anchor = -1;          /* Shift 连选锚点行；-1 = 无 */
+    int  m_anchorId = -1;        /* 锚点那一刻的文件ID（组行/空锚点 = -1） */
     bool m_firstPending = false; /* 回车落在在途搜索：完成后再选首项 */
 };
 

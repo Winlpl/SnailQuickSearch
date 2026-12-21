@@ -375,6 +375,8 @@ private:
     bool FilterScrollPress(const QPointF& pt);
     bool FilterScrollMove(const QPointF& pt);
     void FilterScrollRelease();
+    /* 松开丢失后的统一收口：左键已不在按下状态时把所有拖动/待定一次清掉 */
+    void CancelDeadGestures();
 
     /* 搜索流水线：文字变化 → 立即提交（现有版逐字即搜，无节流）→ 100ms 轮询 → 落结果 */
     void ScheduleSearch(bool record = true);
@@ -424,6 +426,9 @@ private:
     void RefreshStatus();
 
     void SelectRow(int idx, bool scrollIntoView);
+    /* Shift 锚点唯一写入口：行号连同那一刻的文件ID一起记（结果重排后按ID找回原文件） */
+    void SetSelAnchor(int row);
+    void EnsureSelAnchor(int row);
     void NotifySelectionChanged();
     void EnsureRowVisible(int idx);
     /* 键盘导航落地：无修饰=单选；Shift=锚点扩选；Ctrl=只移焦点（不动选中/锚点） */
@@ -449,6 +454,9 @@ private:
     bool ListMarqueeAutoScrollStep(const QPointF& pt, qint64 nowMs);
     void ListMarqueeScrollEnsureTimer();
     void ListMarqueeScrollStop();
+    /* 框选松开的终态补刷（空白 / 未选行 / 组行三种起手共用）：
+       拖动期主选中项与预览是冻结的，松开才把主选中项落到最终选区并通知一次。 */
+    void FinishMarqueeRelease();
     /* 清空“结果视图”：平铺行 + 聚合组行 + 路径组树 + 总数一起还回去。
        搜索失败/清空输入时只清 SetResults 会把上一轮的组行留在屏上（MCP 实测）。 */
     void ClearResultRows();
@@ -757,8 +765,10 @@ private:
     void ApplyDirSort(int key, bool asc);
     /* 树排序键 → 表头字段名（"文件名" / "统计结果" / "文件大小" / "修改时间"）。 */
     QString DirSortFieldName() const;
-    /* URL / MCP 的 sort= 落到树里（树已建好就立刻重排；没建好只记引擎排序，建树时接手）。 */
-    void ApplyDirSortField(const QString& field, bool asc);
+    /* URL / MCP（sort_view）的 sort=：不给新搜索、只改排序时调用（引擎 SetSortField 已原地重排当前结果）。
+       目录树 = 树已建好就立刻重排兄弟（没建树只记引擎排序，建树时接手）；
+       平铺列表 = 表头排序态 + 宿主选中/焦点/锚点按文件ID归位。 */
+    void ApplyUrlSortField(const QString& field, bool asc);
 
     SearchRunState m_run;             /* 本轮搜索：指纹 / 查询键 / 在途 / 字段拒态 */
     quint64 m_searchSerial = 0;       /* 每次 StartSearch 递增：延迟释放的唯一代际判据 */

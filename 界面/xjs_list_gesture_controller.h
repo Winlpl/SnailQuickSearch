@@ -48,6 +48,9 @@ public:
     RowRelease TakeRowGesture();
     /* 框选松开/取消：只复位 marqueeOn，moved 同样保留到下一次 Press。 */
     void EndMarquee();
+    /* 松开丢失（失焦 / 弹层抢走 / 窗口收起）后手势已死：清 drag/rowPend/marqueeOn；
+       moved 按同口径留到下一次 Press 复位。不结账、不返回任何动作。 */
+    void Cancel();
 
     bool MarqueeOn() const { return m_marqueeOn; }
     bool MarqueeMoved() const { return m_marqueeMoved; }

@@ -39,6 +39,15 @@ public:
     bool Release(const QPointF& pt, int* cmd, bool* closeRequested);
     void Drag(const QPointF& pt);
 
+    /* 松开丢失（失焦 / 弹层抢走）后手势已死：清平移拖动与工具条按下态；返回是否真有挂起态。
+       不收口 = 图面跟着指针走，且下一次工具条松开会被旧拖动当成"点击关闭"吞掉。 */
+    bool CancelGesture() {
+        const bool had = m_lbDragging || m_lbPress != 0;
+        m_lbDragging = false;
+        m_lbPress = 0;
+        return had;
+    }
+
     bool Dragging() const { return m_lbDragging; }
     bool Pannable() const { return m_lbPannable; }
     QRectF ImageRect() const { return m_lbImgRect; }

@@ -1,5 +1,6 @@
 #include "xjs_update_service.h"
 
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
@@ -83,8 +84,21 @@ bool UpdateService::Check() {
         QString url = o.value(QStringLiteral("下载地址")).toString().trimmed();
         if (!url.startsWith(QString::fromLatin1(kUpdateHome)))
             url = QString::fromLatin1(kUpdateHome);   /* 缺失/越界 = 官网兜底 */
-        emit updateAvailable(latest,
-                             o.value(QStringLiteral("更新说明")).toString().trimmed(), url);
+        QString notes = o.value(QStringLiteral("更新说明")).toString().trimmed();
+        /* 更新日志[]：官网后台「版本发布」录入的改动条目，接在更新说明后面逐条列出。
+           确认卡没有滚动条、按行数长高（每行约 33 个汉字），所以最多列 6 条、单条截到 60 字；
+           完整日志在官网 /changelog，弹窗按钮就是去下载页。清单没有该字段时这里什么都不加，老清单照常工作。 */
+        const QJsonArray log = o.value(QStringLiteral("更新日志")).toArray();
+        int shown = 0;
+        for (const QJsonValue& v : log) {
+            if (shown >= 6) break;
+            QString line = v.toString().trimmed();
+            if (line.isEmpty()) continue;
+            if (line.size() > 60) line = line.left(60) + QStringLiteral("…");
+            notes += (notes.isEmpty() ? QStringLiteral("• ") : QStringLiteral("\n• ")) + line;
+            ++shown;
+        }
+        emit updateAvailable(latest, notes, url);
     });
     return true;
 }

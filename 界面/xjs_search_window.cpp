@@ -970,6 +970,10 @@ bool XjsSearchWindow::SelectionDrifted() const {
        数量变化的换血路径仍会按文件ID重映射，这里只守住普通多选场景。 */
     if (m_selection.Rows().size() > 4096) return false;
     if (!m_selection.IdsValid()) return false;   /* 没快照就不猜，交给换血路径 */
+    /* 主选中行单独核对：多选里重排后主选中行可能落到另一个“仍在选中集里”的文件上 */
+    const int selId = m_selection.SelId();
+    const int si = m_selection.SelIndex();
+    if (selId >= 0 && (si < 0 || si >= m_results.Count() || m_results.IdAt(si) != selId)) return true;
     /* 用“选中那一刻记下的 ID 表”核对：任何一行现在装的文件不在表里 = 行号已错位。
        这比逐行 IndexOfFileId 便宜得多（后者在空词直读 500 万行时是一次线性全扫）。 */
     QSet<int> ids;
@@ -1014,6 +1018,7 @@ void XjsSearchWindow::ApplyResultSource(int count, const QVector<int>* localIds,
        剪切灰显仍按行号记（参照 g_cutSet 口径，换血即作废）。 */
     m_selection.CutRows().clear();
     const int oldCount = m_results.Count();
+    const int renameId = m_rename.Active() ? m_rename.FileId() : -1;   /* 换血前快照：行内重命名按ID找回行 */
     /* 选中/主选中/焦点的文件ID必须用“选中那一刻”的快照：调用这条时引擎结果往往已经
        先换血了（同步新增/删除、软重跑完成），再拿 rows/SelIndex 问 IdAt 得到的是
        新结果里同一行号上的另一个文件 —— 行号整体位移时选中就会甩到相邻文件上。 */
@@ -1117,6 +1122,13 @@ void XjsSearchWindow::ApplyResultSource(int count, const QVector<int>* localIds,
         m_selection.SetFocusId(newFocusRow >= 0 ? focusId : -1);
     } else {
         m_selection.ClearFileIds();   /* 没快照/全选档：保持旧的按行折叠口径 */
+    }
+    /* 正在行内改名的文件被重排顶开：编辑框跟文件走到新行；文件已不在结果里就收掉编辑态
+       （提交按 OldPath 走，行号只影响编辑框画在哪一行）。 */
+    if (renameId >= 0 && m_rename.Active()) {
+        const int newRenameRow = RowOfFileId(renameId);
+        if (newRenameRow >= 0) m_rename.SetIndex(newRenameRow);
+        else m_rename.EndEditing();
     }
     if (!samePrefix) {
         m_scroll.ResetOffsets();
@@ -2042,7 +2054,7 @@ bool XjsSearchWindow::RenameStart(int idx) {
             m_renEdit.selEnd = dot;
         }
     }
-    m_rename.Begin(idx, oldPath, oldName, rd.isDir);
+    m_rename.Begin(idx, fileId, oldPath, oldName, rd.isDir);
     RenameEnsureCaretVisible();
     return true;
 }

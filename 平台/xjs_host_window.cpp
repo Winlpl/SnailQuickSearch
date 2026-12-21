@@ -2144,10 +2144,14 @@ void XjsHostWindow::FinishSearch(int fingerprint) {
     /* 结果换血：选中/焦点/主选中按文件ID重映射（增量期已点过的行不丢）；
        宿主侧的 Shift 锚点同一口径按文件ID找回，别拿旧行号扩选到别的文件。
        锚点通常就是焦点行 —— 焦点ID在选定那一刻已快照，别拿旧行号问新结果。 */
-    const int anchorFileId = (m_sel.Anchor() >= 0 && m_sel.Anchor() == m_win.FocusRow() &&
-                              m_win.SelectionFocusFileId() >= 0)
-                                 ? m_win.SelectionFocusFileId()
-                                 : m_win.IdAt(m_sel.Anchor());
+    /* 锚点按选中那一刻记下的文件ID找回（锚点!=焦点行时旧行号在重排后的结果里已是别的文件）；
+       没记到ID（组行锚点等）再看焦点快照，最后才退旧行号口径 */
+    const int anchorFileId = m_sel.AnchorId() >= 0
+                                 ? m_sel.AnchorId()
+                                 : ((m_sel.Anchor() >= 0 && m_sel.Anchor() == m_win.FocusRow() &&
+                                     m_win.SelectionFocusFileId() >= 0)
+                                        ? m_win.SelectionFocusFileId()
+                                        : m_win.IdAt(m_sel.Anchor()));
     if (isAgg) {
         m_win.SetResults(ids);          /* 组行/目录节点行是宿主本地拼装，UI 持有行表 */
     } else {
@@ -2219,10 +2223,14 @@ void XjsHostWindow::RefreshAfterSync() {
        fetchRange 时按 SDK 文件ID反查新索引下发 selectIndices）。
        行 ID 不复制整表：引擎结果对象已经是行号→ID 的事实源，UI 只拿结果数。
        锚点同口径：焦点行有快照就用快照ID，别拿旧行号问已经换过血的结果。 */
-    const int anchorFileId = (m_sel.Anchor() >= 0 && m_sel.Anchor() == m_win.FocusRow() &&
-                              m_win.SelectionFocusFileId() >= 0)
-                                 ? m_win.SelectionFocusFileId()
-                                 : m_win.IdAt(m_sel.Anchor());
+    /* 锚点按选中那一刻记下的文件ID找回（锚点!=焦点行时旧行号在重排后的结果里已是别的文件）；
+       没记到ID（组行锚点等）再看焦点快照，最后才退旧行号口径 */
+    const int anchorFileId = m_sel.AnchorId() >= 0
+                                 ? m_sel.AnchorId()
+                                 : ((m_sel.Anchor() >= 0 && m_sel.Anchor() == m_win.FocusRow() &&
+                                     m_win.SelectionFocusFileId() >= 0)
+                                        ? m_win.SelectionFocusFileId()
+                                        : m_win.IdAt(m_sel.Anchor()));
     Engine* engineForIds = &eng;
     m_win.SetEngineResults(total, [engineForIds](int row) { return engineForIds->IdAt(row); });
     m_sel.RemapAnchor(anchorFileId, m_win.RowOfFileId(anchorFileId), m_win.FocusRow() >= 0);
@@ -2544,7 +2552,7 @@ void XjsHostWindow::RestoreSoftRefreshSelection() {
             m_win.ToggleSelected(row);
         }
     }
-    if (first >= 0) m_sel.SetAnchor(first);
+    if (first >= 0) SetSelAnchor(first);
     m_win.SetScroll(scroll);
     NotifySelectionChanged();
 }
@@ -3453,7 +3461,7 @@ void XjsHostWindow::keyPressEvent(QKeyEvent* ev) {
                 while (first < m_win.RowCount() && m_win.IdAt(first) < 0) ++first;   /* 聚合组行不是文件 */
                 if (first < m_win.RowCount()) {
                     m_win.SetSelectedIndex(first);
-                    m_sel.SetAnchor(first);
+                    SetSelAnchor(first);
                     FocusSearch(false);
                     EnsureRowVisible(first);
                     RefreshStatus();
@@ -3914,10 +3922,18 @@ void XjsHostWindow::NotifySelectionChanged() {
     PreparePreview();
 }
 
+void XjsHostWindow::SetSelAnchor(int row) {
+    m_sel.SetAnchor(row, row >= 0 ? m_win.IdAt(row) : -1);
+}
+
+void XjsHostWindow::EnsureSelAnchor(int row) {
+    if (!m_sel.HasAnchor()) SetSelAnchor(row);
+}
+
 void XjsHostWindow::SelectRow(int idx, bool scrollIntoView) {
     if (idx < 0 || idx >= m_win.RowCount()) return;
     m_win.SetSelectedIndex(idx);
-    m_sel.SetAnchor(idx);
+    SetSelAnchor(idx);
     if (scrollIntoView) EnsureRowVisible(idx);
     update();
     NotifySelectionChanged();
@@ -3944,13 +3960,13 @@ void XjsHostWindow::MoveFocusRow(int next, bool shift, bool ctrl) {
         if (anchor < 0) anchor = m_win.FocusRow();
         if (anchor < 0) anchor = next;
         m_win.SelectRange(anchor, next);
-        m_sel.SetAnchor(anchor);
+        SetSelAnchor(anchor);
         RefreshStatus();
     } else if (ctrl) {
         m_win.SetFocusRow(next);
     } else {
         m_win.SetSelectedIndex(next);
-        m_sel.SetAnchor(next);
+        SetSelAnchor(next);
         RefreshStatus();
     }
     EnsureRowVisible(next);
@@ -3979,7 +3995,7 @@ void XjsHostWindow::SelectRowWithModifiers(int idx, Qt::KeyboardModifiers mod, b
     if (idx < 0 || idx >= m_win.RowCount()) return;
     if (mod & Qt::ControlModifier) {
         m_win.ToggleSelected(idx);
-        m_sel.SetAnchor(idx);
+        SetSelAnchor(idx);
     } else if ((mod & Qt::ShiftModifier) && !extendAnchor && m_sel.HasAnchor()) {
         m_win.SelectRange(m_sel.Anchor(), idx);
     } else {
@@ -4062,10 +4078,10 @@ void XjsHostWindow::OpenFileId(int fileId) {
         RefreshStatus();
         return;
     }
-    /* 打开加分走写队列：内容搜索持读锁时不能直写（会卡到整轮搜完），排队后落库再广播清缓存 */
-    if (m_session.Cfg().openScore > 0 &&
-        m_win.Eng().SubmitRating(fileId, m_session.Cfg().openScore) == Engine::WriteResult::Done)
-        m_win.ClearRowCache();   /* 评分已写库，缓存行里的 rating 可能已过期 */
+    /* 打开加分走写队列：内容搜索持读锁时不能直写（会卡到整轮搜完）；落库后由
+       BroadcastWritesLanded 统一清缓存、按文件ID把选中/焦点归位（评分改序会重排结果） */
+    if (m_session.Cfg().openScore > 0)
+        m_win.Eng().SubmitRating(fileId, m_session.Cfg().openScore);
     /* 设置-打开：asyncOpen = 工作线程启动（不卡 UI）；elevation = 继承本程序管理员令牌，
        关 = 借 Explorer Shell 通道以标准权限打开（委托动词/zip 等仍由 Shell 展开）。 */
     OpenPath(path, m_session.Cfg().elevation, m_session.Cfg().asyncOpen);
@@ -4244,6 +4260,23 @@ void XjsHostWindow::ListMarqueeScrollStop() {
     if (m_mqTimerId) { killTimer(m_mqTimerId); m_mqTimerId = 0; }
 }
 
+/* 框选松开的终态补刷：停自动滚表 + 解除武装 + 主选中项落到最终选区 + 通知一次。
+   拖动期主选中项与预览是冻结的（参照 XjsMarqueeMoved 闸），不补这一下预览就停在拖动前的行，
+   插件也收不到选中事件。空白 / 未选行 / 组行三种起手的松开都走这里。 */
+void XjsHostWindow::FinishMarqueeRelease() {
+    ListMarqueeScrollStop();
+    m_listGesture.EndMarquee();
+    int first = -1;
+    for (const int row : m_win.SelectedRows()) {
+        if (m_win.IdAt(row) < 0) continue;
+        if (first < 0 || row < first) first = row;
+    }
+    m_win.SetSelIndexKeepRows(first);
+    m_win.SetMarqueeRect(QRectF(), false);
+    update();
+    NotifySelectionChanged();
+}
+
 /* ==================== 会话导航（参照 XjsHistoryNav/XjsRecallQuery） ==================== */
 
 void XjsHostWindow::NavGo(int dir) {
@@ -4362,7 +4395,7 @@ void XjsHostWindow::RebuildAggList(int focusGroup) {
     /* rows 已由引擎与 m_agg 共享同一份，无需再次整表拷贝 */
     /* 展开/折叠/组排序让成员行整体位移：选中/主选中/焦点由 SetResults 按文件ID重映射，
        幸存成员行的多选不丢（参照 XjsAggRebuildPreservingSelection）；锚点同一口径 */
-    const int anchorFileId = m_win.IdAt(m_sel.Anchor());
+    const int anchorFileId = m_sel.AnchorId() >= 0 ? m_sel.AnchorId() : m_win.IdAt(m_sel.Anchor());
     m_win.SetResults(ids);
     m_win.SetTotalCount(m_agg.GroupCount());
     int focusRow = -1;
@@ -4375,7 +4408,7 @@ void XjsHostWindow::RebuildAggList(int focusGroup) {
        展开/折叠不碰已有的成员行选中集 */
     if (focusRow >= 0) {
         m_win.SetFocusRow(focusRow);
-        m_sel.SetAnchor(focusRow);
+        SetSelAnchor(focusRow);
     } else {
         m_sel.RemapAnchor(anchorFileId, m_win.RowOfFileId(anchorFileId), true);
     }
@@ -4716,7 +4749,7 @@ void XjsHostWindow::RebuildDirRows(const QString& focusPath) {
     m_win.Eng().SetTreeMembers(m_dir.Members());
     SyncDirExpandedToWindow();
     /* 展开/折叠让成员行整体位移：选中/主选中/焦点由 SetResults 按文件 ID 重映射 */
-    const int anchorFileId = m_win.IdAt(m_sel.Anchor());
+    const int anchorFileId = m_sel.AnchorId() >= 0 ? m_sel.AnchorId() : m_win.IdAt(m_sel.Anchor());
     m_win.SetResults(ids);
     int focusRow = -1;
     if (!focusPath.isEmpty()) {
@@ -4729,7 +4762,7 @@ void XjsHostWindow::RebuildDirRows(const QString& focusPath) {
     }
     if (focusRow >= 0) {
         m_win.SetFocusRow(focusRow);   /* 节点行不是文件：只保留焦点行号（同平铺组行） */
-        m_sel.SetAnchor(focusRow);
+        SetSelAnchor(focusRow);
     } else {
         m_sel.RemapAnchor(anchorFileId, m_win.RowOfFileId(anchorFileId), true);
     }
@@ -4765,15 +4798,21 @@ void XjsHostWindow::ApplyDirSort(int key, bool asc) {
     RebuildDirRows(focusPath);   /* 内部自己保滚动与选中 */
 }
 
-/* URL / MCP（sort_view）的 sort=：树已建好就立刻重排；还没建树只记引擎排序，建树时接手。 */
-void XjsHostWindow::ApplyDirSortField(const QString& field, bool asc) {
-    if (!m_dir.Active()) return;
-    int key = -1;
-    if (field == QStringLiteral("文件名")) key = 0;
-    else if (field == QStringLiteral("统计结果")) key = 1;
-    else if (field == QStringLiteral("文件大小")) key = 2;
-    else if (field == QStringLiteral("修改时间")) key = 3;
-    if (key >= 0) ApplyDirSort(key, asc);
+/* URL / MCP（sort_view）的 sort=：不给新搜索、只改排序时调用（引擎 SetSortField 已原地重排当前结果）。
+   目录树 = 树已建好就立刻重排本层兄弟（还没建树只记引擎排序，建树时接手）；
+   平铺列表 = 同步表头排序态，并按文件ID把宿主选中/焦点/锚点/滚动归位（同评分落库那条路）。 */
+void XjsHostWindow::ApplyUrlSortField(const QString& field, bool asc) {
+    if (m_dir.Active()) {
+        int key = -1;
+        if (field == QStringLiteral("文件名")) key = 0;
+        else if (field == QStringLiteral("统计结果")) key = 1;
+        else if (field == QStringLiteral("文件大小")) key = 2;
+        else if (field == QStringLiteral("修改时间")) key = 3;
+        if (key >= 0) ApplyDirSort(key, asc);
+        return;
+    }
+    RefreshSortState();
+    RefreshAfterSync();
 }
 
 
@@ -5076,6 +5115,57 @@ void XjsHostWindow::FilterScrollRelease() {
     if (!m_filterScroll.End()) return;
     m_win.SetFilterScrollDragging(false);
     update();
+}
+
+/* 这些拖动与待定全靠“松开”结账，而松开可能收不到（失焦 / 弹层抢走 / 窗口自己收起）。
+   挂着不收口的后果：滚动条与分隔条继续跟手、框选自动滚表空转整窗重绘、
+   行待定在下一次松开时误选旧行、组行折叠被上一轮的待定吞掉、标题栏按钮误触发。
+   只在“左键已不在按下状态”时调用；没有任何挂起态时各分支早退，不产生重绘。 */
+void XjsHostWindow::CancelDeadGestures() {
+    bool changed = false;
+
+    /* 列表纵横滚动条：拖动 + 轨道连发 */
+    if (m_scrollbar.Active() || m_sbTrack.isActive()) { ScrollbarRelease(); changed = true; }
+    /* 分类栏横向滚动条 / 胶囊条滚动 */
+    if (m_filterScroll.Active()) { FilterScrollRelease(); changed = true; }
+    if (m_win.Tags().ScrollDragging()) { m_win.Tags().ScrollRelease(); changed = true; }
+    /* 预览滚动条：拖动 + 轨道连发 */
+    if (m_win.PreviewScrollbarDragging()) { m_win.PreviewScrollbarRelease(); changed = true; }
+    StopPreviewScrollbarTrack();
+    /* 侧栏滚动条 thumb */
+    if (m_win.SidebarThumbDragging() && m_win.SidebarThumbRelease()) changed = true;
+    /* 侧栏 / 预览分隔条：预览那条按下时抓了鼠标，要自己放掉；
+       宽度在拖动中已经改过，照松开口径落盘，别让屏幕上的宽度下次启动丢掉 */
+    if (m_splitter.Active()) {
+        const bool preview = m_splitter.Preview();
+        m_splitter.End();
+        m_win.SetSidebarDragging(false);
+        m_win.SetPreviewDragging(false);
+        if (preview) releaseMouse();
+        PersistConfig();
+        changed = true;
+    }
+
+    /* 列表行手势 + 点击候选：框选还在就一并收掉橡皮筋；自动滚表无条件停（40ms 一拍） */
+    const bool marqueeOn = m_listGesture.MarqueeOn();
+    m_listGesture.Cancel();
+    m_listClick.Cancel();
+    ListMarqueeScrollStop();
+    if (marqueeOn) {
+        m_win.SetMarqueeRect(QRectF(), false);
+        changed = true;
+    }
+
+    /* 标题栏按下态 / 搜索框按下待定 / 插件面板按下 / 胶囊按下：都会在下一次松开时误结账 */
+    if (m_pressed != HitKind::None) { m_pressed = HitKind::None; changed = true; }
+    if (m_win.SetPressedHit(HitKind::None)) changed = true;
+    m_searchDragPending = false;
+    m_pluginPanelPressed = false;
+    if (m_tagPress.Tag() >= 0) { m_tagPress.Clear(); changed = true; }
+    /* 灯箱平移拖动 / 工具条按下：不收口会图面跟手，工具条命令还会被旧拖动吞成"点击关闭" */
+    if (m_lb.CancelGesture()) changed = true;
+
+    if (changed) update();
 }
 
 static int TagBoundaryAt(const XjsSearchWindow& win, const Layout& L,
@@ -5530,10 +5620,10 @@ void XjsHostWindow::mousePressEvent(QMouseEvent* ev) {
         const ListGestureController::PressAction gact = m_listGesture.Press(gin);
         if (gact == ListGestureController::PressAction::ToggleRow) {
             m_win.ToggleSelected(idx);
-            m_sel.SetAnchor(idx);
+            SetSelAnchor(idx);
             RefreshStatus();
         } else if (gact == ListGestureController::PressAction::RangeToRow) {
-            m_sel.EnsureAnchor(idx);
+            EnsureSelAnchor(idx);
             m_win.SelectRange(m_sel.Anchor(), idx);
             RefreshStatus();
         } else if (gact == ListGestureController::PressAction::ClearSelection) {
@@ -5574,6 +5664,10 @@ static int TagBoundaryAt(const XjsSearchWindow& win, const Layout& L,
 
 void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
     m_hostHoverOnSelf = true;
+    /* 左键不在按下状态 = 上一轮手势的松开可能丢了（失焦 / 弹层抢走）：先收口再往下走，
+       否则滚动条与分隔条跟着指针走、行待定在下一次松开时误选旧行。
+       侧栏拖拽 / 表头手势 / 最大化拖动各自在分支里判按键，这里统一收口其余的。 */
+    if (!(ev->buttons() & Qt::LeftButton)) CancelDeadGestures();
     if (m_win.GuideActive()) {
         if (m_win.GuideMouseMove(ContentPos(ev->position()))) update();   /* 只有悬停目标变化才标脏 */
         setCursor(Qt::ArrowCursor);
@@ -6195,6 +6289,13 @@ void XjsHostWindow::mouseReleaseEvent(QMouseEvent* ev) {
         const qint64 nowTick = QDateTime::currentMSecsSinceEpoch();
         const int dblMs = QGuiApplication::styleHints()->mouseDoubleClickInterval();
         ListMarqueeScrollStop();
+        /* 未选行起手拖成了框选：这不是一次行点击（行待定不落选、打开候选也不结算），
+           按框选松开补刷终态，否则主选中项与预览停在拖动前的行。 */
+        if (rel.marqueeMoved) {
+            FinishMarqueeRelease();
+            ev->accept();
+            return;
+        }
         ListClickController::ReleaseInput rin(m_win.ResultIds(), m_win.SelectedRows());
         rin.pt = relPt;
         rin.rowAtPt = m_win.RowAtPoint(relPt);
@@ -6222,7 +6323,7 @@ void XjsHostWindow::mouseReleaseEvent(QMouseEvent* ev) {
         if (pend >= 0 && !rel.marqueeMoved && pend < m_win.RowCount()
             && m_win.IdAt(pend) == pendId) {
             m_win.SetSelectedIndex(pend);
-            m_sel.SetAnchor(pend);
+            SetSelAnchor(pend);
             RefreshStatus();
             NotifySelectionChanged();
         }
@@ -6244,7 +6345,17 @@ void XjsHostWindow::mouseReleaseEvent(QMouseEvent* ev) {
         ain.dblMs = QGuiApplication::styleHints()->mouseDoubleClickInterval();
         const ListClickController::AggRelease ar = m_listClick.ResolveAgg(ain);
         if (ar.hadPending) {
+            if (ain.marqueeMoved) {
+                /* 组行起手拖成了框选：不折叠，按框选松开补刷终态 */
+                FinishMarqueeRelease();
+                ev->accept();
+                return;
+            }
             if (ar.toggle) ToggleGroupRow(ar.row);
+            /* 组行原地松开：组行按下也武装框选，武装态与自动滚表在这里收口，
+               不然松手后 40ms 一拍的自动滚表会一直跑到列表尽头。 */
+            ListMarqueeScrollStop();
+            m_listGesture.EndMarquee();
             m_win.SetMarqueeRect(QRectF(), false);
             update();
             ev->accept();
@@ -6253,17 +6364,7 @@ void XjsHostWindow::mouseReleaseEvent(QMouseEvent* ev) {
     }
     /* 框选松开：解除武装 + 主选中项落到最终框选结果（拖动期预览被冻结，补刷终态） */
     if (ev->button() == Qt::LeftButton && m_listGesture.MarqueeOn()) {
-        ListMarqueeScrollStop();
-        m_listGesture.EndMarquee();
-        int first = -1;
-        for (const int row : m_win.SelectedRows()) {
-            if (m_win.IdAt(row) < 0) continue;
-            if (first < 0 || row < first) first = row;
-        }
-        m_win.SetSelIndexKeepRows(first);
-        m_win.SetMarqueeRect(QRectF(), false);
-        update();
-        NotifySelectionChanged();
+        FinishMarqueeRelease();
         ev->accept();
         return;
     }
@@ -6892,9 +6993,8 @@ void XjsHostWindow::changeEvent(QEvent* ev) {
         /* Mac 风格红黄绿随激活态在"彩色 ↔ 中性灰"之间换：这份状态只在标题栏，
            失活分支原本没有整窗重绘，不补这一帧会一直停在激活时的彩色 */
         if (m_session.Cfg().EffectiveCtrlStyle() == 2) update();
-        /* 失活时鼠标松开可能收不到：滚动条拖动状态必须在这里收口，避免回到前台后继续跟手 */
-        if (!active && m_win.PreviewScrollbarDragging()) m_win.PreviewScrollbarRelease();
-        if (!active) StopPreviewScrollbarTrack();
+        /* 失活时鼠标松开可能收不到：所有拖动/待定统一收口，避免回到前台后继续跟手或误结账 */
+        if (!active) CancelDeadGestures();
         if (active) {
             /* 参照 XjsSearchWindow::Enter/SyncSkin：每窗皮肤真值在 m_session.Cfg().skinName；
                激活时若全局镜像不同，载入本窗皮肤并只重绘本窗（弹窗/菜单取当前窗色）。 */

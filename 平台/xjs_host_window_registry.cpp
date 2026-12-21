@@ -126,6 +126,10 @@ void HostWindowRegistry::BroadcastWritesLanded() {
     for (XjsHostWindow* w : m_windows) {
         if (!w) continue;
         w->Window().ClearRowCache();
+        /* 评分落库会让引擎结果对象原地重排（默认按文件评分降序）：宿主选中/焦点是行号制，
+           不按文件ID归位就会停在旧行号上显示成另一个文件。RefreshAfterSync 在数量不变
+           时靠 SelectionDrifted 识别错行并按文件ID重映射选中/焦点/滚动。 */
+        w->RefreshAfterSync();
         w->update();
     }
 }
