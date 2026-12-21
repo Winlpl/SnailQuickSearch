@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2f81f7)](#-下载)
 [![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#构建)
 [![Qt](https://img.shields.io/badge/Qt-6-41CD52?logo=qt&logoColor=white)](#构建)
-[![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-red)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Winlpl/SnailQuickSearch?color=3fb950)](https://github.com/Winlpl/SnailQuickSearch/releases/latest)
 [![Discussions](https://img.shields.io/badge/Discussions-参与讨论-2f81f7?logo=github)](https://github.com/Winlpl/SnailQuickSearch/discussions)
 [![Contributing](https://img.shields.io/badge/Contributing-welcome-3fb950)](CONTRIBUTING.md)
@@ -134,4 +134,4 @@ cmake --build build/macos-arm64
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE)。第三方组件遵循各自许可证，详见 `third_party/` 内的许可文件。
+本项目自有代码采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（基于 MIT 的源代码可用许可，非 OSI 开源许可证）。第三方组件遵循各自许可证，详见 `third_party/` 内的许可文件。

@@ -25,4 +25,4 @@
 
 ## 许可证 / License
 
-提交贡献即表示你同意以本项目的 [MIT License](LICENSE) 发布你的改动。
+提交贡献即表示你同意以本项目的 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 发布你的改动。
