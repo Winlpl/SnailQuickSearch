@@ -253,7 +253,10 @@ if(WIN32)
         COMMENT "补齐 VC 运行库（MSVCP140/VCRUNTIME140 等）到输出目录"
         VERBATIM)
 else()
-    find_library(XJS_ENGINE_LIB NAMES xunjieso
+    # 引擎目标的 PREFIX 为空：Linux 产物是 xunjieso.so、macOS 是 xunjieso.dylib（没有 lib 前缀）。
+    # find_library(NAMES xunjieso) 只会按平台惯例找 libxunjieso.so / libxunjieso.dylib，找不到去前缀的产物，
+    # 所以带后缀的文件名直接列进 NAMES（同时保留带 lib 前缀的写法，兼容旧产物）。
+    find_library(XJS_ENGINE_LIB NAMES xunjieso.so xunjieso.dylib libxunjieso.so libxunjieso.dylib xunjieso
         PATHS
             "${XJS_ENGINE_DIR}/build/linux-x64/Release"
             "${XJS_ENGINE_DIR}/build/linux-x64"
