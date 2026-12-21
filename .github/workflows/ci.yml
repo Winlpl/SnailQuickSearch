@@ -24,12 +24,12 @@ jobs:
     steps:
       # 宿主 CMake 默认 XJS_ENGINE_DIR=${sourceDir}/../xunjieso，所以两个仓库检出成同级目录：host 与 xunjieso。
       - name: 检出宿主
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           path: host
 
       - name: 检出引擎
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           repository: Winlpl/xunjieso
           path: xunjieso
@@ -81,12 +81,12 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: 检出宿主
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           path: host
 
       - name: 检出引擎
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           repository: Winlpl/xunjieso
           path: xunjieso
@@ -194,12 +194,12 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: 检出宿主
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           path: host
 
       - name: 检出引擎
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           repository: Winlpl/xunjieso
           path: xunjieso
