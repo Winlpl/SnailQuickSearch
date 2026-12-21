@@ -183,8 +183,10 @@ if(APPLE)
         get_filename_component(_qt_bin "${_qt_qmake}" DIRECTORY)
         find_program(MACDEPLOYQT_EXECUTABLE NAMES macdeployqt HINTS "${_qt_bin}" NO_CACHE)
         if(MACDEPLOYQT_EXECUTABLE)
+            # Qt 6.8 的 macdeployqt 不再接受 -no-codesign（直接报 Unknown argument，默认走 ad-hoc 签名），
+            # 所以这里只传包目录与 -always-overwrite。
             add_custom_command(TARGET snailqt POST_BUILD
-                COMMAND "${MACDEPLOYQT_EXECUTABLE}" "$<TARGET_BUNDLE_DIR:snailqt>" -always-overwrite -no-codesign
+                COMMAND "${MACDEPLOYQT_EXECUTABLE}" "$<TARGET_BUNDLE_DIR:snailqt>" -always-overwrite
                 COMMENT "macdeployqt: 部署 Qt 框架与插件"
                 VERBATIM)
         endif()
@@ -276,7 +278,9 @@ else()
     if(UNIX AND NOT APPLE)
         find_package(X11 REQUIRED)
         find_package(Qt6 REQUIRED COMPONENTS DBus)
-        find_file(XJS_TBB_LIB NAMES libtbb.so.12 libtbb.so libtbb.dylib
+        # Ubuntu 的 libtbb-dev 装在 /usr/lib/<多架构目录>，find_file 不搜多架构库目录会漏；
+        # 改用 find_library 按常规库路径查找（tbb → libtbb.so / libtbb.dylib；带后缀名兼容只有运行时 .so.12 的环境）。
+        find_library(XJS_TBB_LIB NAMES tbb libtbb.so.12 libtbb.so libtbb.dylib
             HINTS "${XJS_TBB_DIR}" "${XJS_ENGINE_DIR}" "${XJS_ENGINE_DIR}/..")
         if(NOT XJS_TBB_LIB)
             message(FATAL_ERROR "找不到 TBB：引擎 libxunjieso 依赖 tbb，请用 -DXJS_TBB_DIR=<目录> 指定")
