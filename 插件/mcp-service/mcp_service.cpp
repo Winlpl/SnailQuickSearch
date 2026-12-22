@@ -524,6 +524,15 @@ static const struct { const char* cn; const char* en; } kAliasTable[] = {
     { "画质", "quality" }, { "帧率", "fps" },
     { "最大秒数", "max_seconds" }, { "保存路径", "save_path" },
     { "打码", "mask" },                    /* 2026-11-12: 截图/录像隐私打码 */
+    { "插件", "plugin" },                  /* 2026-12-22: 数据集工具 */
+    { "数据集", "dataset datasets" },
+    { "筛选", "filter" },
+    { "进程", "process" },
+    { "范围秒", "range" },
+    { "进程号", "pid" },
+    { "种类", "kind" },
+    { "起始时间", "since" },
+    { "结束时间", "until" },
 };
 
 static void AddAliases(const std::string& cn, std::vector<std::string>& into)
@@ -1262,6 +1271,8 @@ std::string MissingApiText(const OpDef* op, const Args& a)
         return need(to ? (const void*)g_fnMsgSend : (const void*)g_fnMsgBroadcast,
                     to ? "msg.send" : "msg.broadcast");
     }
+    if (n == "list_datasets" || n == "query_dataset")
+        return need((const void*)g_fnMsgSend, "msg.send");
     if (n == "list_windows") {
         const std::string m = need((const void*)g_fnWinEnum, "windows.enum");
         return !m.empty() ? m : (ArgAnyFlag(a, "详细", "detail", true)

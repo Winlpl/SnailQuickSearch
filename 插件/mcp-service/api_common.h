@@ -30,7 +30,7 @@
 #include "xjs_plugin_sdk.h"
 #include "picojson.h"
 
-#define XJS_MCP_VERSION "2.6.0"
+#define XJS_MCP_VERSION "2.8.0"
 
 #ifndef PW_RENDERFULLCONTENT
 #define PW_RENDERFULLCONTENT 0x00000002   /* Win 8.1+; 旧 SDK 头缺此宏 */

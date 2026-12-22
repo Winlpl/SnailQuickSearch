@@ -506,6 +506,18 @@ else()
 endif()
 xjs_add_static_plugin(side-groups)
 
+# 磁盘活动插件（仅 Windows）：ETW Kernel-File 实时 I/O 统计（进程/目录/文件排行）
+# + 引擎只读状态查询；纯内存统计、不落盘。窗口为 Qt 原生标题栏自绘内容。
+if(WIN32)
+    xjs_add_portable_plugin(disk-activity "${CMAKE_CURRENT_SOURCE_DIR}/插件/disk-activity/disk_activity.cpp")
+    target_link_libraries(disk-activity PRIVATE Qt6::Widgets Qt6::Gui tdh advapi32 shell32)
+    add_custom_command(TARGET disk-activity POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/插件/disk-activity/icon.png"
+            "$<TARGET_FILE_DIR:snailqt>/plugins/disk-activity/icon.png"
+        COMMENT "部署 disk-activity 图标")
+endif()
+
 # ---------------------------------------------------------------------------
 # AI 助手（第一方插件）：原生 Qt 面板，不再使用 WebView2。
 # 源码位于 插件/ai-assistant/，由 CMake 直接编译；
@@ -619,7 +631,7 @@ add_dependencies(snailqt
     mcp-service mcp-stdio
     quick-filters saved-searches volumes common-places type-stats space-map sql-generator batch-rename media-preview)
 if(WIN32)
-    add_dependencies(snailqt ai-assistant everything-bridge)
+    add_dependencies(snailqt ai-assistant everything-bridge disk-activity)
 endif()
 
 # 这两个插件使用 QtCore/QtGui 的跨平台能力（QStorageInfo / QStandardPaths / QDesktopServices），
