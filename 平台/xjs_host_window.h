@@ -48,6 +48,7 @@ class QJsonObject;
 #include "xjs_splitter_drag.h"
 #include "xjs_preview_takeover.h"
 #include "xjs_confirm_dialog.h"
+#include "xjs_props_card.h"
 #include "xjs_confirm_request.h"
 #include "xjs_window_exit_state.h"
 #include "xjs_alias_ask.h"
@@ -527,8 +528,17 @@ private:
     void ShowFeedbackAsk(const QString& sentence, const QString& chain);   /* 一句话反馈确认卡 */
     void ShowUrlRunAsk(const QString& path);   /* URL run=：外部请求打开文件，先摊开路径让用户点头 */
     void OpenUrlRunTarget(const QString& path);   /* run= 确认后的打开（异步/提权/打开后隐藏同列表） */
-    void ShowProperties(const QStringList& paths);   /* 系统属性；没有系统面板时回落到内置属性卡 */
-    void ShowPropertiesCard(const QStringList& paths);
+    void ShowProperties(const QStringList& paths);   /* 自带属性窗（含“系统属性”按钮） */
+    void ShowPropertiesSelected();                  /* 当前选中集 → 属性窗（封顶抓快照） */
+    void OpenPropertiesCard(const PropsSnapshot& snap);
+    void ClosePropertiesCard();
+    bool PropertiesPress(const QPointF& pt);
+    bool PropertiesRelease(const QPointF& pt);
+    bool PropertiesMove(const QPointF& pt);
+    bool PropertiesWheel(const QPointF& pt, qreal angleDeltaY);
+    void PropertiesKey(QKeyEvent* ev);
+    void PropertiesRunAction(PropsCard::Action action);
+    void RenderPropertiesCard(QPainter& p);
     void PostFeedback(const QString& sentence, const QString& chain);      /* POST /api/feedback */
     /* 崩溃诊断：先确认/查看内容，用户点发送才上传；取消即归档为 skipped。 */
     void ShowCrashPrompt(const QString& path);
@@ -590,7 +600,8 @@ private:
     /* 模板区滚动条几何（渲染/命中共用；无溢出返回空矩形） */
     void   ModeDlgSbGeom(bool horizontal, QRectF* track, QRectF* thumb) const;
     bool AskModal() const {
-        return m_del.Active() || m_confirm.Active() || m_alias.Active() || m_modeDlg.Active();
+        return m_del.Active() || m_confirm.Active() || m_alias.Active() || m_modeDlg.Active() ||
+               m_props.Active();
     }
     /* 图片灯箱：预览点图放大，支持适应/1:1/左右旋/滚轮缩放/拖动/点空白关闭 */
     void OpenLightbox();
@@ -694,6 +705,7 @@ private:
     ConfirmRequest  m_ask;                /* 确认对象：种类 + FileId/URL/路径/反馈句快照 */
     AliasAskCard    m_alias;              /* 设置别名 / 收藏标题共用输入卡 */
     ModeDlgCard     m_modeDlg;            /* 添加/编辑搜索模式模态卡 */
+    PropsCard       m_props;              /* 自带属性窗（文件信息 / 系统属性入口） */
     /* 模式菜单打开时的行快照：自定义 id / 插件模式，命令回来按下标取 */
     ModeMenuSnapshot m_modeMenu;
 

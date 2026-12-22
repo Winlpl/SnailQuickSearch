@@ -306,6 +306,25 @@ public:
     QString AliasOf(int fileId) const;
     bool    SetAlias(int fileId, const QString& alias);
 
+    /* 属性窗的单文件索引侧细节（大小/修改/创建/访问/属性/评分/别名）。
+       未开启的可选字段保持默认值（*Known=false / 时间为 0），不冒充真值；
+       属性位统一 Windows FILE_ATTRIBUTE_* 位掩码，时间统一 13 位 Unix 毫秒。 */
+    struct IndexMeta {
+        bool      sizeKnown = false;
+        qlonglong size = 0;
+        bool      mtimeKnown = false;
+        qlonglong mtimeMs = 0;
+        bool      ctimeKnown = false;
+        qlonglong ctimeMs = 0;
+        bool      atimeKnown = false;
+        qlonglong atimeMs = 0;
+        bool      attrsKnown = false;
+        quint32   attrs = 0;
+        int       rating = 0;
+        QString   alias;
+    };
+    IndexMeta IndexMetaOf(int fileId) const;
+
     /* Lua 统计结果列（xjs_result_GetLuaKeyArray/GetLuaStats 的宿主出口）：
        HasLuaStats = 本轮脚本建过统计列（清单非空）；SetLuaStatsActive = 行构建是否取组合串
        （只在动态列显示时开，避免每行付一次引擎调用）。 */
@@ -644,7 +663,9 @@ inline bool CustomModeApplies(const CustomMode& m, const QString& winName) {
     return m.scope != 1 || m.ownerName == winName;
 }
 
-/* 数据目录（可执行同级 data/；设置 / 档案 / 插件状态落这里） */
+/* 可写数据根（可执行目录可写 = 可执行同级；只读安装目录 = 用户数据目录） */
+QString DataRoot();
+/* 数据目录（可写数据根下 data/；设置 / 档案 / 插件状态落这里） */
 QString DataDir();
 /* 索引库路径（可执行同级 xjs_db.dat；直接放软件根目录，便于打包/替换） */
 QString DbPath();

@@ -309,8 +309,8 @@ static std::string FidBlock(int fid, const std::vector<std::string>& fs, std::ve
 
 /* ==================== 私有结果对象: 检索 (HTTP 线程, 不碰窗口) ==================== */
 static xjs_result* g_res = nullptr;
-static CRITICAL_SECTION g_resCs;
-static bool g_resCsOk = false;
+/* 私有结果对象全局共享，所有创建/查询/读取/销毁都串行在这把递归锁下 */
+static std::recursive_mutex g_resMx;
 
 /* 内容片段与失败原因: 引擎只在命中/失败那一刻把数据推给回调 (不留存), 所以自己攒一张小表。
    回调在 TBB 工作线程被调 → 只拷字节 + 上小锁, 不干别的 (引擎读锁内, 禁止阻塞)。 */
@@ -347,7 +347,7 @@ static int XJS_CALL FailedCb(void*, xjs_engine*, xjs_result*, int, const char* e
 /* 建对象 + 挂回调。结果对象必须在引擎空闲态建: 建库/扫描中建出来的会被永久定成文件名序 (SDK 红线) */
 static bool EnsurePrivateResult(std::string* err)
 {
-    if (!g_resCsOk) { InitializeCriticalSection(&g_resCs); g_resCsOk = true; }
+    std::lock_guard<std::recursive_mutex> lk(g_resMx);
     if (g_res && xjs_result_IsEffective(g_res)) return true;
     if (!g_engine) { if (err) *err = "引擎句柄不可用"; return false; }
     const int st = xjs_db_GetEngineState(g_engine);
@@ -365,6 +365,7 @@ static bool EnsurePrivateResult(std::string* err)
 
 void OpsCleanup()
 {
+    std::lock_guard<std::recursive_mutex> lk(g_resMx);
     if (g_res) {
         if (g_engine) xjs_result_Destroy(g_res);   /* 内部异步删除线程执行 */
         g_res = nullptr;
@@ -408,8 +409,8 @@ static bool RunQuery(const std::string& q, int kt, const std::string& scopeJson,
 {
     err->clear();
     if (q.empty()) { *err = "查询条件为空"; return false; }
+    std::lock_guard<std::recursive_mutex> resLk(g_resMx);
     if (!EnsurePrivateResult(err)) return false;
-    EnterCriticalSection(&g_resCs);
     bool ok = false;
     do {
         /* 排队期间就被撤销了 = 别再发起 (引擎那条查询一跑起来就是几秒到几十秒的白工) */
@@ -445,7 +446,6 @@ static bool RunQuery(const std::string& q, int kt, const std::string& scopeJson,
         if (!failed.empty()) { *err = "搜索失败: " + failed; break; }   /* 正则/SQL 编译失败只报这个事件 */
         ok = true;
     } while (false);
-    LeaveCriticalSection(&g_resCs);
     return ok;
 }
 
@@ -529,6 +529,7 @@ static int OpStats(const Args& a, std::string* out, std::string* err)
 static int OpFields(const Args& a, std::string* out, std::string* err)
 {
     (void)a;
+    std::lock_guard<std::recursive_mutex> lk(g_resMx);
     std::string qe;
     if (!EnsurePrivateResult(&qe)) return Busy(err, qe);
     std::string j = "{\"已开启字段\":" + EngJsonOr(xjs_db_GetEnabledFields(g_engine), "[]") +
@@ -564,7 +565,10 @@ static int OpFile(const Args& a, std::string* out, std::string* err)
     std::string j = "{\"文件\":" + block + ",\"字段未开启\":" + StrArray(off) +
                     ",\"字段不认识\":" + StrArray(unk);
     /* 图标 (PNG, 引擎侧有缓存): 显式要才给, 免得每条目都带几 KB base64 */
-    if (ArgAnyFlag(a, "图标", "icon", false) && EnsurePrivateResult(err)) {
+    if (ArgAnyFlag(a, "图标", "icon", false)) {
+        std::lock_guard<std::recursive_mutex> lk(g_resMx);
+        std::string qe;
+        if (!EnsurePrivateResult(&qe)) return Busy(err, qe);
         int len = 0;
         const void* png = xjs_result_GetFileIco(g_res, fid, -1, 32, &len, nullptr);
         if (png && len > 0)
@@ -592,8 +596,24 @@ static int OpChildren(const Args& a, std::string* out, std::string* err)
     const bool rec = ArgAnyFlag(a, "递归", "recursive", false);
     const LimitPick lim = PickLimit(a);
     const int limit = lim.value;
-    const int offset = (int)ArgAnyNum(a, "偏移", "offset", 0);
-    std::vector<int> buf((size_t)(offset + limit + 1));
+    const long long offsetRaw = ArgAnyNum(a, "偏移", "offset", 0);
+    if (offsetRaw < 0) return Bad(err, "偏移不能为负数");
+    if (offsetRaw > 2147483647LL - limit - 1) return Bad(err, "偏移超出范围");
+    const int offset = (int)offsetRaw;
+    long long childTotal = -1;
+    if (offset > 0) {
+        childTotal = rec ? xjs_db_GetChildrenCount(g_engine, fid, XJS_CHILDREN_TREE_ALL)
+                         : (long long)xjs_db_GetChildrenCount(g_engine, fid, XJS_CHILDREN_DIRECT_FILES)
+                           + xjs_db_GetChildrenCount(g_engine, fid, XJS_CHILDREN_DIRECT_DIRS);
+        if (offset >= childTotal) {
+            return Ok(out, "{\"目录\":" + JStr(EngStr(xjs_db_GetPath(g_engine, fid))) + ",\"递归\":" + JB(rec) +
+                           ",\"取到\":0,\"还有更多\":false,\"字段未开启\":[],\"字段不认识\":[]" +
+                           LimitNote(lim) + ",\"items\":[]}");
+        }
+    }
+    const long long want = (long long)offset + limit + 1;
+    const size_t bufSize = (size_t)(childTotal > 0 && want > childTotal ? childTotal : want);
+    std::vector<int> buf(bufSize);
     const int got = xjs_db_GetChildrenIds(g_engine, fid, rec ? TRUE : FALSE, buf.data(), (int)buf.size());
     const auto fs = FieldList(a, "name,dir,size,mtime,ext");
     std::vector<std::string> off, unk;
@@ -608,7 +628,7 @@ static int OpChildren(const Args& a, std::string* out, std::string* err)
     }
     items += "]";
     return Ok(out, "{\"目录\":" + JStr(EngStr(xjs_db_GetPath(g_engine, fid))) + ",\"递归\":" + JB(rec) +
-                   ",\"取到\":" + JN(n) + ",\"还有更多\":" + JB(got > offset + limit) +
+                   ",\"取到\":" + JN(n) + ",\"还有更多\":" + JB(got > (long long)offset + limit) +
                    ",\"字段未开启\":" + StrArray(off) + ",\"字段不认识\":" + StrArray(unk) + LimitNote(lim) + ",\"items\":" + items + "}");
 }
 
@@ -742,6 +762,8 @@ static int OpSearch(const Args& a, std::string* out, std::string* err)
     /* 分类筛选: 私有结果对象跨请求复用, 分类**每次查询都要显式置** —— 不传 = 复位「全部」。
        旧版只在传了 分类 时才设, 上一次的档会粘到后续所有查询上 (2026-11-09 实测: filter=图片 之后
        不传 filter 的 q=* 也只回图片, 整库统计整体缩到那一类且回包看不出)。 */
+    /* 私有结果对象从设分类→查询→读取结果/表格全程独占，避免并发请求改掉同一对象 */
+    std::lock_guard<std::recursive_mutex> resLk(g_resMx);
     std::string qerr;
     if (!EnsurePrivateResult(&qerr)) return Busy(err, qerr);
     std::string fj = "[\"全部\"]";
@@ -787,7 +809,6 @@ static int OpSearch(const Args& a, std::string* out, std::string* err)
             fj = PathsJson(parts);
         }
     }
-    EnterCriticalSection(&g_resCs);
     /* 分类名逐项校验：引擎 SetSelectedFilter 对未知名字会回落「全部」（宿主人手点分类
        永远不会传错名，这个回落是兼容旧接口用的）。MCP 是机器输入，拼错必须 400，
        否则 分类=火星文件 会静默变成全库查询。 */
@@ -810,7 +831,6 @@ static int OpSearch(const Args& a, std::string* out, std::string* err)
             for (const auto& 名 : 请求名) {
                 if (名 == "全部") continue;
                 if (std::find(可用名.begin(), 可用名.end(), 名) == 可用名.end()) {
-                    LeaveCriticalSection(&g_resCs);
                     std::string 可用;
                     for (const auto& n : 可用名) { if (!可用.empty()) 可用 += "、"; 可用 += n; }
                     return Bad(err, "未知分类: " + 名 + "；可用分类: " + 可用);
@@ -819,7 +839,6 @@ static int OpSearch(const Args& a, std::string* out, std::string* err)
         }
     }
     const BOOL set = xjs_result_SetSelectedFilter(g_res, fj.c_str());
-    LeaveCriticalSection(&g_resCs);
     if (!set) return Bad(err, "分类设不上 (名字不在筛选表里?): " + fj + " 可用清单见 list_fields 的 筛选分类");
 
     if (!RunQuery(q, kt, scope, timeoutMs, wantSnip, &qerr)) return Busy(err, qerr);
@@ -1145,7 +1164,10 @@ static int OpWindowResult(const Args& a, std::string* out, std::string* err)
     const XjsWindowToken tok = WindowTok(a);
     const LimitPick lim = PickLimit(a);
     const int limit = lim.value;
-    const int offset = (int)ArgAnyNum(a, "偏移", "offset", 0);
+    const long long offsetRaw = ArgAnyNum(a, "偏移", "offset", 0);
+    if (offsetRaw < 0) return Bad(err, "偏移不能为负数");
+    if (offsetRaw > 2147483647LL) return Bad(err, "偏移超出范围 (最大 2147483647)");
+    const int offset = (int)offsetRaw;
     const auto fs = FieldList(a, "name,dir,size,mtime,ext");
     const bool wantSnip = ArgAnyFlag(a, "片段", "snippet", false);   /* true = 每行附内容搜索命中片段 (hosted 窗的宿主片段表) */
     std::string body, e;
@@ -1166,7 +1188,8 @@ static int OpWindowResult(const Args& a, std::string* out, std::string* err)
         std::string items = "[";
         int n = 0, skipped = 0;
         std::vector<std::string> off, unk;
-        int endIdx = offset + limit > total ? total : offset + limit;
+        const long long endRaw = (long long)offset + limit;
+        const int endIdx = endRaw > total ? total : (int)endRaw;
         for (int i = offset; i < endIdx; i++) {
             const int fid = xjs_result_GetFileId(r, i);
             if (fid < 0 || !xjs_db_IsFileIdValid(g_engine, fid)) { skipped++; continue; }
@@ -2398,6 +2421,7 @@ static int OpSortView(const Args& a, std::string* out, std::string* err)
     /* 排序列先验再动: url.run 那条路会把未校验的列名写进本窗档案默认排序, 引擎对未知名只是
        不排 —— 回包却宣称成功 (2026-11-09 实测 sort=xxx 回 ok:true)。合法值现问引擎, 不抄死表。 */
     if (!sort.empty()) {
+        std::lock_guard<std::recursive_mutex> lk(g_resMx);
         std::string qe;
         if (!EnsurePrivateResult(&qe)) return Busy(err, qe);
         const std::string sorts = EngJsonOr(xjs_result_GetAllSortFieldArray(g_res), "[]");

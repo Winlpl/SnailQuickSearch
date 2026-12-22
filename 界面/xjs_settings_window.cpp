@@ -2056,7 +2056,7 @@ void XjsSettingsWindow::LoadState() {
         filterMode = qBound(0, c.filterMode, 2);
         showFilter = filterMode != 0;
         topmost = c.topmost; ctrlStyle = qBound(0, c.ctrlStyle, 3); minimalCtrl = c.minimalCtrl;
-        showPin = c.showPin;
+        showPin = c.showPin; nativeCtxMenu = c.nativeCtxMenu; mouseOpen = c.mouseOpen;
         taskbarIcon = c.taskbarIcon; timeStyle = c.timeStyle; rowHover = c.rowHover;
         searchDragWindow = c.searchDragWindow;
         dimInactive = c.dimInactive;

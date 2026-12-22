@@ -21,46 +21,53 @@ int HostPreviewDeliverText(XjsPluginCtx*, int requestId, const char* utf8) {
 }
 
 int HostPanelOpen(XjsPluginCtx* ctx, XjsWindowToken window) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     return Runtime().PanelOpen(e, window);
 }
 
 int HostPanelClose(XjsPluginCtx* ctx, XjsWindowToken window) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     return Runtime().PanelClose(e, window);
 }
 
 int HostPanelGetInfo(XjsPluginCtx* ctx, XjsWindowToken window, long long* serial,
                      int* wOut, int* hOut, float* scaleOut) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     return Runtime().PanelGetInfo(e, window, serial, wOut, hOut, scaleOut);
 }
 
 int HostPanelDeliverBitmap(XjsPluginCtx* ctx, XjsWindowToken window, long long serial,
                            int w, int h, const void* bgra, int stride) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     return Runtime().PanelDeliverBitmap(e, window, serial, w, h, bgra, stride);
 }
 
 int HostPanelSetFocus(XjsPluginCtx* ctx, XjsWindowToken window, int want) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     return Runtime().PanelSetFocus(e, window, want);
 }
 
 int HostPanelSetCaret(XjsPluginCtx* ctx, XjsWindowToken window, int x, int y) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     return Runtime().PanelSetCaret(e, window, x, y);
 }
 
 int HostPanelGetRect(XjsPluginCtx* ctx, XjsWindowToken window, void** hwnd,
                      int* x, int* y, int* wOut, int* hOut) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     return Runtime().PanelGetRect(e, window, hwnd, x, y, wOut, hOut);
 }

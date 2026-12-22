@@ -11,7 +11,7 @@
 
 namespace xjs {
 
-enum class ConfirmAskKind { None, OpenMulti, RevealMulti, Missing, Update, Feedback, UrlRun, Properties, CrashPrompt, CrashReview };
+enum class ConfirmAskKind { None, OpenMulti, RevealMulti, Missing, Update, Feedback, UrlRun, CrashPrompt, CrashReview };
 
 class ConfirmRequest {
 public:

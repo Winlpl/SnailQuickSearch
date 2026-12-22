@@ -533,8 +533,16 @@ int PluginRuntime::PanelDeliverBitmap(PluginEntry* e, XjsWindowToken window, lon
     if (IsUiThread()) {
         Port()->SetPanelImage(window, img);
     } else {
-        QMetaObject::invokeMethod(qApp, [window, img]() {
-            if (Port()) Port()->SetPanelImage(window, img);
+        QMetaObject::invokeMethod(qApp, [this, e, window, serial, w, h, img]() {
+            {
+                QMutexLocker lock(&m_panelMutex);
+                auto it = m_panels.find(window);
+                if (it == m_panels.end() || !it.value().active || it.value().owner != e ||
+                    it.value().serial != serial || it.value().w != w || it.value().h != h) {
+                    return;   /* 迟到帧：面板已关闭/换主/换代，丢弃 */
+                }
+            }
+            if (Port() && Port()->HasWindow(window)) Port()->SetPanelImage(window, img);
         }, Qt::QueuedConnection);
     }
     return XJS_PLUGIN_OK;

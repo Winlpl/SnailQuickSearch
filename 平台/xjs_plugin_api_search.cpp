@@ -101,7 +101,8 @@ int ApiModesList(XjsPluginCtx*, XjsWindowToken window, char* buf, int cap) {
 int ApiModesAdd(XjsPluginCtx* ctx, XjsWindowToken window, const char* defJsonUtf8,
                 char* buf, int cap) {
     if (!IsUiThread()) return kUiThreadError;
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e || !Port() || !Port()->HasWindow(window)) return XJS_PLUGIN_ERR_STATE;
     const QJsonObject d = QJsonDocument::fromJson(Utf8(defJsonUtf8).toUtf8()).object();
     const QString name = d.value(QStringLiteral("名称")).toString();
@@ -123,7 +124,8 @@ int ApiModesAdd(XjsPluginCtx* ctx, XjsWindowToken window, const char* defJsonUtf
 
 int ApiModesRemove(XjsPluginCtx* ctx, const char* modeIdUtf8) {
     if (!IsUiThread()) return kUiThreadError;
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     const QString id = Utf8(modeIdUtf8);
     if (!id.startsWith(QStringLiteral("p:%1:").arg(e->id))) return XJS_PLUGIN_ERR_PERM;
@@ -152,7 +154,8 @@ int ApiModesApply(XjsPluginCtx*, XjsWindowToken window, const char* modeIdUtf8,
 }
 int ApiSidebarSet(XjsPluginCtx* ctx, const char* groupsJsonUtf8) {
     if (!IsUiThread()) return kUiThreadError;
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     if (!e->capabilities.contains(QJsonValue(QStringLiteral("sidebar"))))
         return XJS_PLUGIN_ERR_STATE;   /* 与参照能力位一致：没声明 sidebar 的插件不许推 */

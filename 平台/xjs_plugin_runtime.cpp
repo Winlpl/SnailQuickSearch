@@ -64,6 +64,32 @@ const PluginEntry* PluginRuntime::FindById(const QString& id) const {
     return nullptr;
 }
 
+void PluginRuntime::AppendEntry(const QSharedPointer<PluginEntry>& e) {
+    QMutexLocker lock(&m_entriesMutex);
+    m_entries.push_back(e);
+}
+
+bool PluginRuntime::RemoveEntry(const QSharedPointer<PluginEntry>& e) {
+    QMutexLocker lock(&m_entriesMutex);
+    for (int i = 0; i < m_entries.size(); ++i) {
+        if (m_entries.at(i) == e) { m_entries.removeAt(i); return true; }
+    }
+    return false;
+}
+
+void PluginRuntime::ClearEntries() {
+    QMutexLocker lock(&m_entriesMutex);
+    m_entries.clear();
+}
+
+QSharedPointer<PluginEntry> PluginRuntime::FindLoadedEntry(PluginEntry* e) {
+    QMutexLocker lock(&m_entriesMutex);
+    for (const auto& p : m_entries) {
+        if (p.data() == e) return p->loaded ? p : QSharedPointer<PluginEntry>();
+    }
+    return QSharedPointer<PluginEntry>();
+}
+
 void PluginRuntime::BuildHostTable() {
     memset(&m_host, 0, sizeof(m_host));
     m_host.abiVersion = XJS_PLUGIN_ABI_VERSION;
@@ -292,16 +318,9 @@ bool IsUiThread() {
     return app && QThread::currentThread() == app->thread();
 }
 
-PluginEntry* EntryOfCtx(XjsPluginCtx* ctx) {
-    if (!ctx || !ctx->entry) return nullptr;
-    PluginEntry* e = static_cast<PluginEntry*>(ctx->entry);
-    for (const auto& p : Runtime().Entries()) {
-        if (p.data() == e) {
-            if (!e->loaded) return nullptr;
-            return e;
-        }
-    }
-    return nullptr;
+QSharedPointer<PluginEntry> EntryOfCtx(XjsPluginCtx* ctx) {
+    if (!ctx || !ctx->entry) return QSharedPointer<PluginEntry>();
+    return Runtime().FindLoadedEntry(static_cast<PluginEntry*>(ctx->entry));
 }
 
 bool PluginHasCap(const PluginEntry& e, const char* cap) {

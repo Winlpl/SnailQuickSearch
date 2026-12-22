@@ -33,6 +33,7 @@
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QSaveFile>
+#include <QStandardPaths>
 #include <QPixmap>
 #include <QHideEvent>
 #include <QShowEvent>
@@ -481,8 +482,8 @@ struct MinuteRing {
 };
 static MinuteRing g_sysMin;
 
-/* 采样有效性环（1 秒环 1 小时 + 1 分钟环 24 小时）: 只有窗口可见且 UI 定时器在跑时登记，
-   用于曲线在睡眠/挂起处留白并画斜纹 */
+/* 采样有效性环（1 秒环 1 小时 + 1 分钟环 24 小时）: 采集运行期间由后台维护线程每秒登记（窗口关闭
+   也持续登记），窗口可见时 UI 刷新同口径；用于曲线在睡眠/挂起/未采集处留白并画斜纹。全部访问都在 g_mu 下 */
 static constexpr size_t kAliveN = FINE_N;
 static uint64_t g_aliveAt[kAliveN] = {};
 static uint64_t g_aliveLast = 0;
@@ -705,16 +706,29 @@ static constexpr size_t FILE_CAP = 1024;
 static constexpr size_t DP_CAP = 1024;
 static constexpr size_t FO_CAP = 20000;
 
-struct ProcStat { std::wstring name; RingT<60, 120> ring; uint64_t lastSeen = 0; };
+/* 进程身份 = 可执行映像完整路径（不区分大小写），而非 PID：PID 退出即失效且会被系统复用。
+   同一映像的多个并存实例合并统计；映像未知时回退 "pid:<n>" 临时身份，待 ProcessStart/查询补全。 */
+struct ProcStat {
+    std::wstring image;          /* 完整 exe 路径（空=未知映像回退身份） */
+    std::wstring name;           /* 映像文件名（显示用） */
+    std::string identU8;         /* 账本身份键 UTF-8 缓存（映像路径或 pid:<n>，避免每次 I/O 重复转换） */
+    RingT<60, 120> ring;
+    uint32_t lastPid = 0;        /* 仅显示：该映像最近一次对应的 PID */
+    uint64_t lastSeen = 0;
+};
+struct PidProg { uint32_t progId = 0; uint64_t lastSeen = 0; };
 struct DirStat  { RingT<60, 120> ring; CountRing crRing, delRing, renRing; uint64_t created = 0, deleted = 0, renamed = 0; uint64_t lastSeen = 0; };
 struct FileStat { RingT<60, 120> ring; uint64_t lastSeen = 0; };
-struct DpStat   { uint32_t dirId = kLivePathNone; uint32_t pid = 0; RingT<60, 120> ring; uint64_t lastSeen = 0; };
+struct DpStat   { uint32_t dirId = kLivePathNone; uint32_t progId = 0; RingT<60, 120> ring; uint64_t lastSeen = 0; };
 
 static FineRing g_sysFine;
 static const uint64_t g_pluginStartSec = (uint64_t)std::max<qint64>(0, QDateTime::currentSecsSinceEpoch());
 static RingT<60, 120> g_volRing[26];
-static std::unordered_map<uint32_t, ProcStat> g_procs;
-/* PID → 进程文件名缓存（含已退出进程）：由 Kernel-Process 的 ProcessStart/Rundown 事件与
+static uint32_t g_progNextId = 1;
+static std::unordered_map<std::wstring, uint32_t> g_progIds;  /* 小写映像路径 / "pid:<n>" → progId */
+static std::unordered_map<uint32_t, ProcStat> g_progs;       /* progId → 映像统计（同映像多实例合并） */
+static std::unordered_map<uint32_t, PidProg> g_pidProg;      /* PID → 当前所属 progId（ProcessStart 刷新） */
+/* PID → 进程文件名/映像缓存（含已退出进程）：由 Kernel-Process 的 ProcessStart/Rundown 事件与
    QueryFullProcessImageNameW 回填；避免短命进程只留下「PID n」。受 g_mu 保护。 */
 static std::unordered_map<uint32_t, std::wstring> g_procNameCache;
 static std::unordered_map<uint32_t, std::wstring> g_procImageCache;
@@ -722,7 +736,7 @@ static std::mutex g_iconPathMu;                              /* 保护 g_procIco
 static std::unordered_map<std::wstring, std::wstring> g_procIconPaths;  /* 小写文件名 → 完整 exe 路径 */
 static std::unordered_map<uint32_t, DirStat> g_dirs;        /* 路径编号 → 目录统计 */
 static std::unordered_map<uint32_t, FileStat> g_files;      /* 路径编号 → 文件统计 */
-static std::unordered_map<uint64_t, DpStat> g_dp;           /* (目录编号<<32 | pid) → 目录×进程统计 */
+static std::unordered_map<uint64_t, DpStat> g_dp;           /* (目录编号<<32 | progId) → 目录×进程映像统计 */
 struct FoSlot {
     uint32_t pathId = kLivePathNone;
     uint64_t lastSec = 0;
@@ -867,10 +881,10 @@ static std::vector<std::string> AlertIgnoredUtf8List(void)
     }
     return out;
 }
-static AnomProc* AnomProcOfLocked(uint32_t pid, uint64_t sec)
+static AnomProc* AnomProcOfLocked(uint32_t progId, uint64_t sec)
 {
     (void)sec;
-    auto it = g_anomProcs.find(pid);
+    auto it = g_anomProcs.find(progId);
     if (it != g_anomProcs.end()) return &it->second;
     if (g_anomProcs.size() >= kAnomProcCap) {
         /* 优先淘汰没有行为数据的纯句柄采样条目；都有数据时才按最旧时间淘汰 */
@@ -886,12 +900,12 @@ static AnomProc* AnomProcOfLocked(uint32_t pid, uint64_t sec)
         }
         g_anomProcs.erase(victim);
     }
-    return &g_anomProcs.try_emplace(pid).first->second;
+    return &g_anomProcs.try_emplace(progId).first->second;
 }
 /* 句柄采样专用：名额满时只肯占用「没有行为数据」的空位，绝不挤掉正在观察磁盘行为的进程 */
-static AnomProc* AnomProcOfSampleLocked(uint32_t pid)
+static AnomProc* AnomProcOfSampleLocked(uint32_t progId)
 {
-    auto it = g_anomProcs.find(pid);
+    auto it = g_anomProcs.find(progId);
     if (it != g_anomProcs.end()) return &it->second;
     if (g_anomProcs.size() >= kAnomProcCap) {
         auto victim = g_anomProcs.end();
@@ -902,12 +916,13 @@ static AnomProc* AnomProcOfSampleLocked(uint32_t pid)
         if (victim == g_anomProcs.end()) return nullptr;
         g_anomProcs.erase(victim);
     }
-    return &g_anomProcs.try_emplace(pid).first->second;
+    return &g_anomProcs.try_emplace(progId).first->second;
 }
-static void AnomPushLocked(uint32_t pid, AnomEvKind kind, uint64_t dirHash, uint64_t sec)
+/* progId = 映像身份；pid 仅用于排除系统/自身进程（身份跟随映像，不随 PID 复用串账） */
+static void AnomPushLocked(uint32_t progId, uint32_t pid, AnomEvKind kind, uint64_t dirHash, uint64_t sec)
 {
     if (!g_anomAlertsOn.load() || pid <= 4 || pid == g_ownPid || dirHash == 0) return;
-    AnomProc* ap = AnomProcOfLocked(pid, sec);
+    AnomProc* ap = AnomProcOfLocked(progId, sec);
     if (!ap) return;
     const uint32_t s32 = (uint32_t)std::min<uint64_t>(sec, 0xFFFFFFFFULL);
     const int k = (int)kind;
@@ -953,9 +968,9 @@ static void AnomPushLocked(uint32_t pid, AnomEvKind kind, uint64_t dirHash, uint
     if (ap->lastSec < s32) ap->lastSec = s32;
 }
 
-static inline uint64_t DpKey(uint32_t dirId, uint32_t pid)
+static inline uint64_t DpKey(uint32_t dirId, uint32_t progId)
 {
-    return ((uint64_t)dirId << 32) | (uint64_t)pid;
+    return ((uint64_t)dirId << 32) | (uint64_t)progId;
 }
 
 /* 以下 *Of 帮手都要求调用方已持 g_mu；索引必须是驻留池里的有效编号。
@@ -1016,9 +1031,9 @@ static FileStat& FileOf(uint32_t pathId, uint64_t sec)
     f.lastSeen = sec;
     return f;
 }
-static DpStat& DpOf(uint32_t dirId, uint32_t pid, uint64_t sec)
+static DpStat& DpOf(uint32_t dirId, uint32_t progId, uint64_t sec)
 {
-    const uint64_t key = DpKey(dirId, pid);
+    const uint64_t key = DpKey(dirId, progId);
     auto it = g_dp.find(key);
     if (it != g_dp.end()) { it->second.lastSeen = sec; return it->second; }
     if (g_dp.size() >= DP_CAP) {
@@ -1042,7 +1057,7 @@ static DpStat& DpOf(uint32_t dirId, uint32_t pid, uint64_t sec)
     }
     ++g_livePaths[dirId].refs;
     DpStat& d = g_dp[key];
-    d.dirId = dirId; d.pid = pid; d.lastSeen = sec;
+    d.dirId = dirId; d.progId = progId; d.lastSeen = sec;
     return d;
 }
 static bool ProcNameIsPlaceholderW(const std::wstring& n)
@@ -1060,7 +1075,7 @@ static void ProcRegisterKnownLocked(uint32_t pid, const std::wstring& rawName, c
     if (name.empty() || ProcNameIsPlaceholderW(name)) return;
     if (g_procNameCache.size() >= 8192 && g_procNameCache.find(pid) == g_procNameCache.end()) {
         for (auto it = g_procNameCache.begin(); it != g_procNameCache.end();) {
-            if (g_procs.find(it->first) == g_procs.end()) it = g_procNameCache.erase(it);
+            if (g_pidProg.find(it->first) == g_pidProg.end()) it = g_procNameCache.erase(it);
             else ++it;
         }
         /* 极端全活跃时仍给缓存设硬上限，避免条目数无限增长 */
@@ -1078,7 +1093,7 @@ static void ProcRegisterKnownLocked(uint32_t pid, const std::wstring& rawName, c
     if (!image.empty()) {
         if (g_procImageCache.size() >= 8192 && g_procImageCache.find(pid) == g_procImageCache.end()) {
             for (auto it = g_procImageCache.begin(); it != g_procImageCache.end();) {
-                if (g_procs.find(it->first) == g_procs.end()) it = g_procImageCache.erase(it);
+                if (g_pidProg.find(it->first) == g_pidProg.end()) it = g_procImageCache.erase(it);
                 else ++it;
             }
             while (g_procImageCache.size() >= 8192) g_procImageCache.erase(g_procImageCache.begin());
@@ -1095,16 +1110,37 @@ static void ProcRegisterKnownLocked(uint32_t pid, const std::wstring& rawName, c
             g_procIconPaths[iconKey] = image;
         }
     }
-    auto it = g_procs.find(pid);
-    if (it != g_procs.end() && ProcNameIsPlaceholderW(it->second.name)) it->second.name = name;
+    auto pit = g_pidProg.find(pid);
+    if (pit != g_pidProg.end()) {
+        auto git = g_progs.find(pit->second.progId);
+        if (git != g_progs.end() && ProcNameIsPlaceholderW(git->second.name)) git->second.name = name;
+    }
+}
+static std::string WideToUtf8Copy(const std::wstring& w);
+static std::wstring LowerCopyW(std::wstring s)
+{
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+static std::wstring BaseNameOfW(const std::wstring& p)
+{
+    const size_t k = p.rfind(L'\\');
+    return (k == std::wstring::npos) ? p : p.substr(k + 1);
+}
+static std::wstring ProgKeyFallbackW(uint32_t pid)
+{
+    return L"pid:" + std::to_wstring(pid);
 }
 /* 调用方持 g_mu。只查缓存/当前表，不做系统调用。 */
 static std::wstring ProcResolveNameLocked(uint32_t pid)
 {
     auto cit = g_procNameCache.find(pid);
     if (cit != g_procNameCache.end() && !ProcNameIsPlaceholderW(cit->second)) return cit->second;
-    auto it = g_procs.find(pid);
-    if (it != g_procs.end() && !ProcNameIsPlaceholderW(it->second.name)) return it->second.name;
+    auto pit = g_pidProg.find(pid);
+    if (pit != g_pidProg.end()) {
+        auto git = g_progs.find(pit->second.progId);
+        if (git != g_progs.end() && !ProcNameIsPlaceholderW(git->second.name)) return git->second.name;
+    }
     return std::wstring();
 }
 /* 调用方持 g_mu。缓存未命中时尝试 OpenProcess 查询并写入缓存。 */
@@ -1119,14 +1155,6 @@ static std::wstring ProcResolveOrQueryLocked(uint32_t pid)
         return nm;
     }
     return std::wstring();
-}
-/* 调用方持 g_mu。显示口径：真实文件名优先，旧账本占位快照/未知一律显示「未知进程」。 */
-static std::wstring ProcDisplayNameLocked(uint32_t pid, const std::wstring& fallback = std::wstring())
-{
-    std::wstring nm = ProcResolveNameLocked(pid);
-    if (!nm.empty()) return nm;
-    if (!ProcNameIsPlaceholderW(fallback)) return fallback;
-    return L"未知进程";
 }
 /* UI 线程用：可临时查询（窗口拾取等单次调用）；不在 g_mu 内做系统调用。 */
 static std::wstring ProcDisplayNameW(uint32_t pid)
@@ -1146,51 +1174,187 @@ static std::wstring ProcDisplayNameW(uint32_t pid)
     }
     return L"未知进程";
 }
-static ProcStat& ProcOf(uint32_t pid, uint64_t sec)
+/* 调用方持 g_mu。按映像完整路径登记/取得 progId（同映像多实例共用；不重置已累计的读数环） */
+static uint32_t ProgEnsureLocked(const std::wstring& image, const std::wstring& name, uint32_t pid, uint64_t sec)
 {
-    auto it = g_procs.find(pid);
-    if (it != g_procs.end()) {
-        it->second.lastSeen = sec;
-        if (ProcNameIsPlaceholderW(it->second.name)) {
-            const std::wstring nm = ProcResolveOrQueryLocked(pid);
-            if (!nm.empty()) it->second.name = nm;
+    const std::wstring key = image.empty() ? ProgKeyFallbackW(pid) : LowerCopyW(image);
+    auto it = g_progIds.find(key);
+    if (it != g_progIds.end()) {
+        auto git = g_progs.find(it->second);
+        if (git != g_progs.end()) {
+            ProcStat& ps = git->second;
+            if (!image.empty()) ps.name = BaseNameOfW(image);
+            else if (ps.name.empty() && !name.empty()) ps.name = name;
+            if (ps.identU8.empty()) ps.identU8 = WideToUtf8Copy(image.empty() ? key : image);
+            if (pid != 0) ps.lastPid = pid;
+            ps.lastSeen = sec;
+            return it->second;
         }
-        return it->second;
+        g_progIds.erase(it);
     }
-    const std::wstring nm = ProcResolveOrQueryLocked(pid);
-    ProcStat& p = g_procs[pid];
-    p.name = nm;                       /* 空 = 暂未知，显示层回落「未知进程 (PID n)」，后续事件可回填 */
-    p.lastSeen = sec;
-    return p;
+    const uint32_t id = g_progNextId++;
+    g_progIds[key] = id;
+    ProcStat& ps = g_progs[id];
+    ps.image = image;
+    ps.name = image.empty() ? name : BaseNameOfW(image);
+    ps.identU8 = WideToUtf8Copy(image.empty() ? key : image);
+    ps.lastPid = pid;
+    ps.lastSeen = sec;
+    return id;
+}
+/* 调用方持 g_mu。查询 PID 当前映像路径（带缓存，未命中才 OpenProcess） */
+static std::wstring ProcQueryImageLocked(uint32_t pid)
+{
+    auto cit = g_procImageCache.find(pid);
+    if (cit != g_procImageCache.end() && !cit->second.empty()) return cit->second;
+    if (pid == 0 || pid == 4) return std::wstring();
+    std::wstring img;
+    const std::wstring nm = QueryProcNameFull(pid, &img);
+    if (!nm.empty()) ProcRegisterKnownLocked(pid, nm, img);
+    return img;
+}
+static uint32_t ProgBindPidLocked(uint32_t pid, const std::wstring& image, const std::wstring& name, uint64_t sec)
+{
+    const uint32_t id = ProgEnsureLocked(image, name, pid, sec);
+    g_pidProg[pid] = PidProg{ id, sec };
+    return id;
+}
+/* 绑定 PID 到映像身份；若该 PID 此前只有回退身份且映像键未被占用，就地把回退项升级为映像项（保留历史读数） */
+static uint32_t ProgBindOrUpgradeLocked(uint32_t pid, const std::wstring& image, const std::wstring& name, uint64_t sec)
+{
+    const std::wstring key = LowerCopyW(image);
+    auto iit = g_progIds.find(key);
+    if (iit != g_progIds.end()) {
+        auto git = g_progs.find(iit->second);
+        if (git != g_progs.end()) {
+            ProcStat& ps = git->second;
+            ps.name = BaseNameOfW(image);
+            if (pid != 0) ps.lastPid = pid;
+            ps.lastSeen = sec;
+            g_pidProg[pid] = PidProg{ iit->second, sec };
+            return iit->second;
+        }
+        g_progIds.erase(iit);
+    }
+    auto pit = g_pidProg.find(pid);
+    if (pit != g_pidProg.end()) {
+        auto git = g_progs.find(pit->second.progId);
+        if (git != g_progs.end() && git->second.image.empty()) {
+            const uint32_t id = pit->second.progId;
+            std::wstring oldKey;
+            for (const auto& kv : g_progIds) if (kv.second == id) { oldKey = kv.first; break; }
+            if (!oldKey.empty()) g_progIds.erase(oldKey);
+            g_progIds[key] = id;
+            ProcStat& ps = git->second;
+            ps.image = image;
+            ps.name = BaseNameOfW(image);
+            ps.identU8 = WideToUtf8Copy(image);
+            if (pid != 0) ps.lastPid = pid;
+            ps.lastSeen = sec;
+            pit->second.lastSeen = sec;
+            return id;
+        }
+    }
+    return ProgBindPidLocked(pid, image, name, sec);
+}
+/* 调用方持 g_mu。取 PID 当前所属映像身份；映像未知时回退 pid:<n>，后续查询/事件可补全升级 */
+static uint32_t ProgOfPidLocked(uint32_t pid, uint64_t sec)
+{
+    auto it = g_pidProg.find(pid);
+    if (it != g_pidProg.end()) {
+        auto git = g_progs.find(it->second.progId);
+        if (git != g_progs.end()) {
+            it->second.lastSeen = sec;
+            git->second.lastSeen = sec;
+            if (pid != 0) git->second.lastPid = pid;
+            if (!git->second.image.empty()) return it->second.progId;
+            const std::wstring img = ProcQueryImageLocked(pid);
+            if (!img.empty()) return ProgBindOrUpgradeLocked(pid, img, ProcResolveNameLocked(pid), sec);
+            if (ProcNameIsPlaceholderW(git->second.name)) {
+                const std::wstring nm = (pid == 0) ? L"System Idle" : ((pid == 4) ? L"System" : ProcResolveOrQueryLocked(pid));
+                if (!nm.empty()) git->second.name = nm;
+            }
+            return it->second.progId;
+        }
+        g_pidProg.erase(it);
+    }
+    const std::wstring img = ProcQueryImageLocked(pid);
+    if (!img.empty()) return ProgBindOrUpgradeLocked(pid, img, ProcResolveNameLocked(pid), sec);
+    std::wstring nm = ProcResolveOrQueryLocked(pid);
+    if (nm.empty()) nm = (pid == 0) ? L"System Idle" : ((pid == 4) ? L"System" : L"");
+    const uint32_t id = ProgEnsureLocked(std::wstring(), nm, pid, sec);
+    g_pidProg[pid] = PidProg{ id, sec };
+    return id;
+}
+/* 调用方持 g_mu。映像显示名：真实文件名优先，再落占位快照，最后「未知进程」。 */
+static std::wstring ProgDisplayNameLocked(uint32_t progId, const std::wstring& fallback = std::wstring())
+{
+    auto it = g_progs.find(progId);
+    if (it != g_progs.end()) {
+        if (!ProcNameIsPlaceholderW(it->second.name)) return it->second.name;
+        if (!it->second.image.empty()) return BaseNameOfW(it->second.image);
+        const std::wstring nm = ProcResolveNameLocked(it->second.lastPid);
+        if (!nm.empty()) return nm;
+    }
+    if (!ProcNameIsPlaceholderW(fallback)) return fallback;
+    return L"未知进程";
+}
+static uint32_t ProgLastPidLocked(uint32_t progId)
+{
+    auto it = g_progs.find(progId);
+    return (it != g_progs.end()) ? it->second.lastPid : 0;
+}
+static const std::string& ProgIdentityUtf8Locked(uint32_t progId)
+{
+    static const std::string kEmpty;
+    auto it = g_progs.find(progId);
+    if (it == g_progs.end()) return kEmpty;
+    if (it->second.identU8.empty()) {
+        it->second.identU8 = WideToUtf8Copy(it->second.image.empty()
+            ? ProgKeyFallbackW(it->second.lastPid) : it->second.image);
+    }
+    return it->second.identU8;
+}
+static uint32_t ProgIdByIdentityWLocked(const std::wstring& identity)
+{
+    if (identity.empty()) return 0;
+    const std::wstring key = (identity.rfind(L"pid:", 0) == 0) ? identity : LowerCopyW(identity);
+    auto it = g_progIds.find(key);
+    if (it == g_progIds.end()) return 0;
+    return g_progs.find(it->second) != g_progs.end() ? it->second : 0;
 }
 
-/* ==================== 会话账本（引擎式存储：路径驻留池 + 定长块 + 空洞复用） ====================
-   记录「谁读写过谁」而不记逐条 I/O：同一 (pid, 文件, 分钟) 的连续读写合并成一条 64B 会话。
+/* ==================== 会话账本（引擎式存储：路径/进程映像驻留池 + 定长块 + 空洞复用） ====================
+   记录「谁读写过谁」而不记逐条 I/O：同一 (进程映像, 文件, 分钟) 的连续读写合并成一条 64B 会话。
+   进程身份 = 可执行映像完整路径（跨 PID 复用稳定，同映像多实例合并）；PID 不再入账本身份。
    借鉴引擎存储层的三条做法:
-     1) 名字池: 路径只驻留一份（驻留池 + 开放寻址哈希 + 引用计数 + 槽位回收），会话只存 32 位 pathId;
+     1) 名字池: 路径/映像只驻留一份（驻留池 + 开放寻址哈希 + 引用计数 + 槽位回收），会话只存 32 位编号;
      2) 区块表: 会话按 4096 条/块懒分配（64B × 65536 条硬顶 ≈ 4MB），槽号 = 块号<<12 | 块内偏移;
-     3) 空洞复用: 满额先按插入环淘汰最旧的已关闭会话，槽位直接复用，活跃会话受保护；路径随引用归零回收。
-   只在宿主退出通知 (OnHostGone) 时把存活路径 + 会话写成一个紧凑二进制文件，Init 时恢复（全部视为已关闭）。 */
+     3) 空洞复用: 满额先按插入环淘汰最旧的已关闭会话，槽位直接复用，活跃会话受保护；路径/映像随引用归零回收。
+   只在宿主退出通知 (OnHostGone) 时把存活映像/路径/会话写成一个紧凑二进制文件（v2），Init 时恢复（全部视为已关闭）。 */
 static constexpr uint32_t kAttrBlockShift = 12;
 static constexpr uint32_t kAttrBlockSize = 1u << kAttrBlockShift;
 static constexpr uint32_t kAttrMaxBlocks = 16;                 /* 16 × 4096 = 65536 条会话 */
 static constexpr uint32_t kAttrMaxRecs = kAttrBlockSize * kAttrMaxBlocks;
 static constexpr uint32_t kAttrMaxPaths = 12288;
+static constexpr uint32_t kAttrMaxProgs = 2048;
 static constexpr size_t kAttrPathHashSize = 32768;
+static constexpr size_t kAttrProgHashSize = 4096;
 static constexpr size_t kAttrSessHashSize = 131072;
 static constexpr size_t kAttrMaxPathBytes = 3u * 1024u * 1024u;
+static constexpr size_t kAttrMaxProgBytes = 512u * 1024u;
 static constexpr uint64_t kAttrIdleSec = 5;                    /* 5 秒无 I/O = 会话已关闭 */
 static constexpr uint32_t kAttrTomb = 0xFFFFFFFFu;
 static constexpr size_t kAttrProcNameBytes = 19;
 
 struct AttrRec {
     uint64_t rdBytes = 0, wrBytes = 0;
-    uint32_t pid = 0, pathId = 0;
+    uint32_t progId = 0, pathId = 0;       /* progId: 账本映像驻留池槽号（身份=映像路径） */
     uint32_t rdOps = 0, wrOps = 0;
     uint32_t startSec = 0, endSec = 0;
     uint8_t state = 0;                     /* 0 空槽 / 1 活跃 / 2 已关闭 */
     uint8_t pad[3] = {};
-    char proc[20] = {};                    /* 进程名快照（UTF-8，截到 19 字节 + NUL） */
+    char proc[20] = {};                    /* 映像文件名快照（UTF-8，截到 19 字节 + NUL；显示回退） */
 };
 static_assert(sizeof(AttrRec) == 64, "AttrRec 必须保持 64 字节定长，块表才可预测内存");
 
@@ -1204,6 +1368,12 @@ static std::vector<uint32_t> g_attrPathFree;
 static std::vector<uint32_t> g_attrPathHash;       /* 0 空 / 0xFFFFFFFF 墓碑 / 槽号+1 */
 static size_t g_attrPathTomb = 0;
 static size_t g_attrPathBytes = 0;
+static std::vector<std::string> g_attrProgs;       /* 进程映像驻留池（UTF-8 完整路径；未知映像为 pid:<n>） */
+static std::vector<uint32_t> g_attrProgRefs;
+static std::vector<uint32_t> g_attrProgFree;
+static std::vector<uint32_t> g_attrProgHash;       /* 0 空 / 0xFFFFFFFF 墓碑 / 槽号+1 */
+static size_t g_attrProgTomb = 0;
+static size_t g_attrProgBytes = 0;
 static std::vector<uint32_t> g_attrSessHash;       /* 活跃会话索引: 0 空 / 墓碑 / 槽号+1 */
 static size_t g_attrSessTomb = 0;
 static uint32_t g_attrSessNewSinceRebuild = 0;     /* 新建会话计数: 定期重建索引, 防止回收槽位的陈旧条目占满哈希表 */
@@ -1246,9 +1416,23 @@ static std::string AttrTruncProc(const std::string& s)
     while (!out.empty() && ((unsigned char)out.back() & 0xC0u) == 0x80u) out.pop_back();
     return out;
 }
-static inline uint32_t AttrKeyHash(uint32_t pid, uint32_t pathId, uint32_t minute)
+static std::wstring Utf8ToWideCopy(const std::string& s)
 {
-    uint64_t x = ((uint64_t)pid << 32) ^ ((uint64_t)pathId * 0x9E3779B97F4A7C15ULL) ^ (uint64_t)minute;
+    if (s.empty()) return {};
+    const int need = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (need <= 0) return {};
+    std::wstring out((size_t)need, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), need);
+    return out;
+}
+static std::string BaseNameUtf8(const std::string& p)
+{
+    const size_t k = p.find_last_of("\\/");
+    return (k == std::string::npos) ? p : p.substr(k + 1);
+}
+static inline uint32_t AttrKeyHash(uint32_t progId, uint32_t pathId, uint32_t minute)
+{
+    uint64_t x = ((uint64_t)progId << 32) ^ ((uint64_t)pathId * 0x9E3779B97F4A7C15ULL) ^ (uint64_t)minute;
     x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
     return (uint32_t)x;
 }
@@ -1269,6 +1453,7 @@ static void AttrEnsureTablesLocked(void)
     if (g_attrOrder.size() != kAttrMaxRecs) g_attrOrder.assign(kAttrMaxRecs, 0);
     if (g_attrSessHash.size() != kAttrSessHashSize) { g_attrSessHash.assign(kAttrSessHashSize, 0); g_attrSessTomb = 0; }
     if (g_attrPathHash.size() != kAttrPathHashSize) { g_attrPathHash.assign(kAttrPathHashSize, 0); g_attrPathTomb = 0; }
+    if (g_attrProgHash.size() != kAttrProgHashSize) { g_attrProgHash.assign(kAttrProgHashSize, 0); g_attrProgTomb = 0; }
 }
 static void AttrResetLocked(void)
 {
@@ -1279,6 +1464,9 @@ static void AttrResetLocked(void)
     for (auto& s : g_attrPaths) std::string().swap(s);
     g_attrPaths.clear(); g_attrPathRefs.clear(); g_attrPathFree.clear();
     g_attrPathHash.clear(); g_attrPathTomb = 0; g_attrPathBytes = 0;
+    for (auto& s : g_attrProgs) std::string().swap(s);
+    g_attrProgs.clear(); g_attrProgRefs.clear(); g_attrProgFree.clear();
+    g_attrProgHash.clear(); g_attrProgTomb = 0; g_attrProgBytes = 0;
     g_attrSessHash.clear(); g_attrSessTomb = 0; g_attrSessNewSinceRebuild = 0;
     g_attrSavedAt = 0;
 }
@@ -1365,6 +1553,123 @@ static void AttrPathReleaseLocked(uint32_t id)
     std::string().swap(g_attrPaths[id]);
     g_attrPathFree.push_back(id);
 }
+/* ---- 账本进程映像驻留池（与路径池同构：去重 + 引用计数 + 槽位回收） ---- */
+static void AttrProgRebuildHashLocked(void)
+{
+    if (g_attrProgHash.size() != kAttrProgHashSize) g_attrProgHash.assign(kAttrProgHashSize, 0);
+    else std::fill(g_attrProgHash.begin(), g_attrProgHash.end(), 0u);
+    g_attrProgTomb = 0;
+    const size_t mask = g_attrProgHash.size() - 1;
+    for (uint32_t s = 0; s < (uint32_t)g_attrProgs.size(); ++s) {
+        if (s >= g_attrProgRefs.size() || g_attrProgRefs[s] == 0) continue;
+        const std::string& p = g_attrProgs[s];
+        size_t i = AttrFnv(p.data(), p.size(), true) & mask;
+        while (g_attrProgHash[i] != 0) i = (i + 1) & mask;
+        g_attrProgHash[i] = s + 1;
+    }
+}
+static uint32_t AttrProgFindLocked(const std::string& p)
+{
+    if (g_attrProgHash.empty() || p.empty()) return kAttrTomb;
+    const size_t mask = g_attrProgHash.size() - 1;
+    size_t i = AttrFnv(p.data(), p.size(), true) & mask;
+    for (size_t probe = 0; probe < g_attrProgHash.size(); ++probe) {
+        const uint32_t v = g_attrProgHash[i];
+        if (v == 0) return kAttrTomb;
+        if (v != kAttrTomb) {
+            const uint32_t s = v - 1;
+            if (s < g_attrProgs.size() && s < g_attrProgRefs.size() && g_attrProgRefs[s] > 0 &&
+                AttrEqNoCaseAscii(g_attrProgs[s], p.data(), p.size())) return s;
+        }
+        i = (i + 1) & mask;
+    }
+    return kAttrTomb;
+}
+static bool AttrProgCreateLocked(const std::string& p, uint32_t* out)
+{
+    if (p.empty() || p.size() > 32767 || p.size() > kAttrMaxProgBytes) return false;
+    if (p.size() > kAttrMaxProgBytes - g_attrProgBytes) return false;
+    uint32_t slot = 0;
+    if (!g_attrProgFree.empty()) {
+        slot = g_attrProgFree.back(); g_attrProgFree.pop_back();
+        g_attrProgs[slot] = p;
+    } else if (g_attrProgs.size() < kAttrMaxProgs) {
+        slot = (uint32_t)g_attrProgs.size();
+        g_attrProgs.emplace_back(p);
+        g_attrProgRefs.push_back(0);
+    } else {
+        return false;
+    }
+    g_attrProgBytes += p.size();
+    AttrEnsureTablesLocked();
+    if (g_attrProgTomb > kAttrProgHashSize / 4) AttrProgRebuildHashLocked();
+    const size_t mask = g_attrProgHash.size() - 1;
+    size_t i = AttrFnv(p.data(), p.size(), true) & mask;
+    size_t tombAt = SIZE_MAX;
+    for (size_t probe = 0; probe < g_attrProgHash.size(); ++probe) {
+        if (g_attrProgHash[i] == 0) {
+            if (tombAt != SIZE_MAX) { g_attrProgHash[tombAt] = slot + 1; --g_attrProgTomb; }
+            else g_attrProgHash[i] = slot + 1;
+            if (out) *out = slot;
+            return true;
+        }
+        if (g_attrProgHash[i] == kAttrTomb && tombAt == SIZE_MAX) tombAt = i;
+        i = (i + 1) & mask;
+    }
+    return false;
+}
+static void AttrProgReleaseLocked(uint32_t id)
+{
+    if (id >= g_attrProgRefs.size() || g_attrProgRefs[id] == 0) return;
+    if (--g_attrProgRefs[id] != 0) return;
+    const std::string& p = g_attrProgs[id];
+    if (!g_attrProgHash.empty()) {
+        const size_t mask = g_attrProgHash.size() - 1;
+        size_t i = AttrFnv(p.data(), p.size(), true) & mask;
+        for (size_t probe = 0; probe < g_attrProgHash.size(); ++probe) {
+            const uint32_t v = g_attrProgHash[i];
+            if (v == 0) break;
+            if (v != kAttrTomb && v - 1 == id) { g_attrProgHash[i] = kAttrTomb; ++g_attrProgTomb; break; }
+            i = (i + 1) & mask;
+        }
+    }
+    g_attrProgBytes -= p.size();
+    std::string().swap(g_attrProgs[id]);
+    g_attrProgFree.push_back(id);
+}
+static std::string AttrProgStrLocked(uint32_t id)
+{
+    if (id >= g_attrProgs.size() || id >= g_attrProgRefs.size() || g_attrProgRefs[id] == 0) return std::string();
+    return g_attrProgs[id];
+}
+/* 账本映像的显示名与显示 PID（PID 仅显示：运行时该映像最近一次 PID；未知=0） */
+static bool AttrProcSnapIsPlaceholder(const char* p);
+static std::string AttrProgDisplayNameLocked(uint32_t attrProgId, const char* snap)
+{
+    const std::string s = AttrProgStrLocked(attrProgId);
+    const bool isImage = !s.empty() && s.rfind("pid:", 0) != 0;
+    if (isImage) return BaseNameUtf8(s);
+    if (snap && *snap && !AttrProcSnapIsPlaceholder(snap)) return std::string(snap, strnlen(snap, 20));
+    if (!s.empty()) return std::string("未知进程");
+    return std::string("未知进程");
+}
+static uint32_t AttrProgDisplayPidLocked(uint32_t attrProgId)
+{
+    const std::string s = AttrProgStrLocked(attrProgId);
+    if (s.empty()) return 0;
+    if (s.rfind("pid:", 0) == 0) {
+        uint64_t v = 0;
+        bool any = false;
+        for (const char* p = s.c_str() + 4; *p >= '0' && *p <= '9'; ++p) {
+            v = v * 10 + (uint64_t)(*p - '0');
+            if (v > 0xFFFFFFFFULL) return 0;
+            any = true;
+        }
+        return any ? (uint32_t)v : 0;
+    }
+    const uint32_t rt = ProgIdByIdentityWLocked(Utf8ToWideCopy(s));
+    return rt ? ProgLastPidLocked(rt) : 0;
+}
 static void AttrSessRebuildHashLocked(uint64_t nowSec)
 {
     if (g_attrSessHash.size() != kAttrSessHashSize) g_attrSessHash.assign(kAttrSessHashSize, 0);
@@ -1375,7 +1680,7 @@ static void AttrSessRebuildHashLocked(uint64_t nowSec)
     for (uint32_t s = 0; s < g_attrNextSlot; ++s) {
         AttrRec* r = AttrRecAt(s);
         if (!r || r->state != 1 || (uint64_t)r->endSec + kAttrIdleSec < nowSec) continue;
-        size_t i = AttrKeyHash(r->pid, r->pathId, r->startSec / 60) & mask;
+        size_t i = AttrKeyHash(r->progId, r->pathId, r->startSec / 60) & mask;
         while (g_attrSessHash[i] != 0) i = (i + 1) & mask;
         g_attrSessHash[i] = s + 1;
     }
@@ -1420,6 +1725,7 @@ static uint32_t AttrAllocSlotLocked(uint64_t sec)
             continue;
         }
         AttrPathReleaseLocked(r->pathId);
+        AttrProgReleaseLocked(r->progId);
         memset(r, 0, sizeof(*r));
         g_attrOrder[(g_attrOrderHead + g_attrOrderCount) % kAttrMaxRecs] = s;
         ++g_attrOrderCount;
@@ -1446,6 +1752,7 @@ static bool AttrRecycleOldestRecordLocked(void)
     if (AttrRec* r = AttrRecAt(s)) {
         if (r->state != 0) {
             AttrPathReleaseLocked(r->pathId);
+            AttrProgReleaseLocked(r->progId);
             memset(r, 0, sizeof(*r));
         }
     }
@@ -1465,11 +1772,27 @@ static bool AttrMakeRoomForPathLocked(size_t needBytes)
     const bool hasSlot = (!g_attrPathFree.empty() || g_attrPaths.size() < kAttrMaxPaths);
     return hasSlot && g_attrPathBytes + needBytes <= kAttrMaxPathBytes;
 }
-static void AttrProcSnapForLocked(uint32_t pid, char out[20])
+/* 映像驻留池满额同路径池口径：按最旧会话顺序回收，直到能放下新映像 */
+static bool AttrMakeRoomForProgLocked(size_t needBytes)
+{
+    if (needBytes > kAttrMaxProgBytes) return false;
+    for (int guard = 0; guard < (int)kAttrMaxRecs; ++guard) {
+        const bool hasSlot = (!g_attrProgFree.empty() || g_attrProgs.size() < kAttrMaxProgs);
+        if (hasSlot && g_attrProgBytes + needBytes <= kAttrMaxProgBytes) return true;
+        if (!AttrRecycleOldestRecordLocked()) break;
+    }
+    const bool hasSlot = (!g_attrProgFree.empty() || g_attrProgs.size() < kAttrMaxProgs);
+    return hasSlot && g_attrProgBytes + needBytes <= kAttrMaxProgBytes;
+}
+static void AttrProcSnapForLocked(uint32_t progId, char out[20])
 {
     memset(out, 0, 20);
-    std::wstring nm = ProcResolveNameLocked(pid);
-    if (nm.empty()) nm = L"PID " + std::to_wstring(pid);   /* 仅内部占位：查询时按占位快照放行，显示层解析真实名 */
+    std::wstring nm;
+    auto it = g_progs.find(progId);
+    if (it != g_progs.end() && !ProcNameIsPlaceholderW(it->second.name)) nm = it->second.name;
+    if (nm.empty()) nm = ProcResolveNameLocked(it != g_progs.end() ? it->second.lastPid : 0);
+    const uint32_t pid = (it != g_progs.end()) ? it->second.lastPid : 0;
+    if (nm.empty()) nm = L"PID " + std::to_wstring(pid);   /* 仅内部占位：显示层按账本映像路径解析 */
     const std::string u8 = AttrTruncProc(WideToUtf8Copy(nm));
     memcpy(out, u8.data(), std::min(u8.size(), kAttrProcNameBytes));
 }
@@ -1479,28 +1802,41 @@ static bool AttrProcSnapIsPlaceholder(const char* p)
     return strncmp(p, "PID ", 4) == 0;
 }
 /* ETW 回调入口（调用方持 g_mu）。高频路径只做驻留查表 + 定长槽累加，不存逐条事件。
-   u8 来自实时路径驻留池的惰性 UTF-8 缓存，同一路径只转换一次。 */
-static void AttrOnIoLocked(uint32_t pid, const std::string& u8, bool isWrite, uint64_t bytes, uint64_t sec)
+   progId 是运行时映像身份；账本按映像路径（或 pid:<n> 回退身份）落池。u8 来自实时路径驻留池的惰性 UTF-8 缓存。 */
+static void AttrOnIoLocked(uint32_t progId, const std::string& u8, bool isWrite, uint64_t bytes, uint64_t sec)
 {
     if (u8.empty() || bytes == 0) return;
     if (!isWrite && !g_recordReads.load(std::memory_order_relaxed)) return;   /* 配置关闭: 关联账本只记写入 */
     if (sec > 0xFFFFFFFFULL) sec = 0xFFFFFFFFULL;
     AttrEnsureTablesLocked();
     const uint32_t minute = (uint32_t)(sec / 60);
+    const std::string& progIdent = ProgIdentityUtf8Locked(progId);
+    if (progIdent.empty()) return;
+    uint32_t attrProg = AttrProgFindLocked(progIdent);
+    bool freshProg = false;
+    if (attrProg == kAttrTomb) {
+        if (progIdent.size() > kAttrMaxProgBytes) return;
+        if (!AttrProgCreateLocked(progIdent, &attrProg)) {
+            if (!AttrMakeRoomForProgLocked(progIdent.size())) return;
+            if (!AttrProgCreateLocked(progIdent, &attrProg)) return;
+        }
+        freshProg = true;
+        ++g_attrProgRefs[attrProg];
+    }
     uint32_t pathId = AttrPathFindLocked(u8);
     bool freshPath = false;
     if (pathId == kAttrTomb) {
-        if (u8.size() > kAttrMaxPathBytes) return;
+        if (u8.size() > kAttrMaxPathBytes) { if (freshProg) AttrProgReleaseLocked(attrProg); return; }
         if (!AttrPathCreateLocked(u8, &pathId)) {
-            if (!AttrMakeRoomForPathLocked(u8.size())) return;
-            if (!AttrPathCreateLocked(u8, &pathId)) return;
+            if (!AttrMakeRoomForPathLocked(u8.size())) { if (freshProg) AttrProgReleaseLocked(attrProg); return; }
+            if (!AttrPathCreateLocked(u8, &pathId)) { if (freshProg) AttrProgReleaseLocked(attrProg); return; }
         }
         freshPath = true;
         /* 新建路径先占一个引用: 分配会话失败/命中已有会话时要能真正释放, 否则路径槽位泄漏、写满后账本永久卡死 */
         ++g_attrPathRefs[pathId];
     }
     const size_t mask = g_attrSessHash.size() - 1;
-    size_t i = AttrKeyHash(pid, pathId, minute) & mask;
+    size_t i = AttrKeyHash(attrProg, pathId, minute) & mask;
     size_t insertAt = SIZE_MAX;
     for (size_t probe = 0; probe < g_attrSessHash.size(); ++probe) {
         const uint32_t v = g_attrSessHash[i];
@@ -1509,9 +1845,10 @@ static void AttrOnIoLocked(uint32_t pid, const std::string& u8, bool isWrite, ui
         const uint32_t s = v - 1;
         AttrRec* r = AttrRecAt(s);
         if (r && r->state == 1) {
-            if (r->pid == pid && r->pathId == pathId && r->startSec / 60 == minute &&
+            if (r->progId == attrProg && r->pathId == pathId && r->startSec / 60 == minute &&
                 (uint64_t)r->endSec + kAttrIdleSec >= sec) {
                 if (freshPath) AttrPathReleaseLocked(pathId);
+                if (freshProg) AttrProgReleaseLocked(attrProg);
                 if (isWrite) { r->wrBytes += bytes; ++r->wrOps; }
                 else { r->rdBytes += bytes; ++r->rdOps; }
                 r->endSec = (uint32_t)sec;
@@ -1525,18 +1862,23 @@ static void AttrOnIoLocked(uint32_t pid, const std::string& u8, bool isWrite, ui
         i = (i + 1) & mask;
     }
     const uint32_t slot = AttrAllocSlotLocked(sec);
-    if (slot == kAttrTomb) { if (freshPath) AttrPathReleaseLocked(pathId); return; }
+    if (slot == kAttrTomb) {
+        if (freshPath) AttrPathReleaseLocked(pathId);
+        if (freshProg) AttrProgReleaseLocked(attrProg);
+        return;
+    }
     if (!freshPath) ++g_attrPathRefs[pathId];
+    if (!freshProg) ++g_attrProgRefs[attrProg];
     AttrRec* r = AttrRecAt(slot);
     memset(r, 0, sizeof(*r));
-    r->pid = pid; r->pathId = pathId;
+    r->progId = attrProg; r->pathId = pathId;
     r->startSec = r->endSec = (uint32_t)sec;
     r->state = 1;
     if (isWrite) { r->wrBytes = bytes; r->wrOps = 1; }
     else { r->rdBytes = bytes; r->rdOps = 1; }
-    AttrProcSnapForLocked(pid, r->proc);
+    AttrProcSnapForLocked(progId, r->proc);
     if (insertAt == SIZE_MAX || insertAt >= g_attrSessHash.size()) {
-        i = AttrKeyHash(pid, pathId, minute) & mask;
+        i = AttrKeyHash(attrProg, pathId, minute) & mask;
         insertAt = i;
         for (size_t probe = 0; probe < g_attrSessHash.size(); ++probe) {
             if (g_attrSessHash[i] == 0 || g_attrSessHash[i] == kAttrTomb) { insertAt = i; break; }
@@ -1554,8 +1896,11 @@ static void AttrOnIoLocked(uint32_t pid, const std::string& u8, bool isWrite, ui
 
 /* ---- 账本查询（UI 详情页调用；调用方持 g_mu） ---- */
 struct AttrProcAgg {
-    uint32_t pid = 0;
-    std::string proc;
+    uint32_t progId = 0;           /* 账本映像槽位（身份） */
+    uint32_t pid = 0;              /* 仅显示：运行时该映像最近 PID（未知=0） */
+    std::string proc;              /* 显示名：账本映像完整路径，回退记录快照名 */
+    std::string image;             /* 身份键：完整映像路径，或未知映像的回退 pid:<n> */
+    std::string snap;              /* 记录快照名（映像未知时用于显示） */
     uint64_t rd = 0, wr = 0;
     uint32_t rdOps = 0, wrOps = 0;
     uint32_t lastSec = 0;
@@ -1591,7 +1936,11 @@ static AttrLedgerStats AttrStatsLocked(void)
                 + (uint64_t)g_attrPathHash.capacity() * sizeof(uint32_t)
                 + (uint64_t)g_attrPathBytes
                 + (uint64_t)g_attrPaths.capacity() * sizeof(std::string)
-                + (uint64_t)g_attrPathRefs.capacity() * sizeof(uint32_t);
+                + (uint64_t)g_attrPathRefs.capacity() * sizeof(uint32_t)
+                + (uint64_t)g_attrProgHash.capacity() * sizeof(uint32_t)
+                + (uint64_t)g_attrProgBytes
+                + (uint64_t)g_attrProgs.capacity() * sizeof(std::string)
+                + (uint64_t)g_attrProgRefs.capacity() * sizeof(uint32_t);
     return st;
 }
 static bool AttrInWindow(const AttrRec& r, bool useRange, int64_t tA, int64_t tB)
@@ -1614,42 +1963,43 @@ static void AttrQueryByFileLocked(const std::string& fileUtf8, bool useRange, in
         }
     }
     if (!anyPath) return;
-    std::unordered_map<std::string, AttrProcAgg> agg;
+    std::unordered_map<uint32_t, AttrProcAgg> agg;
     for (uint32_t s = 0; s < g_attrNextSlot; ++s) {
         const AttrRec* r = AttrRecAt(s);
         if (!r || r->state == 0 || r->pathId >= hit.size() || !hit[r->pathId]) continue;
         if (!AttrInWindow(*r, useRange, tA, tB)) continue;
-        /* 进程名以记录自带快照为准：PID 被复用时新旧进程的记录各归各（否则会合并到当前进程名下一行，
-           点进去按快照过滤又只剩其中一代，行数值与下钻结果对不上）；快照是占位时才回落当前解析名。 */
-        std::string pn;
-        if (!AttrProcSnapIsPlaceholder(r->proc)) {
-            pn.assign(r->proc, strnlen(r->proc, 20));
-        } else {
-            pn = WideToUtf8Copy(ProcResolveNameLocked(r->pid));
-            if (pn.empty()) pn = WideToUtf8Copy(L"未知进程");
-        }
-        const std::string key = pn + "#" + std::to_string(r->pid);
-        AttrProcAgg& a = agg[key];
-        a.pid = r->pid; a.proc = pn;
+        /* 按进程映像身份汇总：同一映像的多个实例/多次启动合并为一行，不再受 PID 复用影响 */
+        AttrProcAgg& a = agg[r->progId];
+        a.progId = r->progId;
+        if (a.snap.empty() && !AttrProcSnapIsPlaceholder(r->proc))
+            a.snap.assign(r->proc, strnlen(r->proc, 20));
         a.rd += r->rdBytes; a.wr += r->wrBytes;
         a.rdOps += r->rdOps; a.wrOps += r->wrOps;
         if (r->endSec > a.lastSec) a.lastSec = r->endSec;
     }
     out.reserve(agg.size());
-    for (auto& kv : agg) out.push_back(std::move(kv.second));
+    for (auto& kv : agg) {
+        AttrProcAgg a = std::move(kv.second);
+        const std::string ident = AttrProgStrLocked(a.progId);
+        a.image = ident.empty() ? ("pid:0") : ident;
+        const bool isImage = a.image.rfind("pid:", 0) != 0;
+        a.proc = isImage ? a.image : (a.snap.empty() ? std::string("未知进程") : a.snap);
+        a.pid = AttrProgDisplayPidLocked(a.progId);
+        out.push_back(std::move(a));
+    }
 }
-static void AttrQueryByPidLocked(uint32_t pid, const std::string& procSnap, bool useRange, int64_t tA, int64_t tB,
-                                 std::vector<AttrFileAgg>& out)
+/* 进程→文件：identityUtf8 为进程映像身份（完整 exe 路径或 pid:<n> 回退键） */
+static void AttrQueryByProgLocked(const std::string& identityUtf8, bool useRange, int64_t tA, int64_t tB,
+                                  std::vector<AttrFileAgg>& out)
 {
     out.clear();
-    if (pid == 0 || g_attrNextSlot == 0) return;
-    const bool filterName = !procSnap.empty();
+    if (identityUtf8.empty() || g_attrNextSlot == 0) return;
+    const uint32_t attrProg = AttrProgFindLocked(identityUtf8);
+    if (attrProg == kAttrTomb) return;
     std::unordered_map<uint32_t, AttrFileAgg> agg;
     for (uint32_t s = 0; s < g_attrNextSlot; ++s) {
         const AttrRec* r = AttrRecAt(s);
-        if (!r || r->state == 0 || r->pid != pid) continue;
-        /* 旧记录/先到 I/O 后到 ProcessStart 的记录可能还是 PID 占位快照：按占位放行，避免漏掉文件 */
-        if (filterName && strncmp(r->proc, procSnap.c_str(), 19) != 0 && !AttrProcSnapIsPlaceholder(r->proc)) continue;
+        if (!r || r->state == 0 || r->progId != attrProg) continue;
         if (!AttrInWindow(*r, useRange, tA, tB)) continue;
         if (r->pathId >= g_attrPaths.size()) continue;
         AttrFileAgg& a = agg[r->pathId];
@@ -1667,9 +2017,33 @@ static void AttrQueryByPidLocked(uint32_t pid, const std::string& procSnap, bool
 }
 
 /* ---- 仅退出时落盘 / 启动时恢复（紧凑二进制，魔数 + 版本 + 上限校验） ---- */
+/* 数据目录与宿主同口径：可执行目录可写 = exe/plugins/<id>/data；只读安装目录 =
+   <可写数据根>/data/plugins/<id>/data（可写数据根 = 宿主 PickDataRoot 的 AppLocalDataLocation） */
+static QString DaPluginDataDir(void)
+{
+    static const QString dir = []() -> QString {
+        const QString exeDir = QCoreApplication::applicationDirPath();
+        const QString probePath = exeDir + QStringLiteral("/.xjs_da_probe_%1")
+                                               .arg(QCoreApplication::applicationPid());
+        bool writable = false;
+        QFile probe(probePath);
+        if (probe.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            probe.close();
+            probe.remove();
+            writable = true;
+        }
+        if (writable) return exeDir + QStringLiteral("/plugins/disk-activity/data");
+        QString root = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        if (root.isEmpty())
+            root = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                 + QStringLiteral("/SnailQuickSearch");
+        return root + QStringLiteral("/data/plugins/disk-activity/data");
+    }();
+    return dir;
+}
 static QString LedgerFilePath(void)
 {
-    return QCoreApplication::applicationDirPath() + QStringLiteral("/plugins/disk-activity/data/activity_ledger.dat");
+    return DaPluginDataDir() + QStringLiteral("/activity_ledger.dat");
 }
 static bool SaveLedger(void)
 {
@@ -1694,15 +2068,24 @@ static bool SaveLedger(void)
         std::vector<uint32_t> livePaths;
         for (uint32_t p = 0; p < (uint32_t)g_attrPaths.size(); ++p)
             if (p < g_attrPathRefs.size() && g_attrPathRefs[p] > 0) livePaths.push_back(p);
+        std::vector<uint32_t> liveProgs;
+        for (uint32_t p = 0; p < (uint32_t)g_attrProgs.size(); ++p)
+            if (p < g_attrProgRefs.size() && g_attrProgRefs[p] > 0) liveProgs.push_back(p);
 
         auto putU32 = [&out](uint32_t v) { char b[4] = { (char)(v & 0xFF), (char)((v >> 8) & 0xFF), (char)((v >> 16) & 0xFF), (char)((v >> 24) & 0xFF) }; out.append(b, 4); };
         auto putU64 = [&out](uint64_t v) { for (int i = 0; i < 8; ++i) out.append((char)((v >> (i * 8)) & 0xFF)); };
-        out.reserve(24 + livePaths.size() * 8 + (int)g_attrPathBytes + (int)live.size() * 64);
+        out.reserve(32 + liveProgs.size() * 8 + (int)g_attrProgBytes + livePaths.size() * 8 + (int)g_attrPathBytes + (int)live.size() * 64);
         out.append("XJDA", 4);
-        putU32(1);
+        putU32(2);
         putU32((uint32_t)livePaths.size());
         putU32((uint32_t)live.size());
         putU64((uint64_t)QDateTime::currentSecsSinceEpoch());
+        putU32((uint32_t)liveProgs.size());
+        for (uint32_t p : liveProgs) {
+            putU32(p);
+            putU32((uint32_t)g_attrProgs[p].size());
+            out.append(g_attrProgs[p].data(), (int)g_attrProgs[p].size());
+        }
         for (uint32_t p : livePaths) {
             putU32(p);
             putU32((uint32_t)g_attrPaths[p].size());
@@ -1710,7 +2093,7 @@ static bool SaveLedger(void)
         }
         for (const RecRef& rr : live) {
             const AttrRec* r = AttrRecAt(rr.slot);
-            putU32(r->pid); putU32(r->pathId);
+            putU32(r->progId); putU32(r->pathId);
             putU64(r->rdBytes); putU64(r->wrBytes);
             putU32(r->rdOps); putU32(r->wrOps);
             putU32(r->startSec); putU32(r->endSec);
@@ -1754,10 +2137,26 @@ static void LoadLedger(void)
     off = 4;
     uint32_t ver = 0, pathCount = 0, recCount = 0; uint64_t savedAt = 0;
     if (!getU32(ver) || !getU32(pathCount) || !getU32(recCount) || !getU64(savedAt)) return;
-    if (ver != 1 || pathCount > kAttrMaxPaths || recCount > kAttrMaxRecs) return;
+    if ((ver != 1 && ver != 2) || pathCount > kAttrMaxPaths || recCount > kAttrMaxRecs) return;
     std::lock_guard<std::mutex> lk(g_mu);
     AttrResetLocked();
     AttrEnsureTablesLocked();
+    std::vector<uint32_t> progIdMap(kAttrMaxProgs, kAttrTomb);
+    if (ver == 2) {
+        uint32_t progCount = 0;
+        if (!getU32(progCount) || progCount > kAttrMaxProgs) { AttrResetLocked(); return; }
+        for (uint32_t k = 0; k < progCount; ++k) {
+            uint32_t oldId = 0, len = 0;
+            if (!getU32(oldId) || !getU32(len) || oldId >= kAttrMaxProgs || len == 0 || len > 32767 || off + len > n) {
+                AttrResetLocked(); return;
+            }
+            std::string s(reinterpret_cast<const char*>(d + off), len);
+            off += len;
+            uint32_t nid = kAttrTomb;
+            if (!AttrProgCreateLocked(s, &nid)) { AttrResetLocked(); return; }
+            progIdMap[oldId] = nid;
+        }
+    }
     std::vector<uint32_t> idMap(kAttrMaxPaths, kAttrTomb);
     for (uint32_t k = 0; k < pathCount; ++k) {
         uint32_t oldId = 0, len = 0;
@@ -1770,14 +2169,30 @@ static void LoadLedger(void)
         if (!AttrPathCreateLocked(s, &nid)) { AttrResetLocked(); return; }
         idMap[oldId] = nid;
     }
+    /* v1 账本按 PID 记录：加载时为每个 PID 合成 "pid:<n>" 回退映像槽位，旧数据照常可查 */
+    std::unordered_map<uint32_t, uint32_t> v1Progs;
     for (uint32_t k = 0; k < recCount; ++k) {
-        uint32_t pid = 0, pathId = 0, rdOps = 0, wrOps = 0, startSec = 0, endSec = 0;
+        uint32_t groupKey = 0, pathId = 0, rdOps = 0, wrOps = 0, startSec = 0, endSec = 0;
         uint64_t rd = 0, wr = 0;
-        if (!getU32(pid) || !getU32(pathId) || !getU64(rd) || !getU64(wr) ||
+        if (!getU32(groupKey) || !getU32(pathId) || !getU64(rd) || !getU64(wr) ||
             !getU32(rdOps) || !getU32(wrOps) || !getU32(startSec) || !getU32(endSec) || off + 20 > n) {
             AttrResetLocked(); return;
         }
         if (pathId >= kAttrMaxPaths || idMap[pathId] == kAttrTomb) { AttrResetLocked(); return; }
+        uint32_t nid = kAttrTomb;
+        if (ver == 2) {
+            if (groupKey >= kAttrMaxProgs || progIdMap[groupKey] == kAttrTomb) { AttrResetLocked(); return; }
+            nid = progIdMap[groupKey];
+        } else {
+            auto vit = v1Progs.find(groupKey);
+            if (vit != v1Progs.end()) {
+                nid = vit->second;
+            } else {
+                const std::string s = "pid:" + std::to_string(groupKey);
+                if (!AttrProgCreateLocked(s, &nid)) { AttrResetLocked(); return; }
+                v1Progs[groupKey] = nid;
+            }
+        }
         AttrRec* r = nullptr;
         if (g_attrNextSlot < kAttrMaxRecs) {
             const uint32_t slot = g_attrNextSlot++;
@@ -1785,11 +2200,12 @@ static void LoadLedger(void)
             r = AttrRecAt(slot);
             memset(r, 0, sizeof(*r));
             r->state = 2;
-            r->pid = pid; r->pathId = idMap[pathId];
+            r->progId = nid; r->pathId = idMap[pathId];
             r->rdBytes = rd; r->wrBytes = wr; r->rdOps = rdOps; r->wrOps = wrOps;
             r->startSec = startSec; r->endSec = endSec;
             memcpy(r->proc, d + off, 20);
             ++g_attrPathRefs[r->pathId];
+            ++g_attrProgRefs[r->progId];
             g_attrOrder[(g_attrOrderHead + g_attrOrderCount) % kAttrMaxRecs] = slot;
             ++g_attrOrderCount;
         }
@@ -1824,8 +2240,9 @@ static void AddIoLocked(uint32_t pid, bool isWrite, uint64_t bytes, uint32_t pat
 {
     g_sysFine.Add(fq, bytes, isWrite);
     g_sysMin.Add(sec / 60, bytes, isWrite);
-    ProcStat& ps = ProcOf(pid, sec);
-    ps.ring.Add(sec, bytes, isWrite);
+    const uint32_t progId = ProgOfPidLocked(pid, sec);
+    auto pit = g_progs.find(progId);
+    if (pit != g_progs.end()) pit->second.ring.Add(sec, bytes, isWrite);   /* 按映像身份累计，PID 复用不再串账 */
     if (pathId == kLivePathNone) return;
     const LivePathSlot* slot = LivePathSlotOfLocked(pathId);
     if (!slot) return;
@@ -1836,13 +2253,13 @@ static void AddIoLocked(uint32_t pid, bool isWrite, uint64_t bytes, uint32_t pat
     if (isSelf) return;                              /* 插件自身目录不计入目录/文件榜 */
     if (dirId != kLivePathNone) {
         const LivePathSlot* dslot = LivePathSlotOfLocked(dirId);
-        if (dslot) AnomPushLocked(pid, isWrite ? AE_WRITE : AE_READ, dslot->keyHash, sec);
+        if (dslot) AnomPushLocked(progId, pid, isWrite ? AE_WRITE : AE_READ, dslot->keyHash, sec);
     }
-    AttrOnIoLocked(pid, LivePathU8Locked(pathId), isWrite, bytes, sec); /* 关联账本: 谁读写过谁（有界会话，不含自身目录） */
+    AttrOnIoLocked(progId, LivePathU8Locked(pathId), isWrite, bytes, sec); /* 关联账本: 谁读写过谁（按映像身份聚合） */
     if (dirId != kLivePathNone && LivePathSlotOfLocked(dirId)) {
         DirStat& ds = DirOf(dirId, sec);
         ds.ring.Add(sec, bytes, isWrite);
-        DpOf(dirId, pid, sec).ring.Add(sec, bytes, isWrite);   /* 目录×进程: 读写都收（点击目录/驱动器可看谁读过/写过） */
+        DpOf(dirId, progId, sec).ring.Add(sec, bytes, isWrite);   /* 目录×进程映像: 读写都收 */
     }
     FileOf(pathId, sec).ring.Add(sec, bytes, isWrite);   /* 文件榜读写都收（v1.4.0: 读过的文件也可点开查来源） */
 }
@@ -1960,15 +2377,11 @@ static VOID WINAPI EtwCallback(PEVENT_RECORD rec)
         if (base.empty()) return;
         std::lock_guard<std::mutex> lk(g_mu);
         ProcRegisterKnownLocked(ppid, base, full);
-        if (eid == 1) {
-            /* ProcessStart 说明该 PID 上是新进程实例。Windows 会复用 PID：旧实例累计的读写环
-               留在 g_procs[pid] 里（空闲 2 小时才回收），新进程会顶着旧实例的读数显示；而账本
-               记录带进程名快照并按 (PID+快照) 过滤，旧记录被排除，表现为「进程榜读数上千 GB、
-               点进去只有寥寥几个文件」。这里按新实例清零重置。 */
-            ProcStat fresh;
-            fresh.name = base;
-            fresh.lastSeen = NowSecFromSystem();
-            g_procs[ppid] = std::move(fresh);
+        /* 进程身份按映像完整路径归属：PID 被复用时只是把该 PID 改绑到新映像的 progId，
+           同映像重启/多实例共用同一身份与读数环，不同映像各归各、绝不串账。 */
+        if (!full.empty() && full.find(L':') != std::wstring::npos) {
+            const uint64_t sec = NowSecFromSystem();
+            ProgBindOrUpgradeLocked(ppid, full, base, sec);
         }
         return;
     }
@@ -2090,7 +2503,7 @@ static VOID WINAPI EtwCallback(PEVENT_RECORD rec)
                 DirStat& dst = DirOf(dirId, sec);
                 dst.renamed++; dst.renRing.Add(sec);
                 if (const LivePathSlot* dslot = LivePathSlotOfLocked(dirId))
-                    AnomPushLocked(pid, AE_RENAME, dslot->keyHash, sec);
+                    AnomPushLocked(ProgOfPidLocked(pid, sec), pid, AE_RENAME, dslot->keyHash, sec);
             }
         }
         if (tempRef) LivePathRelease(pathId);
@@ -2123,7 +2536,7 @@ static VOID WINAPI EtwCallback(PEVENT_RECORD rec)
             DirStat& dst = DirOf(dirId, sec);
             dst.deleted++; dst.delRing.Add(sec);
             if (const LivePathSlot* dslot = LivePathSlotOfLocked(dirId))
-                AnomPushLocked(pid, AE_DELETE, dslot->keyHash, sec);
+                AnomPushLocked(ProgOfPidLocked(pid, sec), pid, AE_DELETE, dslot->keyHash, sec);
         }
         if (tempRef) {
             LivePathRelease(pathId);
@@ -2393,7 +2806,7 @@ static uint64_t g_nowSnap = 0;
 static bool g_selActive = false;
 static int64_t g_selA = 0, g_selB = 0;
 
-struct SnapProc { QString name; uint32_t pid = 0; uint64_t rd = 0, wr = 0; bool self = false; };
+struct SnapProc { QString name; uint32_t progId = 0; uint32_t pid = 0; uint64_t rd = 0, wr = 0; bool self = false; };
 struct SnapDir  { QString path; uint64_t rd = 0, wr = 0, cr = 0, del = 0, ren = 0; };
 struct SnapFile { QString path; uint64_t rd = 0, wr = 0; };
 
@@ -2408,7 +2821,8 @@ enum AlertKind : int {
 };
 struct SnapAlert {
     int kind = AK_HANDLE;
-    uint32_t pid = 0;
+    uint32_t progId = 0;    /* 映像身份（跨 PID 复用稳定） */
+    uint32_t pid = 0;       /* 仅显示：最近 PID */
     QString name;           /* 真实进程文件名（用于忽略键与图标） */
     QString tag;            /* 行内短标签，如「句柄泄漏」 */
     QString title;          /* 详情卡片标题 */
@@ -2423,7 +2837,7 @@ struct SnapAlert {
     std::vector<uint32_t> trend;   /* 趋势小图点数（最多 24 点） */
 };
 static std::vector<SnapAlert> g_sAlerts;
-static std::unordered_map<uint64_t, uint64_t> g_alertSince;  /* (kind<<32|pid) → 首次发现时间 */
+static std::unordered_map<uint64_t, uint64_t> g_alertSince;  /* (kind<<32|progId) → 首次发现时间 */
 
 static QString FmtAlertSpan(uint32_t sec)
 {
@@ -2435,13 +2849,14 @@ static QString FmtAlertSpan(uint32_t sec)
     return QStringLiteral("%1 小时").arg(QString::number((double)sec / 3600.0, 'f', sec % 3600 == 0 ? 0 : 1));
 }
 
-/* 关联详情页状态：mode 0 = 正常榜单；1 = 文件→哪些进程读写过；2 = 进程→读写过哪些文件 */
+/* 关联详情页状态：mode 0 = 正常榜单；1 = 文件→哪些进程读写过；2 = 进程映像→读写过哪些文件 */
 struct AttrView {
     int mode = 0;
     QString path;
-    uint32_t pid = 0;
-    QString proc;                 /* 账本快照名（进程详情用于与账本快照比对，排除 PID 复用误配） */
-    QString procLabel;            /* 显示用真实文件名（不参与快照比对；未知为「未知进程」） */
+    uint32_t progId = 0;          /* 运行时映像身份（0=仅账本/已退出）；用于匹配当前异常提醒 */
+    QString identity;             /* 进程身份：完整 exe 路径；未知映像为回退键 pid:<n> */
+    QString proc;                 /* 显示回退名（文件名/快照） */
+    QString procLabel;            /* 显示用真实文件名（未知为「未知进程」） */
 };
 static AttrView g_attrView;
 static std::vector<AttrView> g_attrBack;
@@ -2492,11 +2907,6 @@ static void ToggleSortState(SortState& st, int col, bool numericFirstDesc)
 }
 static int CmpU64(uint64_t a, uint64_t b) { return (a > b) - (a < b); }
 static int CmpU32(uint32_t a, uint32_t b) { return (a > b) - (a < b); }
-static QString SortArrow(const SortState& st, int col)
-{
-    if (st.col != col) return QString();
-    return st.desc ? QStringLiteral(" ↓") : QStringLiteral(" ↑");
-}
 static int CmpUtf8Name(const std::string& a, const std::string& b)
 {
     /* 无分配 ASCII 大小写不敏感比较：详情列表排序每秒都会跑，避免比较器里反复建 QString */
@@ -2517,7 +2927,7 @@ static bool ProcDefaultLess(const SnapProc& a, const SnapProc& b)
     if (ta != tb) return ta > tb;
     if (a.wr != b.wr) return a.wr > b.wr;
     if (a.name != b.name) return a.name < b.name;
-    return a.pid < b.pid;
+    return a.progId < b.progId;
 }
 static void SortProcList(std::vector<SnapProc>& v, const SortState& st)
 {
@@ -2532,11 +2942,11 @@ static void SortProcList(std::vector<SnapProc>& v, const SortState& st)
             default: break;
             }
             if (cmp != 0) return st.desc ? cmp > 0 : cmp < 0;
-            if (st.col == M_NAME) return a.pid < b.pid;   /* 同名多进程按 PID 升序分组，和预览面板一致 */
+            if (st.col == M_NAME) return a.progId < b.progId;   /* 同名映像按身份稳定分组，和预览面板一致 */
             if (ta != tb) return ta > tb;
             const int nc = QString::compare(a.name, b.name, Qt::CaseInsensitive);
             if (nc != 0) return nc < 0;
-            return a.pid < b.pid;
+            return a.progId < b.progId;
         }
         return ProcDefaultLess(a, b);
     });
@@ -2614,15 +3024,15 @@ static void SortAttrProcList(std::vector<AttrProcAgg>& v, const SortState& st)
             default: break;
             }
             if (cmp != 0) return st.desc ? cmp > 0 : cmp < 0;
-            if (st.col == AC_NAME) return a.pid < b.pid;   /* 同名多进程升/降序都按 PID 升序收拢 */
+            if (st.col == AC_NAME) return a.progId < b.progId;   /* 同名映像升/降序都按身份槽位稳定收拢 */
             if (ta != tb) return ta > tb;
             if (oa != ob) return oa > ob;
             if (a.lastSec != b.lastSec) return a.lastSec > b.lastSec;
-            return a.pid < b.pid;
+            return a.progId < b.progId;
         }
         if (ta != tb) return ta > tb;
         if (a.lastSec != b.lastSec) return a.lastSec > b.lastSec;
-        return a.pid < b.pid;
+        return a.progId < b.progId;
     });
 }
 static void SortAttrFileList(std::vector<AttrFileAgg>& v, const SortState& st)
@@ -2711,9 +3121,12 @@ static void AttrRecomputeLocked(uint64_t now)
         AttrQueryByFileLocked(u8, useRange, tA, tB, g_sAttrProcs);
         if (g_uiPaused) { g_frzAttrProcs = g_sAttrProcs; g_frzAttrFiles.clear(); }
     } else if (g_attrView.mode == 2) {
-        g_attrView.procLabel = QString::fromStdWString(ProcDisplayNameLocked(g_attrView.pid, g_attrView.proc.toStdWString()));
-        const std::string snap = AttrTruncProc(WideToUtf8Copy(g_attrView.proc.toStdWString()));
-        AttrQueryByPidLocked(g_attrView.pid, snap, useRange, tA, tB, g_sAttrFiles);
+        const uint32_t rt = ProgIdByIdentityWLocked(g_attrView.identity.toStdWString());
+        if (rt) {
+            const std::wstring dn = ProgDisplayNameLocked(rt, g_attrView.proc.toStdWString());
+            if (!dn.empty()) g_attrView.procLabel = QString::fromStdWString(dn);
+        }
+        AttrQueryByProgLocked(g_attrView.identity.toStdString(), useRange, tA, tB, g_sAttrFiles);
         if (g_uiPaused) { g_frzAttrFiles = g_sAttrFiles; g_frzAttrProcs.clear(); }
     } else if (g_uiPaused) {
         g_frzAttrProcs.clear(); g_frzAttrFiles.clear();
@@ -2726,7 +3139,7 @@ static void AttrRecomputeLocked(uint64_t now)
         std::vector<uint8_t> used(g_sAttrProcs.size(), 0);
         for (const auto& p : prevProcs) {
             for (size_t j = 0; j < g_sAttrProcs.size(); ++j) {
-                if (!used[j] && g_sAttrProcs[j].pid == p.pid && g_sAttrProcs[j].proc == p.proc) {
+                if (!used[j] && g_sAttrProcs[j].progId == p.progId) {
                     out.push_back(g_sAttrProcs[j]); used[j] = 1; break;
                 }
             }
@@ -2810,32 +3223,46 @@ static bool QueryProcHandleCount(uint32_t pid, uint32_t* out)
     *out = (uint32_t)cnt;
     return true;
 }
-/* 每 10 秒采样一次句柄数（只采样最近有磁盘活动或已在跟踪的进程；每 PID 固定 32 点，零额外分配） */
+/* 每 10 秒采样一次句柄数（按映像身份汇总当前活跃实例，取句柄数最大者；每映像固定 32 点） */
 static void SampleAnomalyHandlesLocked(uint64_t now)
 {
     if (!g_anomAlertsOn.load()) return;
-    std::vector<uint32_t> cand;
-    cand.reserve(g_anomProcs.size() + 64);
-    for (const auto& kv : g_anomProcs)
-        if (kv.first > 4 && (uint64_t)kv.second.lastSec + 360 >= now) cand.push_back(kv.first);
-    for (const auto& kv : g_procs) {
-        if (kv.first <= 4 || kv.first == g_ownPid) continue;
-        if (kv.second.lastSeen + 360 < now) continue;
-        bool dup = false;
-        for (uint32_t p : cand) if (p == kv.first) { dup = true; break; }
-        if (!dup) cand.push_back(kv.first);
+    std::unordered_map<uint32_t, std::vector<uint32_t>> byProg;
+    for (const auto& kv : g_pidProg) {
+        const uint32_t pid = kv.first;
+        if (pid <= 4 || pid == g_ownPid) continue;
+        auto git = g_progs.find(kv.second.progId);
+        if (git == g_progs.end() || git->second.lastSeen + 360 < now) continue;
+        byProg[kv.second.progId].push_back(pid);
     }
-    for (uint32_t pid : cand) {
+    /* 已在跟踪但 PID 映射已清理的映像：用其最近 PID 再采一次（查不到即清掉旧句柄证据） */
+    for (const auto& kv : g_anomProcs) {
+        if (byProg.find(kv.first) != byProg.end()) continue;
+        auto git = g_progs.find(kv.first);
+        if (git == g_progs.end() || git->second.lastSeen + 360 < now) continue;
+        if (git->second.lastPid > 4 && git->second.lastPid != g_ownPid && kv.second.lastSec + 360 >= now)
+            byProg[kv.first].push_back(git->second.lastPid);
+    }
+    for (auto& kv : byProg) {
+        const uint32_t progId = kv.first;
         AnomProc* ap = nullptr;
-        auto it = g_anomProcs.find(pid);
+        auto it = g_anomProcs.find(progId);
         if (it != g_anomProcs.end()) ap = &it->second;
         else {
-            ap = AnomProcOfSampleLocked(pid);
+            ap = AnomProcOfSampleLocked(progId);
             if (!ap) continue;
         }
         if (ap->hasHandle && now < (uint64_t)ap->lastHandleSec + kAnomHandleSampleSec) continue;
-        uint32_t cnt = 0;
-        if (!QueryProcHandleCount(pid, &cnt)) {
+        uint32_t best = 0;
+        bool any = false;
+        for (uint32_t pid : kv.second) {
+            uint32_t cnt = 0;
+            if (QueryProcHandleCount(pid, &cnt)) {
+                any = true;
+                if (cnt > best) best = cnt;
+            }
+        }
+        if (!any) {
             /* 进程已退出或无权查询: 清掉句柄证据，避免旧告警挂在已结束的进程上 */
             if (ap->hasHandle) {
                 ap->hasHandle = false;
@@ -2846,13 +3273,13 @@ static void SampleAnomalyHandlesLocked(uint64_t now)
             continue;
         }
         ap->hasHandle = true;
-        ap->handleCount = cnt;
+        ap->handleCount = best;
         ap->lastHandleSec = (uint32_t)now;
         AnomHandleSample& s = ap->hs[ap->hsHead];
         ap->hsHead = (ap->hsHead + 1) % kAnomHandleCap;
         if (ap->hsCount < kAnomHandleCap) ++ap->hsCount;
         s.sec = (uint32_t)now;
-        s.count = cnt;
+        s.count = best;
         if (ap->lastSec < s.sec) ap->lastSec = s.sec;
     }
 }
@@ -2952,8 +3379,8 @@ static void BuildAnomalyAlertsLocked(uint64_t now)
     struct SinceGuard {
         std::unordered_map<uint64_t, uint64_t>& m;
         uint64_t now;
-        uint64_t Get(int kind, uint32_t pid) {
-            const uint64_t key = ((uint64_t)(uint32_t)kind << 32) | (uint64_t)pid;
+        uint64_t Get(int kind, uint32_t progId) {
+            const uint64_t key = ((uint64_t)(uint32_t)kind << 32) | (uint64_t)progId;
             auto it = m.find(key);
             if (it != m.end()) return it->second;
             m.emplace(key, now);
@@ -2961,12 +3388,13 @@ static void BuildAnomalyAlertsLocked(uint64_t now)
         }
     } since{ newSince, now };
 
-    auto pushAlert = [&](int kind, uint32_t pid, const QString& name, uint64_t count, uint64_t growth,
+    auto pushAlert = [&](int kind, uint32_t progId, uint32_t pid, const QString& name, uint64_t count, uint64_t growth,
                          uint32_t spanSec, bool extreme, const QString& desc, const QString& trendLabel,
                          std::vector<uint32_t> trend) {
         if (name.isEmpty() || name == QStringLiteral("未知进程") || AlertIsIgnored(name)) return;
         SnapAlert a;
         a.kind = kind;
+        a.progId = progId;
         a.pid = pid;
         a.name = name;
         a.tag = AlertTagText(kind);
@@ -2979,15 +3407,16 @@ static void BuildAnomalyAlertsLocked(uint64_t now)
         a.spanSec = spanSec;
         a.extreme = extreme;
         a.trend = std::move(trend);
-        a.sinceSec = since.Get(kind, pid);
+        a.sinceSec = since.Get(kind, progId);
         g_sAlerts.push_back(std::move(a));
     };
 
     for (const auto& kv : g_anomProcs) {
-        const uint32_t pid = kv.first;
+        const uint32_t progId = kv.first;
+        const uint32_t pid = ProgLastPidLocked(progId);
         const AnomProc& ap = kv.second;
         if (pid <= 4) continue;
-        const QString name = QString::fromStdWString(ProcDisplayNameLocked(pid));
+        const QString name = QString::fromStdWString(ProgDisplayNameLocked(progId));
         if (name.isEmpty() || name == QStringLiteral("未知进程") || AlertIsIgnored(name)) continue;
 
         /* ---- 句柄泄漏（极端值立即提醒；持续增长需 ≥60 秒、分段下沿不下降且增长显著） ---- */
@@ -3045,7 +3474,7 @@ static void BuildAnomalyAlertsLocked(uint64_t now)
                 const QString tl = (tv.size() >= 2)
                     ? (QStringLiteral("句柄数 · 近 %1").arg(FmtAlertSpan(shownSpan)))
                     : QString();
-                pushAlert(AK_HANDLE, pid, name, ap.handleCount, grow ? growRise : 0, shownSpan, isExt,
+                pushAlert(AK_HANDLE, progId, pid, name, ap.handleCount, grow ? growRise : 0, shownSpan, isExt,
                           desc, tl, std::move(tv));
             }
         }
@@ -3067,13 +3496,13 @@ static void BuildAnomalyAlertsLocked(uint64_t now)
         if (readDel) {
             const QString desc = QStringLiteral("近 120 秒内从 %1 个目录读取，随后在 %2 个目录删除 %3 个文件")
                                      .arg(FmtDirs(rDirs120)).arg(FmtDirs(dDirs120)).arg((qulonglong)delOps120);
-            pushAlert(AK_READ_DELETE, pid, name, dDirs120, delOps120, 120, false, desc,
+            pushAlert(AK_READ_DELETE, progId, pid, name, dDirs120, delOps120, 120, false, desc,
                       QStringLiteral("跨目录删除活动 · 近 120 秒"),
                       AnomActivityTrend(ap, now, (1u << AE_READ) | (1u << AE_DELETE), 120, 12));
         } else if (dDirs >= kAnomDeleteDirMin && dOps >= kAnomOpsMin) {
             const QString desc = QStringLiteral("近 60 秒内在 %1 个不同目录删除了 %2 个文件")
                                      .arg(FmtDirs(dDirs)).arg((qulonglong)dOps);
-            pushAlert(AK_DELETE_DIRS, pid, name, dDirs, dOps, 60, false, desc,
+            pushAlert(AK_DELETE_DIRS, progId, pid, name, dDirs, dOps, 60, false, desc,
                       QStringLiteral("跨目录删除活动 · 近 60 秒"),
                       AnomActivityTrend(ap, now, (1u << AE_DELETE), 60, 12));
         }
@@ -3085,7 +3514,7 @@ static void BuildAnomalyAlertsLocked(uint64_t now)
             const QString desc = QStringLiteral("近 60 秒内写入 %1 个目录，同时改名 %2 个目录 / 删除 %3 个目录（写入 %4 次、删除 %5 次）")
                                      .arg(FmtDirs(wDirs)).arg(FmtDirs(nDirs)).arg(FmtDirs(dDirs))
                                      .arg((qulonglong)wOps).arg((qulonglong)dOps);
-            pushAlert(AK_RANSOM, pid, name, (uint32_t)std::min<uint32_t>(wDirs + nDirs + dDirs, (uint32_t)kAnomMaxDirs),
+            pushAlert(AK_RANSOM, progId, pid, name, (uint32_t)std::min<uint32_t>(wDirs + nDirs + dDirs, (uint32_t)kAnomMaxDirs),
                       wOps + dOps, 60, true, desc,
                       QStringLiteral("写入 / 改名 / 删除活动 · 近 60 秒"),
                       AnomActivityTrend(ap, now, (1u << AE_WRITE) | (1u << AE_DELETE) | (1u << AE_RENAME), 60, 12));
@@ -3093,13 +3522,13 @@ static void BuildAnomalyAlertsLocked(uint64_t now)
         if (!ransom && writeHit) {
             const QString desc = QStringLiteral("近 60 秒内写入 %1 个不同目录（%2 次写入活动）")
                                      .arg(FmtDirs(wDirs)).arg((qulonglong)wOps);
-            pushAlert(AK_WRITE_DIRS, pid, name, wDirs, wOps, 60, false, desc,
+            pushAlert(AK_WRITE_DIRS, progId, pid, name, wDirs, wOps, 60, false, desc,
                       QStringLiteral("跨目录写入活动 · 近 60 秒"),
                       AnomActivityTrend(ap, now, (1u << AE_WRITE), 60, 12));
         }
         if (!ransom && renameHit) {
             const QString desc = QStringLiteral("近 60 秒内在 %1 个不同目录批量改名").arg(FmtDirs(nDirs));
-            pushAlert(AK_RENAME_DIRS, pid, name, nDirs, 0, 60, false, desc,
+            pushAlert(AK_RENAME_DIRS, progId, pid, name, nDirs, 0, 60, false, desc,
                       QStringLiteral("跨目录改名活动 · 近 60 秒"),
                       AnomActivityTrend(ap, now, (1u << AE_RENAME), 60, 12));
         }
@@ -3116,6 +3545,7 @@ static void BuildAnomalyAlertsLocked(uint64_t now)
         if (ra != rb) return ra < rb;
         if (a.count != b.count) return a.count > b.count;
         if (a.pid != b.pid) return a.pid < b.pid;
+        if (a.progId != b.progId) return a.progId < b.progId;
         return a.name < b.name;
     });
 }
@@ -3148,12 +3578,32 @@ static void CleanupRuntimeMapsLocked(uint64_t now, uint64_t anomNow)
             LivePathRelease(old);
         } else ++it;
     }
-    /* 进程表按 PID 无限累积（每条含约 3KB 环形桶）：超 2 小时无活动即回收，并同步清掉映像缓存 */
-    for (auto it = g_procs.begin(); it != g_procs.end();) {
+    /* 进程映像表按身份无限累积（每条含约 3KB 环形桶）：超 2 小时无活动即回收，
+       同步清掉目录×映像/异常条目/身份索引；已过期 PID 映射及其名称/映像缓存一并回收 */
+    for (auto it = g_progs.begin(); it != g_progs.end();) {
+        if (it->second.lastSeen + 7200 < now) {
+            const uint32_t dead = it->first;
+            g_anomProcs.erase(dead);
+            for (auto jt = g_dp.begin(); jt != g_dp.end();) {
+                if (jt->second.progId == dead) {
+                    const uint32_t old = jt->second.dirId;
+                    jt = g_dp.erase(jt);
+                    LivePathRelease(old);
+                } else ++jt;
+            }
+            std::wstring deadKey;
+            for (const auto& kv : g_progIds) if (kv.second == dead) { deadKey = kv.first; break; }
+            if (!deadKey.empty()) g_progIds.erase(deadKey);
+            it = g_progs.erase(it);
+        } else ++it;
+    }
+    for (auto it = g_pidProg.begin(); it != g_pidProg.end();) {
         if (it->second.lastSeen + 7200 < now) {
             auto iit = g_procImageCache.find(it->first);
             if (iit != g_procImageCache.end()) g_procImageCache.erase(iit);
-            it = g_procs.erase(it);
+            auto nit = g_procNameCache.find(it->first);
+            if (nit != g_procNameCache.end()) g_procNameCache.erase(nit);
+            it = g_pidProg.erase(it);
         } else ++it;
     }
     for (auto it = g_anomProcs.begin(); it != g_anomProcs.end();) {
@@ -3165,12 +3615,27 @@ static void CleanupRuntimeMapsLocked(uint64_t now, uint64_t anomNow)
 static void ResolvePlaceholderProcNamesLocked(int maxTries)
 {
     int tries = 0;
-    for (auto& kv : g_procs) {
+    for (auto& kv : g_progs) {
         if (tries >= maxTries) break;
-        if (ProcNameIsPlaceholderW(kv.second.name)) {
-            const std::wstring nm = ProcResolveOrQueryLocked(kv.first);
-            if (!nm.empty()) kv.second.name = nm;
-            ++tries;
+        if (!ProcNameIsPlaceholderW(kv.second.name)) continue;
+        const uint32_t pid = kv.second.lastPid;
+        if (pid == 0) continue;
+        const std::wstring img = ProcQueryImageLocked(pid);
+        const std::wstring nm = ProcResolveOrQueryLocked(pid);
+        if (nm.empty()) continue;
+        ++tries;
+        kv.second.name = nm;
+        if (!img.empty() && kv.second.image.empty()) {
+            /* 就地升级回退身份（不新增表项，避免遍历中重哈希） */
+            const std::wstring key = LowerCopyW(img);
+            if (g_progIds.find(key) == g_progIds.end()) {
+                auto oit = g_progIds.find(ProgKeyFallbackW(pid));
+                if (oit != g_progIds.end() && oit->second == kv.first) g_progIds.erase(oit);
+                g_progIds[key] = kv.first;
+                kv.second.image = img;
+                kv.second.name = BaseNameOfW(img);
+                kv.second.identU8 = WideToUtf8Copy(img);
+            }
         }
     }
 }
@@ -3182,13 +3647,13 @@ static void ComputeSnapshot(void)
     /* 暂停查看提醒时以暂停时刻为判定基准：用户停留多久都不会让证据超时消失，忽略操作仍即时生效 */
     const uint64_t anomNow = (g_uiPaused && g_pauseMs > 0) ? (uint64_t)(g_pauseMs / 1000) : now;
     g_nowSnap = now;
-    MarkAliveSec(now);
     const bool keepOrder = g_pointerInList;
     const std::vector<SnapProc> prevProcs = keepOrder ? g_sProcs : std::vector<SnapProc>();
     const std::vector<SnapDir> prevDirs = keepOrder ? g_sDirs : std::vector<SnapDir>();
     const std::vector<SnapFile> prevFiles = keepOrder ? g_sFiles : std::vector<SnapFile>();
     static uint64_t s_lastClean = 0;
     std::lock_guard<std::mutex> lk(g_mu);
+    MarkAliveSec(now);
 
     /* 速率 = 最近一个完整秒的字节数 (B/s)，每秒刷新一次（曲线由 DaChartView 连续平滑绘制） */
     const uint64_t ps = (now > 0) ? now - 1 : 0;
@@ -3213,47 +3678,50 @@ static void ComputeSnapshot(void)
     /* 低频补查仍未知的进程名（每拍最多 6 个，避免在 g_mu 内长时间 OpenProcess） */
     ResolvePlaceholderProcNamesLocked(6);
 
-    /* 进程排行（全局=所有进程；选定目录/驱动器范围=只看此范围内读写过的进程） */
+    /* 进程排行（按映像身份聚合，同映像多实例合并；pid 仅作显示） */
+    const uint32_t ownProg = ProgOfPidLocked(g_ownPid, now);
     g_sProcs.clear();
     g_totalWr = 0;
     if (g_scope.isEmpty()) {
-        for (const auto& kv : g_procs) {
+        for (const auto& kv : g_progs) {
             const uint64_t rd = sumWin(kv.second.ring, true);
             const uint64_t wr = sumWin(kv.second.ring, false);
             if (rd == 0 && wr == 0) continue;
             g_totalWr += wr;
             SnapProc sp;
-            sp.name = QString::fromStdWString(ProcDisplayNameLocked(kv.first, kv.second.name));
-            sp.pid = kv.first;
+            sp.progId = kv.first;
+            sp.name = QString::fromStdWString(ProgDisplayNameLocked(kv.first, kv.second.name));
+            sp.pid = kv.second.lastPid;
             sp.rd = rd; sp.wr = wr;
-            sp.self = (kv.first == g_ownPid);
+            sp.self = (kv.first == ownProg);
             g_sProcs.push_back(std::move(sp));
         }
     } else {
-        std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> byPid;
+        std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> byProg;
         for (const auto& kv : g_dp) {
             const LivePathSlot* dslot = LivePathSlotOfLocked(kv.second.dirId);
             if (!dslot || dslot->path.empty() || !InScope(QString::fromStdWString(dslot->path))) continue;
             const uint64_t rd = sumWin(kv.second.ring, true);
             const uint64_t wr = sumWin(kv.second.ring, false);
             if (rd == 0 && wr == 0) continue;
-            byPid[kv.second.pid].first += rd;
-            byPid[kv.second.pid].second += wr;
+            byProg[kv.second.progId].first += rd;
+            byProg[kv.second.progId].second += wr;
         }
-        for (const auto& kv : byPid) {
+        for (const auto& kv : byProg) {
             SnapProc sp;
-            sp.name = QString::fromStdWString(ProcDisplayNameLocked(kv.first));
-            sp.pid = kv.first;
+            sp.progId = kv.first;
+            sp.name = QString::fromStdWString(ProgDisplayNameLocked(kv.first));
+            sp.pid = ProgLastPidLocked(kv.first);
             sp.rd = kv.second.first; sp.wr = kv.second.second;
-            sp.self = (kv.first == g_ownPid);
+            sp.self = (kv.first == ownProg);
             g_totalWr += sp.wr;
             g_sProcs.push_back(std::move(sp));
         }
     }
     /* 本程序自身写速率（心跳条） */
     g_selfRate = 0;
-    auto ownIt = g_procs.find(g_ownPid);
-    if (ownIt != g_procs.end()) g_selfRate = ownIt->second.ring.SumSec(false, now, 3) / 3;
+    auto ownIt = g_progs.find(ownProg);
+    if (ownIt != g_progs.end()) g_selfRate = ownIt->second.ring.SumSec(false, now, 3) / 3;
 
     /* 目录排行（按范围过滤；读写合计降序，读取为主的目录也能排上来） */
     g_sDirs.clear();
@@ -3314,7 +3782,7 @@ static void ComputeSnapshot(void)
             std::vector<uint8_t> used(g_sProcs.size(), 0);
             for (const auto& p : prevProcs) {
                 for (size_t j = 0; j < g_sProcs.size(); ++j) {
-                    if (!used[j] && g_sProcs[j].pid == p.pid) { out.push_back(g_sProcs[j]); used[j] = 1; break; }
+                    if (!used[j] && g_sProcs[j].progId == p.progId) { out.push_back(g_sProcs[j]); used[j] = 1; break; }
                 }
             }
             for (size_t j = 0; j < g_sProcs.size(); ++j) if (!used[j]) out.push_back(g_sProcs[j]);
@@ -3443,8 +3911,10 @@ static void StartBackgroundTick(void)
             g_bgTickAt.store(now, std::memory_order_relaxed);
             if (now >= lastLost + 5) { lastLost = now; QueryEventsLost(); }
             if (!DaRecordingNow()) continue;
-            if (g_uiPaused.load(std::memory_order_relaxed)) continue;
             std::lock_guard<std::mutex> lk(g_mu);
+            /* 采集在跑就每秒登记有效：窗口关闭/界面暂停期间曲线不应被标成「缺测」 */
+            MarkAliveSec(now);
+            if (g_uiPaused.load(std::memory_order_relaxed)) continue;
             if (now > lastClean + 15) {
                 lastClean = now;
                 CleanupRuntimeMapsLocked(now, now);
@@ -3476,7 +3946,8 @@ static void StopBackgroundTick(void)
 static constexpr uint64_t kPvWinSec = 60;       /* 预览统计窗口: 最近 1 分钟 */
 struct PvItem {
     QString name;
-    uint32_t pid = 0;              /* 仅进程榜: 点击行按 PID 直达「进程读写过的文件」 */
+    uint32_t progId = 0;           /* 仅进程榜: 映像身份（点击行按身份直达「进程读写过的文件」） */
+    uint32_t pid = 0;              /* 仅进程榜: 仅显示最近 PID */
     uint64_t wr = 0, rd = 0, cr = 0, del = 0, ren = 0;
 };
 struct ScopeSummary {
@@ -3505,13 +3976,12 @@ static QString ShortPath(const QString& p, int maxChars)
     return p.left(head) + QStringLiteral("…") + p.right(tail);
 }
 
-/* 预览榜单排序：名称列同名校验后按 PID 兜底，保证同名多进程顺序稳定、不随哈希表遍历抖动 */
+/* 预览榜单排序：名称列同名后按映像身份兜底，保证同名映像顺序稳定、不随哈希表遍历抖动 */
 static int CmpPvName(const PvItem& a, const PvItem& b)
 {
     const int c = QString::compare(a.name, b.name, Qt::CaseInsensitive);
     if (c != 0) return c;
-    const int pa = (int)std::min<uint32_t>(a.pid, 0x7fffffffU), pb = (int)std::min<uint32_t>(b.pid, 0x7fffffffU);
-    if (pa != pb) return pa - pb;
+    if (a.progId != b.progId) return (a.progId > b.progId) - (a.progId < b.progId);
     return QString::compare(a.name, b.name, Qt::CaseSensitive);
 }
 static void SortPvList(std::vector<PvItem>& v, const SortState& st)
@@ -3522,7 +3992,7 @@ static void SortPvList(std::vector<PvItem>& v, const SortState& st)
             if (st.col == 0) {
                 const int nc = QString::compare(a.name, b.name, Qt::CaseInsensitive);
                 if (nc != 0) return st.desc ? nc > 0 : nc < 0;
-                if (a.pid != b.pid) return a.pid < b.pid;   /* 同名多进程升/降序都按 PID 升序 */
+                if (a.progId != b.progId) return a.progId < b.progId;   /* 同名映像升/降序都按身份槽位升序 */
                 return CmpPvName(a, b) < 0;
             }
             const int cmp = (st.col == 1) ? CmpU64(a.rd, b.rd) : CmpU64(a.wr, b.wr);
@@ -3593,22 +4063,23 @@ static ScopeSummary SummarizeScope(const QString& path, uint64_t nowSec,
             }
         }
         sum.rateRd /= 3; sum.rateWr /= 3;
-        struct PidAgg { uint64_t wr = 0, rd = 0; };
-        std::unordered_map<uint32_t, PidAgg> byPid;
+        struct ProgAgg { uint64_t wr = 0, rd = 0; };
+        std::unordered_map<uint32_t, ProgAgg> byProg;
         for (const auto& kv : g_dp) {
             const LivePathSlot* dslot = LivePathSlotOfLocked(kv.second.dirId);
             if (!dslot || dslot->path.empty() || !inScope(dslot->path)) continue;
             const uint64_t w = sumRing(kv.second.ring, false);
             const uint64_t r = sumRing(kv.second.ring, true);
             if (w == 0 && r == 0) continue;
-            byPid[kv.second.pid].wr += w;
-            byPid[kv.second.pid].rd += r;
+            byProg[kv.second.progId].wr += w;
+            byProg[kv.second.progId].rd += r;
         }
-        for (const auto& kv : byPid) {
-            const QString nm = QString::fromStdWString(ProcDisplayNameLocked(kv.first));
+        for (const auto& kv : byProg) {
+            const QString nm = QString::fromStdWString(ProgDisplayNameLocked(kv.first));
             PvItem it;
             it.name = nm;
-            it.pid = kv.first;
+            it.progId = kv.first;
+            it.pid = ProgLastPidLocked(kv.first);
             it.wr = kv.second.wr; it.rd = kv.second.rd;
             procs.push_back(std::move(it));
         }
@@ -3761,10 +4232,10 @@ static QRect AlertMenuFooterRect(int W)
 }
 static const SnapAlert* DetailAlert(void)
 {
-    if (g_attrView.mode != 2) return nullptr;
+    if (g_attrView.mode != 2 || g_attrView.progId == 0) return nullptr;
     const SnapAlert* first = nullptr;
     for (const SnapAlert& a : g_sAlerts) {
-        if (a.pid != g_attrView.pid) continue;
+        if (a.progId != g_attrView.progId) continue;
         if (g_detailAlertKind >= 0 && a.kind == g_detailAlertKind) return &a;
         if (!first) first = &a;
     }
@@ -3779,12 +4250,12 @@ static bool AlertHasUndo(void)
 {
     return !g_undoIgnoreName.isEmpty() && g_undoIgnoreUntilMs > (uint64_t)QDateTime::currentMSecsSinceEpoch();
 }
-static const SnapAlert* PrimaryAlertForPid(uint32_t pid, int* countOut = nullptr)
+static const SnapAlert* PrimaryAlertForProg(uint32_t progId, int* countOut = nullptr)
 {
     const SnapAlert* first = nullptr;
     int cnt = 0;
     for (const SnapAlert& a : g_sAlerts) {
-        if (a.pid != pid) continue;
+        if (a.progId != progId) continue;
         if (!first) first = &a;
         ++cnt;
     }
@@ -3863,19 +4334,19 @@ static QRect MainHeaderRect(const Layout& L, int tab, int key)
     const int colProcWrite = (int)(L.W * 0.82);
     const int colDirRd = xR - 380, colDirWr = xR - 250, colDirCr = xR - 140, colDirDel = xR - 70;
     if (tab == 0) {
-        if (key == M_NAME) return QRect(24, hy, colProcRead - 110 - 24, 22);
+        if (key == M_NAME) return QRect(44, hy, colProcRead - 110 - 44, 22);   /* 与行内名称文字同起点（图标右侧） */
         if (key == M_RD) return QRect(colProcRead - 110, hy, 110, 22);
         if (key == M_WR) return QRect(colProcWrite - 110, hy, 110, 22);
         if (key == M_PCT) return QRect(xR - 70, hy, 70, 22);
     } else if (tab == 1) {
-        if (key == M_NAME) return QRect(24, hy, colDirRd - 100 - 24, 22);
+        if (key == M_NAME) return QRect(44, hy, colDirRd - 100 - 44, 22);
         if (key == M_RD) return QRect(colDirRd - 100, hy, 100, 22);
         if (key == M_WR) return QRect(colDirWr - 100, hy, 100, 22);
         if (key == M_CR) return QRect(colDirCr - 50, hy, 50, 22);
         if (key == M_DEL) return QRect(colDirDel - 50, hy, 50, 22);
         if (key == M_REN) return QRect(xR - 50, hy, 50, 22);
     } else {
-        if (key == M_NAME) return QRect(24, hy, xR - 230 - 24, 22);
+        if (key == M_NAME) return QRect(44, hy, xR - 230 - 44, 22);
         if (key == M_RD) return QRect(xR - 230, hy, 110, 22);
         if (key == M_WR) return QRect(xR - 110, hy, 110, 22);
     }
@@ -3902,7 +4373,7 @@ static QRect AttrHeaderRect(int W, int mode, int key)
     const int colPidR = colRdL - 10, colPidL = colPidR - 72;
     const int nameR = (mode == 1) ? (colPidL - 12) : (colRdL - 12);
     const int hy = AttrHeaderY();
-    if (key == AC_NAME) return QRect(24, hy, nameR - 24, 22);
+    if (key == AC_NAME) return QRect(44, hy, nameR - 44, 22);   /* 与行内名称文字同起点（图标右侧） */
     if (key == AC_PID) return mode == 1 ? QRect(colPidL, hy, colPidR - colPidL, 22) : QRect();
     if (key == AC_RD) return QRect(colRdL, hy, colRdR - colRdL, 22);
     if (key == AC_WR) return QRect(colWrL, hy, colWrR - colWrL, 22);
@@ -4045,8 +4516,13 @@ static QString AttrSubjectShown(int W)
     const QFont fSub = UiFont(12);
     if (g_attrView.mode == 1) return Elide(fSub, g_attrView.path, avail, Qt::ElideMiddle);
     const QString disp = g_attrView.procLabel.isEmpty() ? QStringLiteral("未知进程") : g_attrView.procLabel;
-    const QString subject = disp + QStringLiteral("  (PID ") + QString::number(g_attrView.pid) + QLatin1Char(')');
-    return Elide(fSub, subject, avail, Qt::ElideRight);
+    QString subject;
+    if (g_attrView.identity.startsWith(QStringLiteral("pid:"))) {
+        subject = disp + QStringLiteral("  (PID ") + g_attrView.identity.mid(4) + QLatin1Char(')');
+    } else {
+        subject = g_attrView.identity;            /* 映像身份：显示完整 exe 路径 */
+    }
+    return Elide(fSub, subject, avail, Qt::ElideMiddle);
 }
 static QRect AttrSubjectHitRect(int W)
 {
@@ -4058,14 +4534,38 @@ static QRect AttrSubjectHitRect(int W)
     if (maxW <= 0) return QRect();
     return QRect(150, 112, 24 + std::min(tw, maxW), 30);
 }
-/* 表头悬停/激活胶囊只包住文字本身（名称列很宽，整格铺底会像一条突兀的横条） */
-static QRectF HeaderPill(const QRect& hr, Qt::Alignment align, const QFont& f, const QString& label)
+/* 表头文字+排序箭头统一绘制：箭头用矢量小三角（不依赖符号字体回退，避免字形偏移/撑出胶囊）；
+   右对齐列文字右缘与下方数值右缘齐平，箭头独立放在文字左侧 */
+static void PaintHeaderCell(QPainter& p, const QRect& hr, Qt::Alignment align, const QFont& f,
+                            const QColor& textCol, const QColor& pillBg, bool showPill,
+                            const QString& base, bool active, bool desc)
 {
+    if (hr.isEmpty()) return;
     const QRectF r(hr);
-    const int tw = QFontMetrics(f).horizontalAdvance(label);
-    const qreal w = std::min(r.width(), (qreal)tw + 14.0);
-    const qreal x = (align & Qt::AlignRight) ? (r.right() - w) : r.left();
-    return QRectF(x, r.top() + 1.0, w, r.height() - 2.0);
+    const bool right = (align & Qt::AlignRight) != 0;
+    const int tw = QFontMetrics(f).horizontalAdvance(base);
+    const qreal arrowW = active ? 10.0 : 0.0;      /* 三角宽 8 + 与文字间隙 2 */
+    const qreal contentW = (qreal)tw + arrowW;
+    if (showPill) {
+        /* 胶囊左右各留 7px，对称包住「文字(+箭头)」 */
+        const qreal w = contentW + 14.0;
+        const qreal x = right ? (r.right() - contentW - 7.0) : (r.left() - 7.0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(pillBg);
+        p.drawRoundedRect(QRectF(x, r.top() + 1.0, w, r.height() - 2.0), 5, 5);
+    }
+    DrawTextAt(p, r, align, f, textCol, base);
+    if (active) {
+        const qreal cx = right ? (r.right() - (qreal)tw - 2.0 - 4.0)
+                               : (r.left() + (qreal)tw + 2.0 + 4.0);
+        const qreal cy = r.center().y();
+        QPolygonF tri;
+        if (desc) tri << QPointF(cx - 4.0, cy - 2.0) << QPointF(cx + 4.0, cy - 2.0) << QPointF(cx, cy + 3.0);
+        else      tri << QPointF(cx - 4.0, cy + 2.0) << QPointF(cx + 4.0, cy + 2.0) << QPointF(cx, cy - 3.0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(textCol);
+        p.drawPolygon(tri);
+    }
 }
 
 /* ---- 文件图标（按扩展名缓存，SHGFI_USEFILEATTRIBUTES 不触碰真实磁盘） ---- */
@@ -4657,8 +5157,8 @@ static void StablePvOrder(std::vector<PvItem>& fresh, const std::vector<PvItem>&
     std::vector<uint8_t> used(fresh.size(), 0);
     for (const auto& p : prev) {
         for (size_t j = 0; j < fresh.size(); ++j) {
-            /* 进程榜必须同时比 PID：同名多进程（如多个 msedge.exe）不能按名字错配 */
-            if (!used[j] && fresh[j].name == p.name && fresh[j].pid == p.pid) {
+            /* 进程榜按映像身份对齐：同名不同路径不能按名字错配 */
+            if (!used[j] && fresh[j].name == p.name && fresh[j].progId == p.progId) {
                 out.push_back(fresh[j]); used[j] = 1; break;
             }
         }
@@ -4672,7 +5172,7 @@ static void StablePvOrder(std::vector<PvItem>& fresh, const std::vector<PvItem>&
    榜单支持滚轮 / 拖动滚动条；单击进程/文件行打开完整窗口直达关联详情，单击目录行打开该目录范围。 */
 static void OpenWindow(const QString& scopePath);
 static void OpenWindowForFile(const QString& path);
-static void OpenWindowForProc(uint32_t pid, const QString& procName);
+static void OpenWindowForProc(uint32_t progId, const QString& procName);
 
 class DaPanel : public QWidget {
 public:
@@ -4942,7 +5442,7 @@ protected:
         if (ri >= 0) {
             const PvItem it = (*Items())[(size_t)ri];
             m_hovKind = 0; m_hovIdx = -1;
-            if (m_tab == 0) OpenWindowForProc(it.pid, it.name);
+            if (m_tab == 0) OpenWindowForProc(it.progId, it.name);
             else if (m_tab == 1) OpenWindow(it.name);
             else OpenWindowForFile(it.name);
             update();
@@ -5175,19 +5675,14 @@ void DaPanel::paintEvent(QPaintEvent*)
         const SortState& st = m_sort[m_tab];
         auto drawHead = [&](int key, const QString& base, const QColor& baseCol, Qt::Alignment align) {
             QRect hr;
-            if (key == 0) hr = QRect(pad, headY, std::max(10, colRead - pad), 20);
+            if (key == 0) hr = QRect(pad + 20, headY, std::max(10, colRead - pad - 20), 20);   /* 与行内名称文字同起点 */
             else if (key == 1) hr = QRect(colRead, headY, colW2, 20);
             else hr = QRect(colWrite, headY, colW1, 20);
             const bool active = (st.col == key);
             const bool hov = (m_hovKind == 7 && m_hovIdx == key);
-            const QString label = base + SortArrow(st, key);
-            if (active || hov) {
-                QColor hb = g_th.accent; hb.setAlpha(active ? (hov ? 42 : 18) : 28);
-                p.setPen(Qt::NoPen);
-                p.setBrush(hb);
-                p.drawRoundedRect(HeaderPill(hr, align, fHead, label), 5, 5);
-            }
-            DrawTextAt(p, QRectF(hr), align, fHead, active ? g_th.accent : (hov ? g_th.text : baseCol), label);
+            QColor hb = g_th.accent; hb.setAlpha(active ? (hov ? 42 : 18) : 28);
+            PaintHeaderCell(p, hr, align, fHead, active ? g_th.accent : (hov ? g_th.text : baseCol),
+                            hb, active || hov, base, active, st.desc);
         };
         const QString nmHead = m_tab == 0 ? QStringLiteral("进程")
                                           : (m_tab == 1 ? QStringLiteral("目录") : QStringLiteral("文件"));
@@ -5891,14 +6386,60 @@ static void AttrEnter(const AttrView& v)
     ComputeSnapshot();
     RefreshMainWindow();
 }
-static void OpenAttrProcView(uint32_t pid, const QString& procName, int alertKind = -1)
+static AttrView MakeProcAttrView(uint32_t progId, const QString& procName)
+{
+    AttrView v;
+    v.mode = 2;
+    v.progId = progId;
+    v.proc = procName;
+    std::wstring ident, label;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto git = g_progs.find(progId);
+        if (git != g_progs.end()) {
+            ident = git->second.image.empty() ? ProgKeyFallbackW(git->second.lastPid) : git->second.image;
+            label = ProgDisplayNameLocked(progId, procName.toStdWString());
+        }
+    }
+    if (ident.empty()) ident = L"pid:0";
+    v.identity = QString::fromStdWString(ident);
+    if (label.empty()) label = procName.toStdWString();
+    if (label.empty()) label = L"未知进程";
+    v.procLabel = QString::fromStdWString(label);
+    return v;
+}
+static AttrView MakeProcAttrViewByIdentity(const QString& identity, const QString& fallbackName)
+{
+    AttrView v;
+    v.mode = 2;
+    v.identity = identity.isEmpty() ? QStringLiteral("pid:0") : identity;
+    v.proc = fallbackName;
+    std::wstring label;
+    uint32_t rt = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        rt = ProgIdByIdentityWLocked(v.identity.toStdWString());
+        if (rt) label = ProgDisplayNameLocked(rt, fallbackName.toStdWString());
+    }
+    v.progId = rt;
+    if (label.empty()) {
+        if (!v.identity.startsWith(QStringLiteral("pid:")))
+            label = QFileInfo(v.identity).fileName().toStdWString();
+        else
+            label = L"未知进程";
+    }
+    v.procLabel = QString::fromStdWString(label);
+    return v;
+}
+static void OpenAttrProcView(uint32_t progId, const QString& procName, int alertKind = -1)
 {
     g_detailAlertKind = alertKind;
-    AttrView v; v.mode = 2; v.pid = pid;
-    v.proc = procName;
-    const std::wstring dn = ProcDisplayNameW(pid);
-    v.procLabel = QString::fromStdWString(dn);
-    AttrEnter(v);
+    AttrEnter(MakeProcAttrView(progId, procName));
+}
+static void OpenAttrProcIdentityView(const QString& identity, const QString& procName, int alertKind = -1)
+{
+    g_detailAlertKind = alertKind;
+    AttrEnter(MakeProcAttrViewByIdentity(identity, procName));
 }
 static void OpenAttrFileView(const QString& path)
 {
@@ -6263,14 +6804,9 @@ static void DrawAttrDetail(QPainter& p, const Layout& L)
             if (hr.isEmpty()) return;
             const bool active = (ast.col == key);
             const bool hov = (g_hoverKind == 16 && g_hoverIdx == key);
-            const QString label = base + SortArrow(ast, key);
-            if (active || hov) {
-                QColor hb = g_th.accent; hb.setAlpha(active ? (hov ? 42 : 18) : 28);
-                p.setPen(Qt::NoPen);
-                p.setBrush(hb);
-                p.drawRoundedRect(HeaderPill(hr, align, fHead, label), 5, 5);
-            }
-            DrawTextAt(p, QRectF(hr), align, fHead, active ? g_th.accent : (hov ? g_th.text : baseCol), label);
+            QColor hb = g_th.accent; hb.setAlpha(active ? (hov ? 42 : 18) : 28);
+            PaintHeaderCell(p, hr, align, fHead, active ? g_th.accent : (hov ? g_th.text : baseCol),
+                            hb, active || hov, base, active, ast.desc);
         };
         if (g_attrView.mode == 1) {
             drawHead(AC_NAME, QStringLiteral("进程（点一行看它读写过哪些文件）"), g_th.dim, Qt::AlignLeft);
@@ -6292,7 +6828,7 @@ static void DrawAttrDetail(QPainter& p, const Layout& L)
     if (rows == 0) {
         const QString empty = g_attrView.mode == 1
             ? QStringLiteral("未记录到该文件的读写（未发生 I/O、超出保留上限，或上次非正常退出未落盘）")
-            : QStringLiteral("未记录到该进程读写过的文件（未发生 I/O、超出保留上限，或 PID 已被复用而快照不同）");
+            : QStringLiteral("未记录到该进程映像读写过的文件（未发生 I/O、超出保留上限，或上次非正常退出未落盘）");
         DrawTextAt(p, QRectF(24, rowTop + 8, W - 48, 28), Qt::AlignLeft, fSub, g_th.dim, empty);
     }
     for (int vi = 0; vi < show; ++vi) {
@@ -6310,7 +6846,8 @@ static void DrawAttrDetail(QPainter& p, const Layout& L)
             DrawTextAt(p, QRectF(44, y, nameR - 44, kAttrRowH), Qt::AlignLeft, fRow,
                        (a.pid == g_ownPid) ? g_th.accent : g_th.text,
                        Elide(fRow, nm, nameR - 44, Qt::ElideRight));
-            DrawTextAt(p, QRectF(colPidL, y, colPidR - colPidL, kAttrRowH), Qt::AlignRight, fNum, g_th.dim, QString::number(a.pid));
+            DrawTextAt(p, QRectF(colPidL, y, colPidR - colPidL, kAttrRowH), Qt::AlignRight, fNum, g_th.dim,
+                       a.pid ? QString::number(a.pid) : QStringLiteral("—"));
             DrawTextAt(p, QRectF(colRdL, y, colRdR - colRdL, kAttrRowH), Qt::AlignRight, fNum, a.rd ? g_th.read : g_th.dim, FmtBytes(a.rd));
             DrawTextAt(p, QRectF(colWrL, y, colWrR - colWrL, kAttrRowH), Qt::AlignRight, fNum, a.wr ? g_th.write : g_th.dim, FmtBytes(a.wr));
             DrawTextAt(p, QRectF(colOpsL, y, colOpsR - colOpsL, kAttrRowH), Qt::AlignRight, fNum, g_th.dim,
@@ -6577,7 +7114,12 @@ static void FinishWindowPick(bool commit)
         w->InvalidateClientRect(nullptr);
     }
     if (commit && had && pid != 0) {
-        OpenWindowForProc(pid, proc);
+        uint32_t progId = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            progId = ProgOfPidLocked(pid, (uint64_t)std::max<qint64>(0, QDateTime::currentSecsSinceEpoch()));
+        }
+        if (progId) OpenWindowForProc(progId, proc);
         return;
     }
     if (commit && !had) {
@@ -6603,30 +7145,47 @@ static void DestroyWindowPick(void)
 }
 
 /* ---- 详情标题点击：用资源管理器定位文件/进程可执行文件 ---- */
-static QString ResolveProcessImagePath(uint32_t pid, const QString& procLabel)
+static QString ResolveProcessImagePath(const QString& identity, const QString& procLabel)
 {
-    if (pid == 0 || pid == 4) return QString();
-    std::wstring img;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        auto it = g_procImageCache.find(pid);
-        if (it != g_procImageCache.end()) img = it->second;
+    const bool isPidKey = identity.startsWith(QStringLiteral("pid:"));
+    const uint32_t pid = isPidKey ? (uint32_t)identity.mid(4).toULongLong() : 0;
+    if (pid == 0 || pid == 4) {
+        if (isPidKey) return QString();
     }
-    if (!img.empty() && QFileInfo::exists(QString::fromStdWString(img))) return QString::fromStdWString(img);
-    std::wstring fresh;
-    QueryProcNameFull(pid, &fresh);
-    if (!fresh.empty()) {
+    QString img = isPidKey ? QString() : identity;
+    if (img.isEmpty() && pid > 4) {
+        std::wstring cached;
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            g_procImageCache[pid] = fresh;
+            auto it = g_procImageCache.find(pid);
+            if (it != g_procImageCache.end()) cached = it->second;
+            if (cached.empty()) {
+                auto pit = g_pidProg.find(pid);
+                if (pit != g_pidProg.end()) {
+                    auto git = g_progs.find(pit->second.progId);
+                    if (git != g_progs.end()) cached = git->second.image;
+                }
+            }
         }
-        if (QFileInfo::exists(QString::fromStdWString(fresh))) return QString::fromStdWString(fresh);
-        if (img.empty()) img = fresh;
+        if (!cached.empty()) img = QString::fromStdWString(cached);
+        if (img.isEmpty()) {
+            std::wstring fresh;
+            QueryProcNameFull(pid, &fresh);
+            if (!fresh.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    g_procImageCache[pid] = fresh;
+                }
+                img = QString::fromStdWString(fresh);
+            }
+        }
     }
-    const QString base = procLabel.trimmed();
-    if (!base.isEmpty() && base != QStringLiteral("未知进程") && base != QStringLiteral("System") &&
-        base != QStringLiteral("System Idle")) {
-        const std::wstring key = base.toLower().toStdWString();
+    if (!img.isEmpty() && QFileInfo::exists(img)) return img;
+    const QString base = isPidKey ? QString() : QFileInfo(img).fileName();
+    const QString lookup = !base.isEmpty() ? base : procLabel.trimmed();
+    if (!lookup.isEmpty() && lookup != QStringLiteral("未知进程") && lookup != QStringLiteral("System") &&
+        lookup != QStringLiteral("System Idle")) {
+        const std::wstring key = lookup.toLower().toStdWString();
         std::wstring fallback;
         {
             std::lock_guard<std::mutex> lk(g_iconPathMu);
@@ -6635,10 +7194,10 @@ static QString ResolveProcessImagePath(uint32_t pid, const QString& procLabel)
         }
         if (!fallback.empty()) {
             if (QFileInfo::exists(QString::fromStdWString(fallback))) return QString::fromStdWString(fallback);
-            if (img.empty()) img = fallback;
+            if (img.isEmpty()) img = QString::fromStdWString(fallback);
         }
     }
-    return img.empty() ? QString() : QString::fromStdWString(img);
+    return img;
 }
 static bool RevealPathInExplorer(const QString& path, QString* errOut)
 {
@@ -6675,14 +7234,12 @@ static void LocateAttrSubject(void)
     }
     if (g_attrView.mode == 2) {
         const QString label = g_attrView.procLabel.isEmpty() ? QStringLiteral("未知进程") : g_attrView.procLabel;
-        const QString img = ResolveProcessImagePath(g_attrView.pid, label);
+        const QString img = ResolveProcessImagePath(g_attrView.identity, label);
         if (img.isEmpty()) {
-            if (g_attrView.pid == 0 || g_attrView.pid == 4) {
-                ShowStatusToast(QStringLiteral("定位失败：") + label + QStringLiteral(" (PID ") +
-                                QString::number(g_attrView.pid) + QStringLiteral(") 是系统进程，没有可定位的程序文件"));
+            if (g_attrView.identity == QStringLiteral("pid:0") || g_attrView.identity == QStringLiteral("pid:4")) {
+                ShowStatusToast(QStringLiteral("定位失败：") + label + QStringLiteral(" 是系统进程，没有可定位的程序文件"));
             } else {
-                ShowStatusToast(QStringLiteral("定位失败：无法获取 ") + label + QStringLiteral(" (PID ") +
-                                QString::number(g_attrView.pid) + QStringLiteral(") 的可执行文件路径（进程可能已退出）"));
+                ShowStatusToast(QStringLiteral("定位失败：无法获取 ") + label + QStringLiteral(" 的可执行文件路径（映像未知或进程已退出）"));
             }
             return;
         }
@@ -6904,15 +7461,9 @@ static void DrawUI(QPainter& p)
             const QRect hr = MainHeaderRect(L, g_tab, key);
             const bool active = (st.col == key);
             const bool hov = (g_hoverKind == 15 && g_hoverIdx == key);
-            const QString label = base + SortArrow(st, key);
-            if (active || hov) {
-                QColor hb = g_th.accent; hb.setAlpha(active ? (hov ? 42 : 18) : 28);
-                p.setPen(Qt::NoPen);
-                p.setBrush(hb);
-                p.drawRoundedRect(HeaderPill(hr, align, fHead, label), 5, 5);
-            }
-            const QColor col = active ? g_th.accent : (hov ? g_th.text : baseCol);
-            DrawTextAt(p, QRectF(hr), align, fHead, col, label);
+            QColor hb = g_th.accent; hb.setAlpha(active ? (hov ? 42 : 18) : 28);
+            PaintHeaderCell(p, hr, align, fHead, active ? g_th.accent : (hov ? g_th.text : baseCol),
+                            hb, active || hov, base, active, st.desc);
         };
         if (g_tab == 0) {
             drawHead(M_NAME, QStringLiteral("进程"), g_th.dim, Qt::AlignLeft);
@@ -6965,7 +7516,7 @@ static void DrawUI(QPainter& p)
             const qreal selfGap = sp.self ? 8.0 : 0.0;
             /* Argus 风格：进程名右侧的类型标签（句柄泄漏 / 跨目录写入 / 读取后删除 …） */
             int alertCnt = 0;
-            const SnapAlert* al = PrimaryAlertForPid(sp.pid, &alertCnt);
+            const SnapAlert* al = PrimaryAlertForProg(sp.progId, &alertCnt);
             const QFont fAlertTag = UiFont(9, true);
             const QString alertLabel = al ? (al->tag + (alertCnt > 1 ? QStringLiteral(" +%1").arg(alertCnt - 1) : QString())) : QString();
             const qreal alertW = al ? (qreal)QFontMetrics(fAlertTag).horizontalAdvance(alertLabel) + 14.0 : 0.0;
@@ -7096,8 +7647,8 @@ static LRESULT CALLBACK DaWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         xjsp::Window* w = xjsp::W(hwnd);
         if (!w) return 0;
         const uint64_t nowSec = (uint64_t)QDateTime::currentSecsSinceEpoch();
-        if (!w->isVisible()) { MarkAliveSec(nowSec); return 0; }   /* 隐藏时不做计算/不重绘，只登记采样时刻，保持 0% CPU */
-        if (g_uiPaused) { MarkAliveSec(nowSec); return 0; }        /* 暂停只冻结界面；ETW 采集与账本照常，恢复后曲线连续不留缺测 */
+        if (!w->isVisible()) return 0;        /* 隐藏时不做计算/不重绘；采样有效性由后台维护线程登记 */
+        if (g_uiPaused) return 0;             /* 暂停只冻结界面；ETW 采集与账本照常，后台线程继续登记采样有效 */
         static int tick = 0;
         ++tick;
         ComputeSnapshot();                        /* 每 1 秒: 曲线 + 速率 + 榜表一起刷新 */
@@ -7239,14 +7790,14 @@ static LRESULT CALLBACK DaWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             for (int i = 0; i < n; ++i)
                 if (AlertMenuItemRect(w->width(), i).contains(pt)) { pick = i; break; }
             if (pick >= 0 && pick < (int)g_sAlerts.size()) {
-                const uint32_t pid = g_sAlerts[(size_t)pick].pid;
+                const uint32_t progId = g_sAlerts[(size_t)pick].progId;
                 const QString nm = g_sAlerts[(size_t)pick].name;
                 const int pickKind = g_sAlerts[(size_t)pick].kind;
                 g_alertMenuOpen = false;
                 g_hoverKind = 0; g_hoverIdx = -1;
                 RefreshAlertOverlay();
                 w->setCursor(Qt::ArrowCursor);
-                OpenAttrProcView(pid, nm, pickKind);
+                OpenAttrProcView(progId, nm, pickKind);
                 return 0;
             }
             if (AlertIgnoredCount() > 0 && AlertMenuFooterRect(w->width()).contains(pt)) {
@@ -7358,7 +7909,8 @@ static LRESULT CALLBACK DaWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (h.kind == 8 && h.idx >= 0) {
             if (g_attrView.mode == 1 && h.idx < (int)g_sAttrProcs.size()) {
                 const AttrProcAgg& a = g_sAttrProcs[(size_t)h.idx];
-                OpenAttrProcView(a.pid, QString::fromUtf8(a.proc.data(), (int)a.proc.size()));
+                OpenAttrProcIdentityView(QString::fromUtf8(a.image.data(), (int)a.image.size()),
+                                         QString::fromUtf8(a.proc.data(), (int)a.proc.size()));
             } else if (g_attrView.mode == 2 && h.idx < (int)g_sAttrFiles.size()) {
                 const AttrFileAgg& a = g_sAttrFiles[(size_t)h.idx];
                 OpenAttrFileView(QString::fromUtf8(a.path.data(), (int)a.path.size()));
@@ -7395,7 +7947,7 @@ static LRESULT CALLBACK DaWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             w->InvalidateClientRect(nullptr);
         } else if (h.kind == 4 && h.idx >= 0) {
             if (g_tab == 0 && h.idx < (int)g_sProcs.size()) {
-                OpenAttrProcView(g_sProcs[(size_t)h.idx].pid, g_sProcs[(size_t)h.idx].name);
+                OpenAttrProcView(g_sProcs[(size_t)h.idx].progId, g_sProcs[(size_t)h.idx].name);
             } else if (g_tab == 1 && h.idx < (int)g_sDirs.size()) {
                 g_scope = CanonPath(g_sDirs[(size_t)h.idx].path);
                 g_listScroll[0] = g_listScroll[1] = g_listScroll[2] = 0;
@@ -7511,20 +8063,15 @@ static void OpenWindowForFile(const QString& path)
     RefreshMainWindow();
 }
 
-/* 预览面板点进程行：打开主窗并直达「该进程读写过的文件」 */
-static void OpenWindowForProc(uint32_t pid, const QString& procName)
+/* 预览面板/窗口拾取点进程：按映像身份打开主窗并直达「该进程读写过的文件」 */
+static void OpenWindowForProc(uint32_t progId, const QString& procName)
 {
     if (procName.isEmpty()) return;
     OpenWindow(QString());
     g_scope.clear();
     RefreshScopeEngine();
     g_selActive = false; g_selA = g_selB = 0;
-    g_attrView = AttrView();
-    g_attrView.mode = 2;
-    g_attrView.pid = pid;
-    g_attrView.proc = procName;
-    const std::wstring dn = ProcDisplayNameW(pid);
-    g_attrView.procLabel = QString::fromStdWString(dn);
+    g_attrView = MakeProcAttrView(progId, procName);
     g_attrBack.clear();
     g_attrScroll = 0;
     PositionChartView();
@@ -7767,16 +8314,10 @@ static bool DsPathUnder(const QString& path, const QString& scope)
     return path.startsWith(pre, Qt::CaseInsensitive);
 }
 
-static QString DsProcNameLocked(uint32_t pid, const char* snap)
+static QString DsProcNameLocked(uint32_t attrProgId, const char* snap)
 {
-    /* 与关联页同口径：记录自带进程名快照优先（区分被复用 PID 的前后两代进程），占位快照才回落当前解析名 */
-    if (snap && *snap && !AttrProcSnapIsPlaceholder(snap)) {
-        const size_t n = strnlen(snap, 20);
-        return QString::fromUtf8(snap, (int)n);
-    }
-    const std::wstring w = ProcResolveNameLocked(pid);
-    if (!w.empty()) return QString::fromStdWString(w);
-    return QStringLiteral("未知进程");
+    /* 与关联页同口径：账本映像路径取文件名；回退身份（pid:<n>）用记录快照名 */
+    return QString::fromStdString(AttrProgDisplayNameLocked(attrProgId, snap));
 }
 
 static const char* const kDaDatasetNames[] = {
@@ -7894,9 +8435,9 @@ static QJsonObject DsDesc(const QString& name)
     }
     if (name == QLatin1String("processes")) {
         return DsDescBase("processes", "进程磁盘 I/O 实时榜", "live",
-            "按选定时间窗统计每个进程的读写字节与速率。range 默认 60 秒最大 3600 秒; since/until 可指定历史窗口 (仅 1 秒环 1 小时 + 1 分钟环 120 分钟覆盖内有效, 超出时 meta.coverage_limited=true); scope 只统计在该目录/盘符下读写过的进程; filter/process 子串匹配进程名或映像路径; pid 精确匹配。",
+            "按选定时间窗统计每个进程映像的读写字节与速率（进程身份 = 可执行映像完整路径，同映像多实例合并）。range 默认 60 秒最大 3600 秒; since/until 可指定历史窗口 (仅 1 秒环 1 小时 + 1 分钟环 120 分钟覆盖内有效, 超出时 meta.coverage_limited=true); scope 只统计在该目录/盘符下读写过的进程; filter/process 子串匹配进程名或映像路径; pid 解析为该 PID 当前所属映像后过滤。",
             DsFields({
-                DsF("pid", "integer", "pid", "进程 PID"),
+                DsF("pid", "integer", "pid", "仅显示：该映像最近使用的 PID"),
                 DsF("name", "string", "", "进程文件名"),
                 DsF("image", "string", "", "进程映像完整路径 (未知为空)"),
                 DsF("read_bytes", "integer", "bytes", "时间窗内读取字节"),
@@ -7905,7 +8446,7 @@ static QJsonObject DsDesc(const QString& name)
                 DsF("read_bps", "integer", "bytes/s", "读取速率 (按窗口秒数均摊)"),
                 DsF("write_bps", "integer", "bytes/s", "写入速率 (按窗口秒数均摊)"),
                 DsF("self", "boolean", "", "是否为宿主自身"),
-                DsF("alert_count", "integer", "count", "当前异常快照中归属该 PID 的提醒数"),
+                DsF("alert_count", "integer", "count", "当前异常快照中归属该进程映像的提醒数"),
             }),
             DsStrArr({"pid", "filter", "process", "scope"}),
             DsStrArr({"total_bytes", "read_bytes", "write_bytes", "name", "pid", "alert_count"}),
@@ -7957,7 +8498,7 @@ static QJsonObject DsDesc(const QString& name)
     }
     if (name == QLatin1String("ledger_files")) {
         return DsDescBase("ledger_files", "关联账本文件汇总", "ledger",
-            "关联账本 (按 PID+文件+分钟聚合的会话, 运行期内存保留、宿主正常退出时落盘一次) 中每个文件的读写汇总。默认统计账本全部保留记录 (range/since/until 省略即全部); 传 range 秒或 since/until 只统计与时间窗重叠的会话。行内附 first_seen/session_count, meta 附 earliest_seen/latest_seen 与账本容量说明。账本容量有限 (65536 会话、12288 路径), 旧记录会被淘汰; record_reads 关闭时不会记录读取关联。",
+            "关联账本 (按 进程映像路径+文件+分钟聚合的会话, 运行期内存保留、宿主正常退出时落盘一次) 中每个文件的读写汇总。默认统计账本全部保留记录 (range/since/until 省略即全部); 传 range 秒或 since/until 只统计与时间窗重叠的会话。行内附 first_seen/session_count, meta 附 earliest_seen/latest_seen 与账本容量说明。账本容量有限 (65536 会话、12288 路径、2048 映像), 旧记录会被淘汰; record_reads 关闭时不会记录读取关联。",
             DsFields({
                 DsF("path", "string", "", "文件路径"),
                 DsF("read_bytes", "integer", "bytes", "读取字节"),
@@ -7965,8 +8506,8 @@ static QJsonObject DsDesc(const QString& name)
                 DsF("total_bytes", "integer", "bytes", "读取+写入"),
                 DsF("read_ops", "integer", "count", "读取操作次数"),
                 DsF("write_ops", "integer", "count", "写入操作次数"),
-                DsF("process_count", "integer", "count", "读写过该文件的不同 PID 数"),
-                DsF("session_count", "integer", "count", "聚合的账本会话数 (按 PID+文件+分钟)"),
+                DsF("process_count", "integer", "count", "读写过该文件的不同进程映像数"),
+                DsF("session_count", "integer", "count", "聚合的账本会话数 (按 进程映像+文件+分钟)"),
                 DsF("first_seen", "integer", "unix_sec", "账本记录中最早活动时间"),
                 DsF("last_seen", "integer", "unix_sec", "账本记录中最近活动时间"),
             }),
@@ -7980,17 +8521,17 @@ static QJsonObject DsDesc(const QString& name)
     }
     if (name == QLatin1String("process_files")) {
         return DsDescBase("process_files", "账本: 进程 → 读写过的文件", "ledger",
-            "从关联账本查询某个进程 (pid/process) 读写过哪些文件, 或全局按 (PID,文件) 列出读写汇总。默认统计全部保留记录; range/since/until 只统计与时间窗重叠的会话; filter/path 匹配文件路径子串, scope 路径前缀过滤。行内附 first_seen/session_count, meta 附 earliest_seen/latest_seen。PID 可能被系统复用, 行内附账本快照进程名。",
+            "从关联账本查询某个进程映像 (process 匹配文件名/映像路径, pid 先解析为该 PID 当前所属映像) 读写过哪些文件, 或全局按 (进程映像,文件) 列出读写汇总。默认统计全部保留记录; range/since/until 只统计与时间窗重叠的会话; filter/path 匹配文件路径子串, scope 路径前缀过滤。行内附 first_seen/session_count, meta 附 earliest_seen/latest_seen。进程身份按映像完整路径确定, 跨 PID 复用稳定; 未知映像回退为 pid:<n> 并用记录快照名。",
             DsFields({
-                DsF("pid", "integer", "pid", "进程 PID"),
-                DsF("process", "string", "", "进程文件名 (账本快照/当前缓存)"),
+                DsF("pid", "integer", "pid", "仅显示：该映像最近 PID (未知=0)"),
+                DsF("process", "string", "", "进程文件名 (由映像路径取文件名；未知映像用记录快照)"),
                 DsF("path", "string", "", "文件路径"),
                 DsF("read_bytes", "integer", "bytes", "读取字节"),
                 DsF("write_bytes", "integer", "bytes", "写入字节"),
                 DsF("total_bytes", "integer", "bytes", "读取+写入"),
                 DsF("read_ops", "integer", "count", "读取操作次数"),
                 DsF("write_ops", "integer", "count", "写入操作次数"),
-                DsF("session_count", "integer", "count", "聚合的账本会话数 (按 PID+文件+分钟)"),
+                DsF("session_count", "integer", "count", "聚合的账本会话数 (按 进程映像+文件+分钟)"),
                 DsF("first_seen", "integer", "unix_sec", "最早活动时间"),
                 DsF("last_seen", "integer", "unix_sec", "最近活动时间"),
             }),
@@ -8004,17 +8545,17 @@ static QJsonObject DsDesc(const QString& name)
     }
     if (name == QLatin1String("file_processes")) {
         return DsDescBase("file_processes", "账本: 文件 → 读写过它的进程", "ledger",
-            "从关联账本查询某个文件被哪些进程读写过。必须提供 path (完整路径, 不区分 ASCII 大小写); process/pid 可再过滤; range/since/until 只统计与时间窗重叠的会话。行内附 first_seen/session_count, meta 附 earliest_seen/latest_seen。文件不在账本中时 rows 为空 (附 note), 不代表从未被访问 (可能未开启读取关联或记录已被淘汰)。",
+            "从关联账本查询某个文件被哪些进程映像读写过。必须提供 path (完整路径, 不区分 ASCII 大小写); process/pid 可再过滤 (pid 解析为该 PID 当前所属映像后过滤); range/since/until 只统计与时间窗重叠的会话。行内附 first_seen/session_count, meta 附 earliest_seen/latest_seen。文件不在账本中时 rows 为空 (附 note), 不代表从未被访问 (可能未开启读取关联或记录已被淘汰)。",
             DsFields({
                 DsF("path", "string", "", "匹配到的文件路径"),
-                DsF("pid", "integer", "pid", "进程 PID"),
-                DsF("process", "string", "", "进程文件名"),
+                DsF("pid", "integer", "pid", "仅显示：该映像最近 PID (未知=0)"),
+                DsF("process", "string", "", "进程文件名 (由映像路径取文件名；未知映像用记录快照)"),
                 DsF("read_bytes", "integer", "bytes", "读取字节"),
                 DsF("write_bytes", "integer", "bytes", "写入字节"),
                 DsF("total_bytes", "integer", "bytes", "读取+写入"),
                 DsF("read_ops", "integer", "count", "读取操作次数"),
                 DsF("write_ops", "integer", "count", "写入操作次数"),
-                DsF("session_count", "integer", "count", "聚合的账本会话数 (按 PID+文件+分钟)"),
+                DsF("session_count", "integer", "count", "聚合的账本会话数 (按 进程映像+文件+分钟)"),
                 DsF("first_seen", "integer", "unix_sec", "最早活动时间"),
                 DsF("last_seen", "integer", "unix_sec", "最近活动时间"),
             }),
@@ -8027,14 +8568,14 @@ static QJsonObject DsDesc(const QString& name)
     }
     if (name == QLatin1String("alerts")) {
         return DsDescBase("alerts", "异常行为提醒", "alert",
-            "当前异常聚合快照 (与顶部提醒入口同源): 疑似句柄泄漏/读取后删除/跨目录删除/跨目录写入过多/跨目录批量改名/疑似勒索。kind 取值 0..5; pid 精确过滤; process/filter 子串匹配进程名、标签、标题、描述。默认按内置严重度顺序返回, 也可显式 sort。",
+            "当前异常聚合快照 (与顶部提醒入口同源): 疑似句柄泄漏/读取后删除/跨目录删除/跨目录写入过多/跨目录批量改名/疑似勒索。kind 取值 0..5; pid 解析为该 PID 当前所属映像后过滤; process/filter 子串匹配进程名、标签、标题、描述。默认按内置严重度顺序返回, 也可显式 sort。",
             DsFields({
                 DsF("kind", "integer", "", "提醒类型: 0 句柄泄漏 / 1 读取后删除 / 2 跨目录删除 / 3 跨目录写入过多 / 4 批量改名 / 5 疑似勒索"),
                 DsF("code", "string", "", "类型英文码: handle_leak/read_then_delete/cross_dir_delete/cross_dir_write/mass_rename/ransomware"),
                 DsF("severity", "string", "", "严重度: critical/high/warn"),
                 DsF("tag", "string", "", "行内短标签"),
                 DsF("title", "string", "", "详情标题"),
-                DsF("pid", "integer", "pid", "进程 PID"),
+                DsF("pid", "integer", "pid", "仅显示：该映像最近 PID"),
                 DsF("process", "string", "", "进程文件名"),
                 DsF("description", "string", "", "证据描述"),
                 DsF("advice", "string", "", "处理建议"),
@@ -8342,7 +8883,7 @@ static QJsonObject DsLedgerMetaLocked(void)
     m.insert(DsKey("ledger_mem_bytes"), DsU(st.memBytes));
     m.insert(DsKey("ledger_saved_at"), DsU(st.savedAt));
     m.insert(DsKey("record_reads"), DsB(g_recordReads.load()));
-    m.insert(DsKey("capacity_note"), QStringLiteral("账本为有界聚合存储: 最多 65536 条 (PID+文件+分钟) 会话、12288 个路径; 超限淘汰最旧已关闭会话; 运行期不写盘, 宿主正常退出时落盘一次。"));
+    m.insert(DsKey("capacity_note"), QStringLiteral("账本为有界聚合存储: 最多 65536 条 (进程映像+文件+分钟) 会话、12288 个路径、2048 个进程映像; 超限淘汰最旧已关闭会话; 运行期不写盘, 宿主正常退出时落盘一次。"));
     return m;
 }
 
@@ -8497,8 +9038,9 @@ static DsResult DsQueryOverview(const DaDsReq& r)
             sysWr60 = g_sysFine.Sum(false, ps - 59, 60);
         }
         uint64_t selfRate = 0;
-        auto ownIt = g_procs.find(g_ownPid);
-        if (ownIt != g_procs.end()) selfRate = ownIt->second.ring.SumSec(false, (uint64_t)now, 3) / 3;
+        const uint32_t ownProg = ProgOfPidLocked(g_ownPid, (uint64_t)now);
+        auto ownIt = g_progs.find(ownProg);
+        if (ownIt != g_progs.end()) selfRate = ownIt->second.ring.SumSec(false, (uint64_t)now, 3) / 3;
         const AttrLedgerStats st = AttrStatsLocked();
         const int etw = g_etwState.load();
         QString etwText;
@@ -8563,7 +9105,8 @@ static DsResult DsQueryProcesses(const DaDsReq& r)
     const int64_t now = QDateTime::currentSecsSinceEpoch();
     const DsWin win = DsWindow(r, 60, 3600, now);
     struct Row {
-        uint32_t pid = 0;
+        uint32_t progId = 0;
+        uint32_t pid = 0;              /* 仅显示：该映像最近 PID */
         QString name, image;
         uint64_t rd = 0, wr = 0;
         bool self = false;
@@ -8574,41 +9117,43 @@ static DsResult DsQueryProcesses(const DaDsReq& r)
     {
         std::lock_guard<std::mutex> lk(g_mu);
         std::unordered_map<uint32_t, int> alertCnt;
-        for (const SnapAlert& a : g_sAlerts) alertCnt[a.pid]++;
+        for (const SnapAlert& a : g_sAlerts) alertCnt[a.progId]++;
         const QString scope = r.scope;
         const QString filt = r.filter;
         const QString procFilt = r.process;
-        auto pushRow = [&](uint32_t pid, const QString& name, const QString& image, uint64_t rd, uint64_t wr, int alerts) {
+        const uint32_t ownProg = ProgOfPidLocked(g_ownPid, (uint64_t)now);
+        /* pid 过滤：PID 仅用于定位其当前所属映像身份；同一映像的其它实例一并计入 */
+        const uint32_t filterProg = r.hasPid ? ProgOfPidLocked(r.pid, (uint64_t)now) : 0;
+        auto pushRow = [&](uint32_t progId, const QString& name, const QString& image, uint64_t rd, uint64_t wr, int alerts) {
             if (rd == 0 && wr == 0) return;
             if (!DsContainsNoCase(name, filt) && !DsContainsNoCase(image, filt)) return;
             if (!DsContainsNoCase(name, procFilt)) return;
             Row row;
-            row.pid = pid;
+            row.progId = progId;
+            row.pid = ProgLastPidLocked(progId);
             row.name = name;
             row.image = image;
             row.rd = rd;
             row.wr = wr;
-            row.self = (pid == g_ownPid);
+            row.self = (progId == ownProg);
             row.alerts = alerts;
             all.push_back(std::move(row));
         };
         if (scope.isEmpty()) {
-            for (const auto& kv : g_procs) {
-                if (r.hasPid && kv.first != r.pid) continue;
+            for (const auto& kv : g_progs) {
+                if (r.hasPid && kv.first != filterProg) continue;
                 const uint64_t rd = DsSumWin(kv.second.ring, true, win, now);
                 const uint64_t wr = DsSumWin(kv.second.ring, false, win, now);
                 if (rd == 0 && wr == 0) continue;
-                const QString name = QString::fromStdWString(ProcDisplayNameLocked(kv.first, kv.second.name));
-                QString image;
-                auto iit = g_procImageCache.find(kv.first);
-                if (iit != g_procImageCache.end()) image = QString::fromStdWString(iit->second);
+                const QString name = QString::fromStdWString(ProgDisplayNameLocked(kv.first, kv.second.name));
+                const QString image = QString::fromStdWString(kv.second.image);
                 int ac = 0;
                 auto ait = alertCnt.find(kv.first);
                 if (ait != alertCnt.end()) ac = ait->second;
                 pushRow(kv.first, name, image, rd, wr, ac);
             }
         } else {
-            std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> byPid;
+            std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> byProg;
             for (const auto& kv : g_dp) {
                 const LivePathSlot* dslot = LivePathSlotOfLocked(kv.second.dirId);
                 if (!dslot || dslot->path.empty()) continue;
@@ -8616,16 +9161,17 @@ static DsResult DsQueryProcesses(const DaDsReq& r)
                 const uint64_t rd = DsSumWin(kv.second.ring, true, win, now);
                 const uint64_t wr = DsSumWin(kv.second.ring, false, win, now);
                 if (rd == 0 && wr == 0) continue;
-                auto& v = byPid[kv.second.pid];
+                auto& v = byProg[kv.second.progId];
                 v.first += rd;
                 v.second += wr;
             }
-            for (const auto& kv : byPid) {
-                if (r.hasPid && kv.first != r.pid) continue;
-                const QString name = QString::fromStdWString(ProcDisplayNameLocked(kv.first));
-                QString image;
-                auto iit = g_procImageCache.find(kv.first);
-                if (iit != g_procImageCache.end()) image = QString::fromStdWString(iit->second);
+            for (const auto& kv : byProg) {
+                if (r.hasPid && kv.first != filterProg) continue;
+                const QString name = QString::fromStdWString(ProgDisplayNameLocked(kv.first));
+                std::wstring img;
+                auto git = g_progs.find(kv.first);
+                if (git != g_progs.end()) img = git->second.image;
+                const QString image = QString::fromStdWString(img);
                 int ac = 0;
                 auto ait = alertCnt.find(kv.first);
                 if (ait != alertCnt.end()) ac = ait->second;
@@ -8647,7 +9193,8 @@ static DsResult DsQueryProcesses(const DaDsReq& r)
         if (a.wr != b.wr) return a.wr > b.wr;
         const int nc = QString::compare(a.name, b.name, Qt::CaseInsensitive);
         if (nc != 0) return nc < 0;
-        return a.pid < b.pid;
+        if (a.pid != b.pid) return a.pid < b.pid;
+        return a.progId < b.progId;
     });
     const DsPageInfo pg = DsPageFor((int)all.size(), r, 50, 500);
     res.total = pg.total;
@@ -8888,8 +9435,8 @@ static DsResult DsQueryLedgerFiles(const DaDsReq& r)
                 if (rec->endSec > latest) latest = rec->endSec;
             }
             bool seen = false;
-            for (uint32_t p : row.pids) if (p == rec->pid) { seen = true; break; }
-            if (!seen) row.pids.push_back(rec->pid);
+            for (uint32_t p : row.pids) if (p == rec->progId) { seen = true; break; }
+            if (!seen) row.pids.push_back(rec->progId);
             ++recsHits;
         }
         all.reserve(agg.size());
@@ -8959,7 +9506,9 @@ static DsResult DsQueryProcessFiles(const DaDsReq& r)
     const int64_t now = QDateTime::currentSecsSinceEpoch();
     const DsWin win = DsWindow(r, 0, 0, now);
     struct Row {
-        uint32_t pid = 0;
+        uint32_t progId = 0;       /* 账本映像槽位（身份） */
+        uint32_t pid = 0;          /* 仅显示：该映像最近 PID（未知=0） */
+        uint32_t procIdKey = 0;    /* 内部排序兜底 */
         QString process, path;
         uint64_t rd = 0, wr = 0, rdOps = 0, wrOps = 0;
         uint32_t first = 0, last = 0, sessions = 0;
@@ -8972,29 +9521,37 @@ static DsResult DsQueryProcessFiles(const DaDsReq& r)
         std::lock_guard<std::mutex> lk(g_mu);
         std::unordered_map<uint64_t, Row> agg;
         std::unordered_map<uint32_t, QString> nameCache;
+        /* pid 过滤：解析 PID 当前所属映像 → 账本映像槽位（同映像多实例合并） */
+        uint32_t filterProg = kAttrTomb;
+        if (r.hasPid) {
+            const uint32_t rt = ProgOfPidLocked(r.pid, (uint64_t)now);
+            filterProg = AttrProgFindLocked(ProgIdentityUtf8Locked(rt));
+        }
         for (uint32_t s = 0; s < g_attrNextSlot; ++s) {
             const AttrRec* rec = AttrRecAt(s);
             if (!rec || rec->state == 0) continue;
             if (rec->pathId >= g_attrPaths.size()) continue;
             if (rec->pathId >= g_attrPathRefs.size() || g_attrPathRefs[rec->pathId] == 0) continue;
-            if (r.hasPid && rec->pid != r.pid) continue;
+            if (r.hasPid && rec->progId != filterProg) continue;
             if (!DsLedgerInWindow(*rec, win, now)) continue;
             const QString qpath = QString::fromStdString(g_attrPaths[rec->pathId]);
             if (!DsContainsNoCase(qpath, r.filter) || !DsContainsNoCase(qpath, r.path)) continue;
             if (!DsPathUnder(qpath, r.scope)) continue;
             QString pname;
-            auto ncit = nameCache.find(rec->pid);
+            auto ncit = nameCache.find(rec->progId);
             if (ncit != nameCache.end()) pname = ncit->second;
             else {
-                pname = DsProcNameLocked(rec->pid, rec->proc);
-                nameCache.emplace(rec->pid, pname);
+                pname = DsProcNameLocked(rec->progId, rec->proc);
+                nameCache.emplace(rec->progId, pname);
             }
             if (!DsContainsNoCase(pname, r.process)) continue;
-            const uint64_t key = ((uint64_t)rec->pid << 32) | (uint64_t)rec->pathId;
+            const uint64_t key = ((uint64_t)rec->progId << 32) | (uint64_t)rec->pathId;
             auto it = agg.find(key);
             if (it == agg.end()) {
                 Row row;
-                row.pid = rec->pid;
+                row.progId = rec->progId;
+                row.pid = AttrProgDisplayPidLocked(rec->progId);
+                row.procIdKey = rec->progId;
                 row.process = pname;
                 row.path = qpath;
                 it = agg.emplace(key, std::move(row)).first;
@@ -9046,7 +9603,8 @@ static DsResult DsQueryProcessFiles(const DaDsReq& r)
         if (at != bt) return at > bt;
         const int pc = QString::compare(a.path, b.path, Qt::CaseInsensitive);
         if (pc != 0) return pc < 0;
-        return a.pid < b.pid;
+        if (a.pid != b.pid) return a.pid < b.pid;
+        return a.procIdKey < b.procIdKey;
     });
     const DsPageInfo pg = DsPageFor((int)all.size(), r, 50, 500);
     res.total = pg.total;
@@ -9096,7 +9654,9 @@ static DsResult DsQueryFileProcesses(const DaDsReq& r)
     while (qpath.size() > 3 && qpath.endsWith(QLatin1Char('\\'))) qpath.chop(1);
     const std::string pathUtf8 = qpath.toStdString();
     struct Row {
-        uint32_t pid = 0;
+        uint32_t progId = 0;       /* 账本映像槽位（身份） */
+        uint32_t pid = 0;          /* 仅显示：该映像最近 PID（未知=0） */
+        uint32_t procIdKey = 0;    /* 内部排序兜底 */
         QString process, path;
         uint64_t rd = 0, wr = 0, rdOps = 0, wrOps = 0;
         uint32_t first = 0, last = 0, sessions = 0;
@@ -9118,26 +9678,34 @@ static DsResult DsQueryFileProcesses(const DaDsReq& r)
         }
         std::unordered_map<uint64_t, Row> agg;
         std::unordered_map<uint32_t, QString> nameCache;
+        /* pid 过滤：解析 PID 当前所属映像 → 账本映像槽位 */
+        uint32_t filterProg = kAttrTomb;
+        if (r.hasPid) {
+            const uint32_t rt = ProgOfPidLocked(r.pid, (uint64_t)now);
+            filterProg = AttrProgFindLocked(ProgIdentityUtf8Locked(rt));
+        }
         if (pathFound) {
             for (uint32_t s = 0; s < g_attrNextSlot; ++s) {
                 const AttrRec* rec = AttrRecAt(s);
                 if (!rec || rec->state == 0) continue;
                 if (rec->pathId >= g_attrPaths.size() || !hit[rec->pathId]) continue;
-                if (r.hasPid && rec->pid != r.pid) continue;
+                if (r.hasPid && rec->progId != filterProg) continue;
                 if (!DsLedgerInWindow(*rec, win, now)) continue;
                 QString pname;
-                auto ncit = nameCache.find(rec->pid);
+                auto ncit = nameCache.find(rec->progId);
                 if (ncit != nameCache.end()) pname = ncit->second;
                 else {
-                    pname = DsProcNameLocked(rec->pid, rec->proc);
-                    nameCache.emplace(rec->pid, pname);
+                    pname = DsProcNameLocked(rec->progId, rec->proc);
+                    nameCache.emplace(rec->progId, pname);
                 }
                 if (!DsContainsNoCase(pname, r.process)) continue;
-                const uint64_t key = ((uint64_t)rec->pid << 32) | (uint64_t)rec->pathId;
+                const uint64_t key = ((uint64_t)rec->progId << 32) | (uint64_t)rec->pathId;
                 auto it = agg.find(key);
                 if (it == agg.end()) {
                     Row row;
-                    row.pid = rec->pid;
+                    row.progId = rec->progId;
+                    row.pid = AttrProgDisplayPidLocked(rec->progId);
+                    row.procIdKey = rec->progId;
                     row.process = pname;
                     row.path = QString::fromStdString(g_attrPaths[rec->pathId]);
                     it = agg.emplace(key, std::move(row)).first;
@@ -9190,7 +9758,8 @@ static DsResult DsQueryFileProcesses(const DaDsReq& r)
         if (at != bt) return at > bt;
         const int nc = QString::compare(a.process, b.process, Qt::CaseInsensitive);
         if (nc != 0) return nc < 0;
-        return a.pid < b.pid;
+        if (a.pid != b.pid) return a.pid < b.pid;
+        return a.procIdKey < b.procIdKey;
     });
     const DsPageInfo pg = DsPageFor((int)all.size(), r, 50, 500);
     res.total = pg.total;
@@ -9265,10 +9834,11 @@ static DsResult DsQueryAlerts(const DaDsReq& r)
         }
         const QString filt = r.filter;
         const QString procFilt = r.process;
+        const uint32_t filterProg = r.hasPid ? ProgOfPidLocked(r.pid, (uint64_t)now) : 0;
         int ord = 0;
         for (const SnapAlert& a : g_sAlerts) {
             if (r.hasKind && a.kind != r.kind) continue;
-            if (r.hasPid && a.pid != r.pid) continue;
+            if (r.hasPid && a.progId != filterProg) continue;
             if (!DsContainsNoCase(a.name, procFilt)) continue;
             const QString code = DsAlertCode(a.kind);
             if (!DsContainsNoCase(a.name, filt) && !DsContainsNoCase(a.tag, filt) &&

@@ -76,12 +76,12 @@ QString PickDataRoot() {
     return fallback;
 }
 
+} // namespace
+
 QString DataRoot() {
     static const QString root = PickDataRoot();
     return root;
 }
-
-} // namespace
 
 QString DataDir() {
     const QString dir = XjsPathJoin(DataRoot(), QStringLiteral("data"));
@@ -1491,6 +1491,37 @@ QString Engine::AliasOf(int fileId) const {
     if (!m_e || fileId < 0) return QString();
     const char* a = ::xjs_db_GetAlias(m_e, fileId);
     return a ? QString::fromUtf8(a) : QString();
+}
+
+Engine::IndexMeta Engine::IndexMetaOf(int fileId) const {
+    IndexMeta m;
+    if (!m_e || fileId < 0 || !::xjs_db_IsFileIdValid(m_e, fileId)) return m;
+    if (SizeFieldEnabled()) {
+        const qlonglong v = ::xjs_db_GetFileSize(m_e, fileId);
+        if (v >= 0) { m.sizeKnown = true; m.size = v; }
+    }
+    if (FieldEnabled(QStringLiteral("修改时间"))) {
+        const qlonglong v = ::xjs_db_GetModifyTime(m_e, fileId);
+        if (v > 0) { m.mtimeKnown = true; m.mtimeMs = v; }
+    }
+    if (FieldEnabled(QStringLiteral("创建时间"))) {
+        const qlonglong v = ::xjs_db_GetCreateTime(m_e, fileId);
+        if (v > 0) { m.ctimeKnown = true; m.ctimeMs = v; }
+    }
+    if (FieldEnabled(QStringLiteral("访问时间"))) {
+        const qlonglong v = ::xjs_db_GetAccessTime(m_e, fileId);
+        if (v > 0) { m.atimeKnown = true; m.atimeMs = v; }
+    }
+    if (FieldEnabled(QStringLiteral("文件属性"))) {
+        const int a = ::xjs_db_GetFileAttributes(m_e, fileId);
+        if (a >= 0) { m.attrsKnown = true; m.attrs = quint32(a); }
+    }
+    if (FieldEnabled(QStringLiteral("文件评分"))) m.rating = ::xjs_db_GetRating(m_e, fileId);
+    if (AliasFieldEnabled()) {
+        const char* a = ::xjs_db_GetAlias(m_e, fileId);
+        if (a) m.alias = QString::fromUtf8(a);
+    }
+    return m;
 }
 
 bool Engine::SetAlias(int fileId, const QString& alias) {

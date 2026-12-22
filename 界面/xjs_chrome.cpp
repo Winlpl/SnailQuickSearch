@@ -51,6 +51,13 @@ const QIcon& AppIcon() {
     static QIcon icon;
     if (icon.isNull()) {
         const QString appDir = QCoreApplication::applicationDirPath();
+        /* 发布包把图标直接放在 exe 同目录（与 main.cpp 设 QApplication::windowIcon 同口径），
+           优先取这里；否则脱离源码树运行会找不到资源/ 下的 ico。 */
+        const QStringList direct = { QStringLiteral("snailsearch.ico"), QStringLiteral("snailsearch.png") };
+        for (const QString& fn : direct) {
+            const QString cand = XjsPathJoin(appDir, fn);
+            if (QFile::exists(cand)) { icon = QIcon(cand); break; }
+        }
         QDir dir(appDir);
         for (int i = 0; i < 6; ++i) {
             const QString cand = dir.absoluteFilePath(QStringLiteral("SnailQuickSearch/资源/snailsearch.ico"));

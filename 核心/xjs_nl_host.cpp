@@ -729,25 +729,37 @@ void XjsNlTagMake(XjsNlTagSpec& t, int dim, std::wstring value) {
                     if (tail) body.pop_back();
                     body = XjsNlTrimWs(body);
                     if (!body.empty()) {
+                        const std::wstring esc = LikeBody(body);
                         if (head && tail) {
-                            t.litWord = SqlHeadW() + L"(FileContent LIKE " + SqlLit(body + L"%") +
-                                        L" AND FileContent LIKE " + SqlLit(L"%" + body) + L")";
+                            t.litWord = SqlHeadW() + L"FileContent LIKE " + SqlLit(esc);
                         } else if (head) {
-                            t.litWord = SqlHeadW() + L"FileContent LIKE " + SqlLit(body + L"%");
+                            t.litWord = SqlHeadW() + L"FileContent LIKE " + SqlLit(esc + L"%");
                         } else {
-                            t.litWord = SqlHeadW() + L"FileContent LIKE " + SqlLit(L"%" + body);
+                            t.litWord = SqlHeadW() + L"FileContent LIKE " + SqlLit(L"%" + esc);
                         }
                         return;
                     }
                 }
             }
-            const size_t orSep = v.find(L")|(?:");
-            if (v.size() > 8 && v.compare(0, 3, L"(?:") == 0 && v.back() == L')' && orSep != std::wstring::npos) {
-                const std::wstring a = v.substr(3, orSep - 3);
-                std::wstring b = v.substr(orSep + 4, v.size() - (orSep + 4) - 1);
-                if (!a.empty() && !b.empty()) {
-                    t.litWord = SqlHeadW() + L"(FileContent LIKE " + SqlLit(L"%" + LikeBody(a) + L"%") +
-                                L" OR FileContent LIKE " + SqlLit(L"%" + LikeBody(b) + L"%") + L")";
+            /* `(?:a)|(?:b)|(?:c)` → LIKE 的 OR 链；每段正文都要过 LikeBody 转义 */
+            if (v.size() > 5 && v.compare(0, 3, L"(?:") == 0 && v.back() == L')') {
+                std::wstring sql;
+                bool ok = true;
+                size_t start = 3;
+                const size_t end = v.size() - 1;
+                while (true) {
+                    const size_t sepPos = v.find(L")|(?:", start);
+                    const size_t partEnd = (sepPos == std::wstring::npos || sepPos > end) ? end : sepPos;
+                    const std::wstring part = v.substr(start, partEnd - start);
+                    if (part.empty()) { ok = false; break; }
+                    if (!sql.empty()) sql += L" OR ";
+                    sql += L"FileContent LIKE " + SqlLit(L"%" + LikeBody(part) + L"%");
+                    if (partEnd == end) break;
+                    start = partEnd + 5;
+                    if (start >= end) { ok = false; break; }
+                }
+                if (ok && !sql.empty()) {
+                    t.litWord = SqlHeadW() + L"(" + sql + L")";
                     return;
                 }
             }

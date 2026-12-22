@@ -27,6 +27,9 @@
 #include <QTextStream>
 #include <QUrl>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace xjs {
 namespace {
 
@@ -268,7 +271,25 @@ bool SetStartWithWindows(bool on) {
 
 bool IsStartWithWindows() { return QFileInfo::exists(AutoStartPath()); }
 
-bool ShowProperties(const QString&) { return false; }
+bool ReadDiskAttributes(const QString& path, quint32* out) {
+    if (!out || path.isEmpty()) return false;
+    /* lstat 看链接本身：符号链接要保留“重解析点”标记，不能跟到目标去。 */
+    struct stat st{};
+    if (::lstat(QFile::encodeName(path).constData(), &st) != 0) return false;
+    quint32 a = 0;
+    if (S_ISDIR(st.st_mode)) a |= 0x10;
+    if (S_ISLNK(st.st_mode)) a |= 0x400;
+    if (!(st.st_mode & S_IWUSR)) a |= 0x1;
+    const QString base = QFileInfo(path).fileName();
+    if (base.startsWith(QLatin1Char('.'))) a |= 0x2;
+    *out = a;
+    return true;
+}
+
+bool ShowProperties(const QString& path) {
+    (void)path;
+    return false;
+}
 bool ShowProperties(const QStringList& paths) {
     return paths.isEmpty() ? false : ShowProperties(paths.first());
 }

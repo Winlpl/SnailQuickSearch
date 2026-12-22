@@ -677,6 +677,7 @@ struct UiJob {
     HANDLE evt = NULL;
     std::atomic<bool> done{ false };
     std::atomic<bool> cancelled{ false };
+    ~UiJob() { if (evt) CloseHandle(evt); }   /* 事件句柄随最后持有者释放，超时路径不再抢关 */
 };
 
 static HWND g_msgHwnd = NULL;
@@ -736,18 +737,22 @@ bool UiPost(const char* what, std::function<int(std::string*, std::string*)> fn,
         for (size_t i = 0; i < g_queue.size(); i++)
             if (g_queue[i] == job) { g_queue.erase(g_queue.begin() + (long)i); break; }
         LeaveCriticalSection(&g_qcs);
-        CloseHandle(job->evt);
         if (err) *err = "投递到 UI 线程失败";
         return false;
     }
     const DWORD r = WaitForSingleObject(job->evt, timeoutMs);
     if (r != WAIT_OBJECT_0) {
         job->cancelled = true;                       /* UI 线程走到时会跳过它 (可能正卡在弹框里) */
-        CloseHandle(job->evt);
+        if (r == WAIT_TIMEOUT) {
+            /* 还在队列里就摘掉；已被 UI 线程取走则让 UI 持有到执行完再释放句柄 */
+            EnterCriticalSection(&g_qcs);
+            for (size_t i = 0; i < g_queue.size(); i++)
+                if (g_queue[i] == job) { g_queue.erase(g_queue.begin() + (long)i); break; }
+            LeaveCriticalSection(&g_qcs);
+        }
         if (err) *err = "等宿主 UI 线程执行超时 (" + std::string(what) + ")";
         return false;
     }
-    CloseHandle(job->evt);
     if (!job->err.empty()) { if (err) *err = job->err; return false; }
     if (out) *out = job->out;
     return true;

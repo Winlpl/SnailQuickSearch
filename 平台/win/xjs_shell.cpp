@@ -637,6 +637,20 @@ bool IsStartWithWindows() {
 #endif
 }
 
+bool ReadDiskAttributes(const QString& path, quint32* out) {
+#ifdef Q_OS_WIN
+    if (!out || path.isEmpty()) return false;
+    const DWORD a = ::GetFileAttributesW(reinterpret_cast<LPCWSTR>(path.utf16()));
+    if (a == INVALID_FILE_ATTRIBUTES) return false;
+    *out = quint32(a);
+    return true;
+#else
+    (void)path;
+    (void)out;
+    return false;
+#endif
+}
+
 bool ShowProperties(const QString& path) {
 #ifdef Q_OS_WIN
     if (path.isEmpty()) return false;

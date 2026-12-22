@@ -23,7 +23,8 @@ namespace xjs {
 namespace {
 
 int HostSubscribe(XjsPluginCtx* ctx, unsigned int mask) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     /* 订阅可来自任意线程；只存位，派发仍固定在 UI 线程。位 6 是已撤销的
        FILEDLG，按 SDK 约定保留不复用，这里也不做特殊处理。 */
@@ -31,7 +32,8 @@ int HostSubscribe(XjsPluginCtx* ctx, unsigned int mask) {
     return XJS_PLUGIN_OK;
 }
 int HostStorageGet(XjsPluginCtx* ctx, const char* key, char* buf, int cap) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     const QString p = SafeStoragePath(e->dataDir, Utf8(key));
     if (p.isEmpty()) return XJS_PLUGIN_ERR_ARG;
@@ -41,7 +43,8 @@ int HostStorageGet(XjsPluginCtx* ctx, const char* key, char* buf, int cap) {
 }
 
 int HostStorageSet(XjsPluginCtx* ctx, const char* key, const char* data, int len) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     const QString p = SafeStoragePath(e->dataDir, Utf8(key));
     if (p.isEmpty()) return XJS_PLUGIN_ERR_ARG;
@@ -53,7 +56,8 @@ int HostStorageSet(XjsPluginCtx* ctx, const char* key, const char* data, int len
 }
 
 int HostStorageRemove(XjsPluginCtx* ctx, const char* key) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     const QString p = SafeStoragePath(e->dataDir, Utf8(key));
     if (p.isEmpty()) return XJS_PLUGIN_ERR_ARG;
@@ -61,7 +65,8 @@ int HostStorageRemove(XjsPluginCtx* ctx, const char* key) {
 }
 
 void HostLog(XjsPluginCtx* ctx, int level, const char* utf8) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     const QString tag = e ? e->id : QStringLiteral("plugin");
     qDebug().noquote() << QStringLiteral("[plugin/%1/%2] %3")
                               .arg(tag).arg(level).arg(Utf8(utf8));
@@ -110,7 +115,8 @@ int ApiPluginsState(XjsPluginCtx*, const char* idUtf8, char* buf, int cap) {
 int ApiMsgSend(XjsPluginCtx* ctx, const char* targetIdUtf8, const char* jsonUtf8,
                char* buf, int cap) {
     if (!IsUiThread()) return kUiThreadError;
-    PluginEntry* from = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pinFrom = EntryOfCtx(ctx);
+    PluginEntry* from = pinFrom.data();
     if (!from) return XJS_PLUGIN_ERR_STATE;
     const QString targetId = Utf8(targetIdUtf8);
     for (const auto& p : Runtime().Entries()) {
@@ -124,7 +130,8 @@ int ApiMsgSend(XjsPluginCtx* ctx, const char* targetIdUtf8, const char* jsonUtf8
 
 int ApiMsgBroadcast(XjsPluginCtx* ctx, const char* jsonUtf8) {
     if (!IsUiThread()) return kUiThreadError;
-    PluginEntry* from = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pinFrom = EntryOfCtx(ctx);
+    PluginEntry* from = pinFrom.data();
     if (!from) return XJS_PLUGIN_ERR_STATE;
     for (const auto& p : Runtime().Entries()) {
         if (p->id == from->id || !p->loaded || !p->enabled || !p->fnOnPluginMessage) continue;
@@ -160,13 +167,15 @@ int ApiLangsList(XjsPluginCtx*, char* buf, int cap) {
     return BufOut(buf, cap, JsonBytes(a));
 }
 int ApiConfigGet(XjsPluginCtx* ctx, char* buf, int cap) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     return BufOut(buf, cap, JsonBytes(e->ConfigCopy()));
 }
 
 int ApiConfigSet(XjsPluginCtx* ctx, const char* membersJsonUtf8) {
-    PluginEntry* e = EntryOfCtx(ctx);
+    const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx);
+    PluginEntry* e = pin.data();
     if (!e) return XJS_PLUGIN_ERR_STATE;
     const QJsonObject in = QJsonDocument::fromJson(Utf8(membersJsonUtf8).toUtf8()).object();
     if (in.isEmpty()) return XJS_PLUGIN_ERR_ARG;
