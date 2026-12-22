@@ -24,6 +24,7 @@
 #include <QKeySequence>
 #include <QList>
 #include <QSessionManager>
+#include <QSysInfo>
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
@@ -507,6 +508,15 @@ int main(int argc, char** argv) {
     QApplication::setApplicationName(QStringLiteral("蜗牛快搜"));
     QApplication::setOrganizationName(QStringLiteral("SnailQuickSearch"));
     QApplication::setApplicationVersion(QStringLiteral(XJS_APP_VERSION));
+    {
+        const QString sysText = QSysInfo::prettyProductName() + QStringLiteral(" · ")
+                              + QSysInfo::kernelVersion() + QStringLiteral(" · ")
+                              + QSysInfo::currentCpuArchitecture();
+        xjs::CrashSetMeta(XJS_APP_VERSION,
+                          xjs::AppBuildTimeText().toUtf8().constData(),
+                          sysText.toUtf8().constData(),
+                          xjs::EffectiveLanguageCode(QString()).toUtf8().constData());
+    }
     const QString exeDir = QCoreApplication::applicationDirPath();
     /* Linux 桌面环境的 .desktop/任务栏按 PNG/SVG 取图标，ICO 不是标准格式；
        Windows 仍优先多尺寸 ICO，POSIX 优先 PNG。 */
@@ -596,6 +606,19 @@ int main(int argc, char** argv) {
         return 2;
     }
     xjs::CrashSetPhase("main.load");
+    {
+        const QJsonObject bootCfg = xjs::App::Get().config.ReadAll();
+        xjs::CrashSetEnabled(!bootCfg.contains(QStringLiteral("崩溃诊断"))
+                             || bootCfg.value(QStringLiteral("崩溃诊断")).toBool());
+        const QString sysText = QSysInfo::prettyProductName() + QStringLiteral(" · ")
+                              + QSysInfo::kernelVersion() + QStringLiteral(" · ")
+                              + QSysInfo::currentCpuArchitecture();
+        xjs::CrashSetMeta(XJS_APP_VERSION,
+                          xjs::AppBuildTimeText().toUtf8().constData(),
+                          sysText.toUtf8().constData(),
+                          xjs::EffectiveLanguageCode(xjs::App::Get().winCfg.language)
+                              .toUtf8().constData());
+    }
     /* 一句话拆句器要问引擎三件事：字段开没开 / 路径在不在索引里 / 系统文件夹在哪 */
     ::XjsNlInstallEngineProbes();
     xjs::CrashSetPhase("main.nl");
@@ -1335,7 +1358,11 @@ int main(int argc, char** argv) {
     /* 参照插件运行时：首窗与引擎都已就绪，MCP 的 Init 才能拿到 xjs_GetDefaultEngine。
        必须在 UI 线程、事件循环启动前加载；插件的 message-only HWND 由本线程消息泵分发。 */
     xjs::PluginHost::Instance().Startup(w.PluginToken());
-    if (!automation && !autostart) w.StartGuideAutoTimer();   /* 参照主窗创建 +800ms 自动播；抓帧/回归/自启不播 */
+    if (!automation && !autostart) {
+        w.StartGuideAutoTimer();   /* 参照主窗创建 +800ms 自动播；抓帧/回归/自启不播 */
+        /* 上次崩溃留下的未发送报告：启动后非阻塞询问（确认卡占着模态层时新手引导自动让位）。 */
+        QTimer::singleShot(600, &w, [&w] { w.CheckPendingCrashReports(); });
+    }
 #ifdef Q_OS_WIN
     if (!automation) {
         /* 提权子进程走到这里才算“窗口就绪”：父进程收到回执后才退出。

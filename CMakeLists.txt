@@ -15,6 +15,12 @@ set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
 if(MSVC)
     add_compile_options(/utf-8 /GR- /W4)
+    # 发版 Release 也生成 PDB（供私有符号归档还原线上崩溃栈）；/PDBALTPATH 只写文件名，
+    # exe 的 RSDS 不暴露构建机目录。PDB 只进私有符号目录/CI 产物，绝不进安装包。
+    add_compile_options("$<$<CONFIG:Release>:/Zi>")
+    add_link_options("$<$<CONFIG:Release>:/DEBUG>" "$<$<CONFIG:Release>:/PDBALTPATH:%_PDB%>")
+    # PDB 统一落到构建目录私有符号区；默认会跟着 RUNTIME_OUTPUT_DIRECTORY 写进 输出\Windows。
+    set(CMAKE_PDB_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/symbols/Release")
 else()
     add_compile_options(-Wall -Wextra -fno-rtti)
 endif()

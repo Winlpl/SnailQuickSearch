@@ -75,6 +75,7 @@ class AtMenuOverlay;
 class Engine;
 class UpdateService;
 class FeedbackService;
+class CrashReportService;
 struct AtMenuRow;
 
 class UrlProtocol;
@@ -140,6 +141,8 @@ public:
     /* 新手引导：主窗显示 800ms 后自动播（未"不再提示"且窗口可见）；菜单手动重开不改记忆。 */
     void StartGuideAutoTimer();
     void GuideStart();
+    /* 启动后检查上次崩溃留下的未发送报告；有则摆确认卡（一次启动只查一次）。 */
+    void CheckPendingCrashReports();
 
     /* 全局快捷键换绑（设置窗录制后调用）；返回 false = 被其它程序占用 */
     bool ApplyHotkey(int mod, int vk);
@@ -527,6 +530,11 @@ private:
     void ShowProperties(const QStringList& paths);   /* 系统属性；没有系统面板时回落到内置属性卡 */
     void ShowPropertiesCard(const QStringList& paths);
     void PostFeedback(const QString& sentence, const QString& chain);      /* POST /api/feedback */
+    /* 崩溃诊断：先确认/查看内容，用户点发送才上传；取消即归档为 skipped。 */
+    void ShowCrashPrompt(const QString& path);
+    void ShowCrashReview(const QString& path, const QString& text);
+    void SkipCrashReport(const QString& path);
+    void SendCrashReport(const QString& path);
     void CloseConfirmAsk();
     void RenderConfirmAsk(QPainter& p);
     void ConfirmAskHoverAt(const QPointF& pt);
@@ -636,6 +644,8 @@ private:
     WindowExitState  m_exitState;           /* 正在退出 / 失焦消失进行中 */
     UpdateService*   m_updates = nullptr;   /* 检查更新（网络与版本判定在应用层） */
     FeedbackService* m_feedback = nullptr;  /* 一句话反馈上传（同上） */
+    CrashReportService* m_crash = nullptr;  /* 崩溃报告扫描/上传（同上） */
+    bool m_crashChecked = false;            /* 本次启动是否已查过未处理崩溃报告 */
     Zone             m_hoverZone = Zone::None;
     bool             m_hostHoverOnSelf = false; /* 最近一次指针移动落在宿主自身表面：进入插件子控件时据此清残留悬停 */
     HitKind          m_pressed = HitKind::None;

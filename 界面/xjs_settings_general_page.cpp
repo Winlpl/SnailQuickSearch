@@ -61,6 +61,14 @@ void GeneralSettingsPage::Build(SettingsForm& form, const SettingsDraft& draft,
                           : g.doubleCtrlTarget;
     form.AddChoice(doubleKey, doubleDesc, doubleValue, targets, 27, false);
     form.EndCard();
+    form.BeginCard(Tr(QStringLiteral("设置.通用.崩溃诊断")));
+    form.AddSwitch(Tr(QStringLiteral("设置.通用.崩溃诊断开关")),
+                   Tr(QStringLiteral("设置.通用.崩溃诊断开关.说明")),
+                   9410, g.crashDiag);
+    form.AddButton(Tr(QStringLiteral("设置.通用.打开崩溃目录")),
+                   Tr(QStringLiteral("设置.通用.打开崩溃目录.说明")),
+                   Tr(QStringLiteral("设置.通用.打开目录")), 9411);
+    form.EndCard();
 }
 
 void GeneralSettingsPage::Collect(SettingsForm&, SettingsDraft&) {
@@ -135,6 +143,16 @@ bool GeneralSettingsPage::OnAction(int action, int choice, SettingsDraft& draft,
         if (context.applyDoubleCtrlTarget)
             context.applyDoubleCtrlTarget(g.doubleCtrlTarget);
         return true;
+    case 9410:
+        g.crashDiag = !g.crashDiag;
+        if (context.applyCrashDiag) context.applyCrashDiag(g.crashDiag);
+        if (context.showNotice)
+            context.showNotice(g.crashDiag ? Tr(QStringLiteral("设置.通用.崩溃诊断已开启"))
+                                           : Tr(QStringLiteral("设置.通用.崩溃诊断已关闭")), false);
+        return true;
+    case 9411:
+        if (context.openCrashDir) context.openCrashDir();
+        return true;
     default:
         return false;
     }
@@ -154,6 +172,7 @@ void GeneralSettingsPage::Load(const QJsonObject& persisted, bool startWithWindo
     b("单实例", m_draft.singleInstance);
     b("URL协议", m_draft.urlProtocol);
     b("右键菜单", m_draft.contextMenu);
+    b("崩溃诊断", m_draft.crashDiag);
     m_draft.doubleCtrlTarget = persisted.value(QStringLiteral("双击Ctrl目标")).toString();
     if (!m_draft.doubleCtrlTarget.isEmpty() &&
         !profileNames.contains(m_draft.doubleCtrlTarget))
@@ -165,6 +184,7 @@ void GeneralSettingsPage::Save(QJsonObject& persisted) const {
     persisted.insert(QStringLiteral("单实例"), m_draft.singleInstance);
     persisted.insert(QStringLiteral("URL协议"), m_draft.urlProtocol);
     persisted.insert(QStringLiteral("右键菜单"), m_draft.contextMenu);
+    persisted.insert(QStringLiteral("崩溃诊断"), m_draft.crashDiag);
     persisted.insert(QStringLiteral("双击Ctrl目标"), m_draft.doubleCtrlTarget);
 }
 

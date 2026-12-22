@@ -21,6 +21,9 @@ public:
                            bool checked, bool disabled = false) = 0;
     virtual void AddChoice(const QString& title, const QString& desc, const QString& value,
                            const QStringList& options, int action, bool disabled = false) = 0;
+    /* 单按钮动作行：value = 按钮文案（kind 2）。 */
+    virtual void AddButton(const QString& title, const QString& desc, const QString& value,
+                           int action, bool disabled = false) = 0;
     virtual void EndCard() = 0;
 };
 
@@ -38,6 +41,8 @@ struct SettingsPageContext {
     std::function<bool(bool)> applyUrlProtocol;
     std::function<bool(bool, const QString&)> applyExplorerMenu;
     std::function<void(const QString&)> applyDoubleCtrlTarget;
+    std::function<void(bool)> applyCrashDiag;
+    std::function<void()> openCrashDir;
     /* 成功/失败回执（false = 普通提示，true = 错误色） */
     std::function<void(const QString&, bool)> showNotice;
 };

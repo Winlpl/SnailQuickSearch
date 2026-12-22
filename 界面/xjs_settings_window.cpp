@@ -56,6 +56,8 @@
 #include "xjs_config.h"
 #include "xjs_dims.h"
 #include "xjs_i18n.h"
+#include "xjs_crash.h"
+#include "xjs_crash_service.h"
 #include "xjs_menu.h"
 #include "xjs_path_rule.h"
 #include "xjs_search_window.h"
@@ -177,90 +179,13 @@ static QString ExcludePathKey(const QString& path) {
     return QDir::cleanPath(p);
 }
 
-/* 关于页：编译时间读自身 PE 头的 TimeDateStamp（链接时刻，Unix 秒 UTC），
-   不用 __DATE__/__TIME__（增量重编会停在旧日期）。非 PE（Linux ELF）没有该字段，
-   退回落盘时间；两者都只表示“手上这个构建”，报障时先看这一行。 */
-static quint32 AboutReadU32(const QByteArray& b, int off) {
-    if (off < 0 || off + 4 > b.size()) return 0;
-    /* QByteArray::at 回 char（MSVC 默认有符号），先转 quint8 再拼，否则 ≥0x80 的字节会符号扩展 */
-    return quint32(quint8(b.at(off))) | (quint32(quint8(b.at(off + 1))) << 8)
-         | (quint32(quint8(b.at(off + 2))) << 16) | (quint32(quint8(b.at(off + 3))) << 24);
-}
-
-static bool AboutPeTimestamp(const QString& path, quint32* ts) {
-    if (ts) *ts = 0;
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return false;
-    const QByteArray dos = f.read(0x40);
-    if (dos.size() < 0x40 || dos.at(0) != 'M' || dos.at(1) != 'Z') return false;
-    const quint32 peOff = AboutReadU32(dos, 0x3C);
-    if (peOff < 0x40 || !f.seek(qint64(peOff))) return false;
-    const QByteArray nt = f.read(0x18);
-    if (nt.size() < 0x18 || nt.at(0) != 'P' || nt.at(1) != 'E'
-        || nt.at(2) != '\0' || nt.at(3) != '\0') return false;
-    const quint32 stamp = AboutReadU32(nt, 8);   /* IMAGE_FILE_HEADER.TimeDateStamp */
-    if (stamp == 0 || !ts) return false;
-    *ts = stamp;
-    return true;
-}
-
-static QString AboutBuildTimeText() {
-    quint32 stamp = 0;
-    if (AboutPeTimestamp(QCoreApplication::applicationFilePath(), &stamp)) {
-        const QDateTime t = QDateTime::fromSecsSinceEpoch(qint64(stamp), QTimeZone::UTC).toLocalTime();
-        if (t.isValid()) return t.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
-    }
-    const QDateTime t = QFileInfo(QCoreApplication::applicationFilePath()).lastModified();
-    return t.isValid() ? t.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
-                       : Tr(QStringLiteral("设置.关于.未知"));
-}
-
-/* 关于页：本次进程是否真以管理员/root 权限运行（参照 XjsIsRunningAsAdmin）。 */
-static bool AboutRunningAsAdmin() {
-#ifdef Q_OS_WIN
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    TOKEN_ELEVATION elev{};
-    DWORD cb = sizeof(elev);
-    const bool admin = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &cb)
-                    && elev.TokenIsElevated != 0;
-    CloseHandle(token);
-    return admin;
-#else
-    return ::geteuid() == 0;
-#endif
-}
-
-/* 关于页：系统 / 位数 / 权限 / 显示模式；Qt 宿主无旧版兼容档，显示模式固定标准自绘 */
-static QString AboutEnvText() {
-    QString os = QSysInfo::prettyProductName();
-    if (os.isEmpty()) os = QSysInfo::productType();
-    if (os.isEmpty()) os = Tr(QStringLiteral("设置.关于.未知"));
-#ifdef Q_OS_WIN
-    /* 现有版只报大类名 + 构建号，不把 26H2 这类营销名带进设置页 */
-    if (os.startsWith(QStringLiteral("Windows 11"))) os = QStringLiteral("Windows 11");
-    else if (os.startsWith(QStringLiteral("Windows 10"))) os = QStringLiteral("Windows 10");
-    const QStringList kv = QSysInfo::kernelVersion().split(QLatin1Char('.'));
-    if (kv.size() >= 3 && !os.contains(QStringLiteral("Build")))
-        os += QStringLiteral(" (Build ") + kv.at(2) + QLatin1Char(')');
-#endif
-    return os
-         + QStringLiteral(" · ")
-         + (sizeof(void*) == 8 ? Tr(QStringLiteral("设置.关于.64位"))
-                               : Tr(QStringLiteral("设置.关于.32位")))
-         + QStringLiteral(" · ")
-         + (AboutRunningAsAdmin() ? Tr(QStringLiteral("设置.关于.管理员权限"))
-                                  : Tr(QStringLiteral("设置.关于.标准权限")))
-         + QStringLiteral(" · ") + Tr(QStringLiteral("通用词.标准模式"));
-}
-
-/* 关于页“复制版本信息”：报障用，字段顺序与现有版 XjsSetVersionInfoText 同源 */
+/* 关于页：编译时间/运行环境统一走 xjs_app 公共实现（崩溃报告同源）。 */
 static QString AboutVersionInfoText(Engine& eng) {
     return Tr(QStringLiteral("设置.关于.版本信息模板"))
          + eng.Version()
          + Tr(QStringLiteral("设置.关于.换行软件版本")) + AppVersionText()
-         + Tr(QStringLiteral("设置.关于.换行编译时间")) + AboutBuildTimeText()
-         + Tr(QStringLiteral("设置.关于.换行运行环境")) + AboutEnvText()
+         + Tr(QStringLiteral("设置.关于.换行编译时间")) + AppBuildTimeText()
+         + Tr(QStringLiteral("设置.关于.换行运行环境")) + AppEnvText()
          + QStringLiteral("\n界面显示模式: 标准 (Qt 自绘)");
 }
 
@@ -854,6 +779,19 @@ void XjsSettingsWindow::FormAdapter::AddChoice(const QString& title, const QStri
     m_window.AddRow(m_card, std::move(r));
 }
 
+void XjsSettingsWindow::FormAdapter::AddButton(const QString& title, const QString& desc,
+                                               const QString& value, int action, bool disabled) {
+    if (!m_open) BeginCard(QString());
+    Row r;
+    r.kind = 2;
+    r.title = title;
+    r.desc = desc;
+    r.value = value;
+    r.action = action;
+    r.disabled = disabled;
+    m_window.AddRow(m_card, std::move(r));
+}
+
 void XjsSettingsWindow::FormAdapter::EndCard() {
     if (!m_open) return;
     m_window.m_cards.push_back(m_card);
@@ -881,6 +819,13 @@ SettingsPageContext XjsSettingsWindow::PageContext() {
     };
     context.applyDoubleCtrlTarget = [](const QString& name) {
         if (s_settingsSystemPort) s_settingsSystemPort->SetDoubleCtrlTarget(name);
+    };
+    context.applyCrashDiag = [](bool on) { CrashSetEnabled(on); };
+    context.openCrashDir = [] {
+        QString dir = CrashReportService::CrashDirectory();
+        if (dir.isEmpty()) dir = QDir::homePath();
+        QDir().mkpath(dir);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
     };
     context.showNotice = [this](const QString& text, bool err) { ShowNotice(text, err); };
     return context;
@@ -7344,9 +7289,9 @@ void XjsSettingsWindow::BuildAboutPage() {
         AddRow(c, {3, Tr(QStringLiteral("应用.名称")),
                    Tr(QStringLiteral("设置.关于.搜索核心版本前缀")) + Eng().Version(),
                    QString(), {}, 0, false, false, false, 0, QString(), 0, false, 0});
-        AddRow(c, {3, Tr(QStringLiteral("设置.关于.编译时间")), QString(), AboutBuildTimeText(),
+        AddRow(c, {3, Tr(QStringLiteral("设置.关于.编译时间")), QString(), AppBuildTimeText(),
                    {}, 0, false, false, false, 0, QString(), 0, false, 0});
-        AddRow(c, {3, Tr(QStringLiteral("设置.关于.运行环境")), QString(), AboutEnvText(),
+        AddRow(c, {3, Tr(QStringLiteral("设置.关于.运行环境")), QString(), AppEnvText(),
                    {}, 0, false, false, false, 0, QString(), 0, false, 0});
         AddRow(c, {2, Tr(QStringLiteral("设置.关于.复制版本信息")),
                    Tr(QStringLiteral("设置.关于.复制版本信息.说明")),

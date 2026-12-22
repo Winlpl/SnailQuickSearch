@@ -1,20 +1,50 @@
 #include "xjs_crash.h"
 
+#include <string>
+
 #ifdef _WIN32
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
+#include <cstdio>
 #include <cwchar>
+#include <string>
 
 namespace xjs {
 namespace {
 
 std::atomic<const char*> g_phase{"init"};
 volatile LONG g_busy = 0;
+volatile LONG g_enabled = 1;
 wchar_t g_dumpDir[MAX_PATH] = {};
 bool g_installed = false;
+char g_metaVersion[64] = "?";
+char g_metaBuild[64] = "?";
+char g_metaSystem[256] = "?";
+char g_metaLanguage[64] = "?";
+
+void WriteLine(HANDLE f, const wchar_t* fmt, ...);
+
+void CopyMeta(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    if (!src) src = "";
+    size_t i = 0;
+    for (; src[i] && i + 1 < cap; ++i)
+        dst[i] = (src[i] == '\r' || src[i] == '\n' || src[i] == '\t') ? ' ' : src[i];
+    dst[i] = 0;
+}
+
+void WriteUtf8Line(HANDLE f, const wchar_t* label, const char* utf8) {
+    wchar_t w[512] = {};
+    if (utf8 && *utf8) {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, _countof(w));
+        if (n <= 0) w[0] = 0;
+    }
+    WriteLine(f, L"%s%s\r\n", label, w);
+}
 
 /* 只记录明确致命的异常码；良性探测（线程命名、断点、调试输出）不落盘、不拦截。 */
 bool IsFatalCode(DWORD code) {
@@ -74,14 +104,20 @@ void WriteReport(DWORD code, void* addr, DWORD tid) {
 
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const wchar_t* exeBase = wcsrchr(exe, L'\\');
+    exeBase = exeBase ? exeBase + 1 : exe;
     WriteLine(f, L"蜗牛快搜 Qt 宿主崩溃取证\r\n");
     WriteLine(f, L"时间: %04u-%02u-%02u %02u:%02u:%02u\r\n",
               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    WriteLine(f, L"阶段: %hs\r\n", g_phase.load(std::memory_order_relaxed));
+    WriteUtf8Line(f, L"软件版本: ", g_metaVersion);
+    WriteUtf8Line(f, L"编译时间: ", g_metaBuild);
+    WriteUtf8Line(f, L"系统: ", g_metaSystem);
+    WriteUtf8Line(f, L"界面语言: ", g_metaLanguage);
+    WriteUtf8Line(f, L"阶段: ", g_phase.load(std::memory_order_relaxed));
     WriteLine(f, L"异常: 0x%08X\r\n", code);
     WriteLine(f, L"地址: 0x%p\r\n", addr);
     WriteLine(f, L"线程: %lu  进程: %lu\r\n", tid, GetCurrentProcessId());
-    WriteLine(f, L"模块: %s\r\n", exe);
+    WriteLine(f, L"模块: %s\r\n", exeBase);
     WriteLine(f, L"栈:\r\n");
 
     void* frames[64] = {};
@@ -111,6 +147,7 @@ void WriteReport(DWORD code, void* addr, DWORD tid) {
 
 LONG CALLBACK CrashFilter(PEXCEPTION_POINTERS ei) {
     if (!ei || !ei->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_enabled == 0) return EXCEPTION_CONTINUE_SEARCH;
     const DWORD code = ei->ExceptionRecord->ExceptionCode;
     if (!IsFatalCode(code)) return EXCEPTION_CONTINUE_SEARCH;
     /* VEH 可在任意线程并发进入（UI/引擎/插件线程同时崩），只让第一个写报告。 */
@@ -148,6 +185,27 @@ void CrashSetPhase(const char* phase) {
     g_phase.store(phase ? phase : "?", std::memory_order_relaxed);
 }
 
+void CrashSetMeta(const char* version, const char* buildTime,
+                  const char* systemText, const char* languageCode) {
+    CopyMeta(g_metaVersion, sizeof(g_metaVersion), version);
+    CopyMeta(g_metaBuild, sizeof(g_metaBuild), buildTime);
+    CopyMeta(g_metaSystem, sizeof(g_metaSystem), systemText);
+    CopyMeta(g_metaLanguage, sizeof(g_metaLanguage), languageCode);
+}
+
+void CrashSetEnabled(bool enabled) {
+    InterlockedExchange(&g_enabled, enabled ? 1 : 0);
+}
+
+std::string CrashDirectoryUtf8() {
+    if (!g_dumpDir[0]) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, g_dumpDir, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, g_dumpDir, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
 } // namespace xjs
 
 #else
@@ -176,8 +234,22 @@ namespace {
 
 std::atomic<const char*> g_phase{"init"};
 volatile sig_atomic_t g_busy = 0;
+volatile sig_atomic_t g_enabled = 1;
 char g_dumpDir[4096] = {};
 bool g_installed = false;
+char g_metaVersion[64] = "?";
+char g_metaBuild[64] = "?";
+char g_metaSystem[256] = "?";
+char g_metaLanguage[64] = "?";
+
+void CopyMeta(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    if (!src) src = "";
+    size_t i = 0;
+    for (; src[i] && i + 1 < cap; ++i)
+        dst[i] = (src[i] == '\r' || src[i] == '\n' || src[i] == '\t') ? ' ' : src[i];
+    dst[i] = 0;
+}
 
 void EnsureDir(const char* path) {
     if (!path || !*path) return;
@@ -247,6 +319,10 @@ void WriteReport(int sig, void* addr) {
     WriteLine(fd, "时间: %04d-%02d-%02d %02d:%02d:%02d\n",
               tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
               tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    WriteLine(fd, "软件版本: %s\n", g_metaVersion);
+    WriteLine(fd, "编译时间: %s\n", g_metaBuild);
+    WriteLine(fd, "系统: %s\n", g_metaSystem);
+    WriteLine(fd, "界面语言: %s\n", g_metaLanguage);
     WriteLine(fd, "阶段: %s\n", phase);
     WriteLine(fd, "信号: %d (%s)\n", sig, SignalName(sig));
     WriteLine(fd, "地址: %p\n", addr);
@@ -261,6 +337,12 @@ void WriteReport(int sig, void* addr) {
 }
 
 void CrashHandler(int sig, siginfo_t* info, void*) {
+    /* 关闭崩溃诊断时只交回系统默认动作，不落盘报告。 */
+    if (!g_enabled) {
+        ::signal(sig, SIG_DFL);
+        ::raise(sig);
+        ::_exit(128 + sig);
+    }
     /* 多个线程同时崩时只让第一个写报告；其余线程直接交回默认处理。 */
     if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQ_REL) != 0) {
         ::signal(sig, SIG_DFL);
@@ -316,6 +398,22 @@ void CrashInstall() {
 
 void CrashSetPhase(const char* phase) {
     g_phase.store(phase ? phase : "?", std::memory_order_relaxed);
+}
+
+void CrashSetMeta(const char* version, const char* buildTime,
+                  const char* systemText, const char* languageCode) {
+    CopyMeta(g_metaVersion, sizeof(g_metaVersion), version);
+    CopyMeta(g_metaBuild, sizeof(g_metaBuild), buildTime);
+    CopyMeta(g_metaSystem, sizeof(g_metaSystem), systemText);
+    CopyMeta(g_metaLanguage, sizeof(g_metaLanguage), languageCode);
+}
+
+void CrashSetEnabled(bool enabled) {
+    __atomic_store_n(&g_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+std::string CrashDirectoryUtf8() {
+    return g_dumpDir[0] ? std::string(g_dumpDir) : std::string();
 }
 
 } // namespace xjs

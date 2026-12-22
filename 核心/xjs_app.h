@@ -35,6 +35,10 @@ namespace xjs {
    applicationVersion；Windows 的 VERSIONINFO 也由同一时刻生成。引擎版本单独保留，
    只作搜索核心版本显示。 */
 QString AppVersionText();
+/* 编译时间（读自身 PE 头 TimeDateStamp，非 PE 回落文件时间）；关于页与崩溃报告共用。 */
+QString AppBuildTimeText();
+/* 运行环境：系统/位数/权限/显示模式；关于页与崩溃报告共用。 */
+QString AppEnvText();
 
 /* 引擎适配：全程序唯一允许出现 xjs_* 引擎 API 的地方（界面对它一无所知）。 */
 class Engine {

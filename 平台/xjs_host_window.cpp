@@ -54,6 +54,7 @@
 
 #include "xjs_category_icons.h"
 #include "xjs_feedback_service.h"
+#include "xjs_crash_service.h"
 #include "xjs_update_service.h"
 #include "xjs_window_token_registry.h"
 #include "xjs_tray_service.h"
@@ -822,6 +823,15 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
     });
     connect(m_feedback, &FeedbackService::failed, this, [this] {
         ShowToast(Tr(QStringLiteral("反馈.提交失败")), true);
+    });
+    m_crash = new CrashReportService(this);
+    connect(m_crash, &CrashReportService::submitted, this, [this](const QString& path) {
+        CrashReportService::MarkHandled(path, QStringLiteral("sent"));
+        ShowToastType(Tr(QStringLiteral("崩溃.已发送")), 3);
+    });
+    connect(m_crash, &CrashReportService::failed, this, [this](const QString& path) {
+        CrashReportService::MarkHandled(path, QStringLiteral("failed"));
+        ShowToast(Tr(QStringLiteral("崩溃.发送失败")), true);
     });
 
     /* 现有版逐字即搜、无节流；状态栏"正在搜索…"有 200ms 防闪（ID_TIMER_SEARCHSTATUS 同义） */
@@ -2763,9 +2773,17 @@ void XjsHostWindow::keyPressEvent(QKeyEvent* ev) {
     if (m_confirm.Active()) {
         const int key = ev->key();
         if (key == Qt::Key_Escape) {
+            const ConfirmAskKind kind = m_ask.Kind();
+            if (kind == ConfirmAskKind::CrashPrompt || kind == ConfirmAskKind::CrashReview)
+                SkipCrashReport(m_ask.CrashPath());
             CloseConfirmAsk();
         } else if (key == Qt::Key_Return || key == Qt::Key_Enter || key == Qt::Key_Space) {
-            if (m_confirm.Focus() == 1 && m_confirm.HasCancel()) CloseConfirmAsk();
+            if (m_confirm.Focus() == 1 && m_confirm.HasCancel()) {
+                const ConfirmAskKind kind = m_ask.Kind();
+                if (kind == ConfirmAskKind::CrashPrompt || kind == ConfirmAskKind::CrashReview)
+                    SkipCrashReport(m_ask.CrashPath());
+                CloseConfirmAsk();
+            }
             else ConfirmAskCommit();
         } else if (key == Qt::Key_Left || key == Qt::Key_Up || key == Qt::Key_Right ||
                    key == Qt::Key_Down || key == Qt::Key_Tab || key == Qt::Key_Backtab) {
@@ -7394,6 +7412,64 @@ void XjsHostWindow::PostFeedback(const QString& sentence, const QString& chain) 
                            EffectiveLanguageCode(m_session.Cfg().language));
 }
 
+void XjsHostWindow::CheckPendingCrashReports() {
+    if (m_crashChecked) return;
+    m_crashChecked = true;
+    const QJsonObject cfg = App::Get().config.ReadAll();
+    if (cfg.contains(QStringLiteral("崩溃诊断")) && !cfg.value(QStringLiteral("崩溃诊断")).toBool())
+        return;
+    const QStringList pending = CrashReportService::PendingReports();
+    if (pending.isEmpty()) return;
+    ShowCrashPrompt(pending.first());
+}
+
+void XjsHostWindow::ShowCrashPrompt(const QString& path) {
+    if (path.isEmpty() || m_confirm.Active() || m_del.Active() || m_alias.Active() || m_modeDlg.Active())
+        return;
+    const QString text = CrashReportService::ReadReport(path);
+    if (text.trimmed().isEmpty()) {
+        /* 空文件/读失败也别每次启动弹一遍 */
+        CrashReportService::MarkHandled(path, QStringLiteral("skipped"));
+        return;
+    }
+    m_ask.Begin(ConfirmAskKind::CrashPrompt);
+    m_ask.SetCrash(path, text);
+    m_confirm.Open(Tr(QStringLiteral("崩溃.提示标题")),
+                   Fmt(Tr(QStringLiteral("崩溃.提示说明")), {QFileInfo(path).fileName()}),
+                   Tr(QStringLiteral("崩溃.查看发送")), Tr(QStringLiteral("崩溃.暂不发送")), true,
+                   XjsConfirmDialog::WideAccentStyle(), XjsBlurBackdrop(CaptureModalBackdrop()));
+    update();
+}
+
+void XjsHostWindow::ShowCrashReview(const QString& path, const QString& text) {
+    if (path.isEmpty() || m_confirm.Active()) return;
+    m_ask.Begin(ConfirmAskKind::CrashReview);
+    m_ask.SetCrash(path, text);
+    const QString shown = CrashReportService::FormatReportForDisplay(text, 1400);
+    m_confirm.Open(Tr(QStringLiteral("崩溃.内容标题")), shown,
+                   Tr(QStringLiteral("崩溃.发送")), Tr(QStringLiteral("崩溃.不发送")), true,
+                   XjsConfirmDialog::WideAccentStyle(), XjsBlurBackdrop(CaptureModalBackdrop()));
+    update();
+}
+
+void XjsHostWindow::SkipCrashReport(const QString& path) {
+    if (!path.isEmpty()) CrashReportService::MarkHandled(path, QStringLiteral("skipped"));
+}
+
+void XjsHostWindow::SendCrashReport(const QString& path) {
+    if (path.isEmpty() || !m_crash) return;
+    if (m_crash->Busy()) {
+        ShowToast(Tr(QStringLiteral("崩溃.正在发送")), false, true);
+        return;
+    }
+    ShowToast(Tr(QStringLiteral("崩溃.发送中")), false);
+    if (!m_crash->Submit(path, AppVersionText(),
+                         EffectiveLanguageCode(m_session.Cfg().language))) {
+        CrashReportService::MarkHandled(path, QStringLiteral("failed"));
+        ShowToast(Tr(QStringLiteral("崩溃.发送失败")), true);
+    }
+}
+
 void XjsHostWindow::CloseConfirmAsk() {
     m_confirm.Close();
     m_ask.Clear();
@@ -7420,7 +7496,12 @@ bool XjsHostWindow::ConfirmAskRelease(const QPointF& pt) {
     if (!m_confirm.Active()) return false;
     const int action = m_confirm.Release(pt);
     if (action == 1) ConfirmAskCommit();
-    else if (action == 2) CloseConfirmAsk();
+    else if (action == 2) {
+        const ConfirmAskKind kind = m_ask.Kind();
+        if (kind == ConfirmAskKind::CrashPrompt || kind == ConfirmAskKind::CrashReview)
+            SkipCrashReport(m_ask.CrashPath());
+        CloseConfirmAsk();
+    }
     else update();
     return true;
 }
@@ -7433,6 +7514,8 @@ void XjsHostWindow::ConfirmAskCommit() {
     const QString askPath = m_ask.Path();
     const QString fbkSentence = m_ask.Sentence();
     const QString fbkChain = m_ask.Chain();
+    const QString crashPath = m_ask.CrashPath();
+    const QString crashText = m_ask.CrashText();
     CloseConfirmAsk();
     if (kind == ConfirmAskKind::OpenMulti) {
         for (int id : ids) OpenFileId(id);
@@ -7447,6 +7530,10 @@ void XjsHostWindow::ConfirmAskCommit() {
         PostFeedback(fbkSentence, fbkChain);
     } else if (kind == ConfirmAskKind::UrlRun) {
         if (!askPath.isEmpty()) OpenUrlRunTarget(askPath);
+    } else if (kind == ConfirmAskKind::CrashPrompt) {
+        ShowCrashReview(crashPath, crashText);
+    } else if (kind == ConfirmAskKind::CrashReview) {
+        SendCrashReport(crashPath);
     }
 }
 
@@ -8148,6 +8235,7 @@ void XjsHostWindow::StartGuideAutoTimer() {
     QTimer::singleShot(800, this, [this] {
         if (App::Get().guideDismissed || !isVisible() || isMinimized()) return;
         if (QApplication::activePopupWidget()) return;   /* 弹窗菜单开着不播（参照 XjsPopupMenuOpen 闸） */
+        if (AskModal()) return;   /* 崩溃确认卡等模态层占着时不叠新手引导 */
         if (m_win.GuideActive()) return;
         GuideStart();
     });
