@@ -20,6 +20,15 @@ using namespace dims;
 /* 列分隔线 = rgba(127,127,127,.14)（现有版 XjsCol(0x7f7f7f, 0.14f)，皮肤无关） */
 QColor ColSep() { return QColor(127, 127, 127, 36); }
 
+/* 溢出时允许压缩的列下限；未列出的列（评分/大小/时间等）不参与压缩 */
+qreal ColumnMinWidth(const ColSpec* col) {
+    const QString f = col->sortField ? QString::fromUtf8(col->sortField) : QString();
+    if (f == QStringLiteral("文件名")) return 160;
+    if (f == QStringLiteral("文件夹")) return 110;
+    if (f == QStringLiteral("别名")) return 96;
+    return col->width;
+}
+
 } // namespace
 
 ColumnGeom ColumnsGeometry(const Layout& L, const ColumnSet& set, bool vscrollVisible,
@@ -41,20 +50,40 @@ ColumnGeom ColumnsGeometry(const Layout& L, const ColumnSet& set, bool vscrollVi
         else fixedSum += w;
     }
     const qreal free = avail - fixedSum;
-    /* 列起点含横向滚动偏移（现有版 XjsGetColumnRects 的 -g_hScroll）；
-       内容宽按可见列的存储宽算，含左右 padding */
-    qreal content = pad * 2;
-    for (int i = 0; i < g.n; ++i) content += qreal(g.cols[i]->width);
-    g.contentWidth = content;
+
+    qreal w[ColumnSet::MAX] = {};
+    qreal total = 0;
+    for (int i = 0; i < g.n; ++i) {
+        const ColSpec* col = g.cols[i];
+        w[i] = col->flex
+                   ? ((free >= flexNeed && frSum > 0) ? free * col->fr / frSum : qreal(col->width))
+                   : qreal(col->width);
+        total += w[i];
+    }
+    /* 溢出：先压"名称/文件夹/别名"三列（各自压到下限，按可让出的余量比例分摊），
+       压完仍放不下才保留横向滚动；否则末列会被窗口右缘裁掉。 */
+    if (total > avail) {
+        qreal slack[ColumnSet::MAX] = {};
+        qreal slackSum = 0;
+        for (int i = 0; i < g.n; ++i) {
+            slack[i] = qMax<qreal>(0, w[i] - ColumnMinWidth(g.cols[i]));
+            slackSum += slack[i];
+        }
+        if (slackSum > 0) {
+            const qreal take = qMin(total - avail, slackSum);
+            for (int i = 0; i < g.n; ++i)
+                if (slack[i] > 0) w[i] -= take * slack[i] / slackSum;
+            total -= take;
+        }
+    }
+    /* 内容宽按实际布局宽（压缩后）算，含左右 padding；列起点含横向滚动偏移 */
+    g.contentWidth = pad * 2 + total;
 
     qreal x = L.list.left() + pad - hscroll;
     for (int i = 0; i < g.n; ++i) {
-        const qreal w = g.cols[i]->flex
-                            ? ((free >= flexNeed && frSum > 0) ? free * g.cols[i]->fr / frSum : qreal(g.cols[i]->width))
-                            : qreal(g.cols[i]->width);
         g.xs[i] = x;
-        g.ws[i] = w;
-        x += w;
+        g.ws[i] = w[i];
+        x += w[i];
     }
     return g;
 }

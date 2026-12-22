@@ -105,7 +105,7 @@ constexpr qreal kSideTop = 16, kSideItemH = 36, kSideGap = 4, kSideIndent = 24;
    本工程原先放成员，设置窗销毁重建会回到展开态。唯一副本放这里，不落配置键。 */
 static bool s_sideTreeOpen = true;
 constexpr qreal kCardRadius = 12, kCardTitleH = 48, kCardPad = 18;
-constexpr qreal kRowPlainH = 50, kRowDescH = 74;
+constexpr qreal kRowPlainH = 50, kRowDescH = 70;
 constexpr qreal kCtrlH = 32, kCtrlR = 8;
 constexpr qreal kSwitchW = 42, kSwitchH = 24;
 constexpr int    kAppearActBase = 380;   /* 出现位置网格：格 action = 380 + 档位值 */
@@ -3284,10 +3284,12 @@ void XjsSettingsWindow::mouseMoveEvent(QMouseEvent* ev) {
         m_armKind = m_armIdx = -1;
         changed = true;
     }
+    /* 光标每次移动都按当前命中重算：失焦/弹层回来后 hover 表可能已被清空（changed=false），
+       只在 changed 里 setCursor 会让手型留在整个窗口上退不回去 */
+    setCursor(hh >= 0 ? (m_hits[hh].kind == 7 ? Qt::IBeamCursor : Qt::PointingHandCursor) : Qt::ArrowCursor);
     if (changed) {
         m_hoverSide = hs;
         m_hoverHit = hh;
-        setCursor(hh >= 0 ? (m_hits[hh].kind == 7 ? Qt::IBeamCursor : Qt::PointingHandCursor) : Qt::ArrowCursor);
         update();
     }
 }
@@ -3371,11 +3373,13 @@ void XjsSettingsWindow::leaveEvent(QEvent*) {
     m_armKind = m_armIdx = -1;
     if (m_tipTimer) { killTimer(m_tipTimer); m_tipTimer = 0; }
     m_tipOn = false;
+    unsetCursor();   /* 指针离窗归还默认光标，回来时由 mouseMoveEvent 按命中重设 */
     update();
 }
 
 void XjsSettingsWindow::hideEvent(QHideEvent* ev) {
     ClearPressPending();
+    unsetCursor();
     /* 设置窗隐藏/关闭时，先关掉自己打开的下拉；否则弹层会挂在隐藏窗上，
        再次打开同一页（尤其长选项列表）时 BuildPage 重建卡片会踩到悬垂弹层。 */
     if (XjsMenu* menu = XjsMenu::Active(); menu && menu->Owner() == this)
@@ -3597,10 +3601,21 @@ qreal XjsSettingsWindow::RowCtrlSpan(const Row& r) const {
     if (r.kind == 3) return 0;
     const QFontMetricsF fm(App::Get().UiFont(12, QFont::Normal));
     qreal span = (r.kind == 0) ? kSwitchW : 0;
-    if (r.kind == 0 && !r.switchLabel.isEmpty())
-        span += fm.horizontalAdvance(r.switchLabel) + 8;
-    if (r.kind == 1) span = qMax<qreal>(fm.horizontalAdvance(r.value) + 24, 56);
-    else if (r.kind == 2 || r.kind == 4) {
+    if (r.kind == 0) {
+        /* 开关左侧状态文字（自定义说明或默认"开/关"）占的宽度 */
+        qreal lw = 0;
+        if (r.switchLabel.isEmpty()) {
+            lw = qMax(fm.horizontalAdvance(Tr(QStringLiteral("通用词.开"))),
+                      fm.horizontalAdvance(Tr(QStringLiteral("通用词.关"))));
+        } else {
+            lw = fm.horizontalAdvance(r.switchLabel);
+        }
+        if (lw > 0) span += lw + 10;
+    }
+    if (r.kind == 1) {
+        const bool arrow = !r.options.isEmpty();
+        span = qMax<qreal>(fm.horizontalAdvance(r.value) + 24 + (arrow ? 16 : 0), 56);
+    } else if (r.kind == 2 || r.kind == 4) {
         span = fm.horizontalAdvance(r.value.isEmpty() ? QStringLiteral("添加") : r.value) + 36;
     }
     if (!r.action2Text.isEmpty())
@@ -5314,7 +5329,18 @@ void XjsSettingsWindow::RuleRender(QPainter& p) {
 
 void XjsSettingsWindow::changeEvent(QEvent* ev) {
     /* 激活状态变化要重画：失焦暗化层只在失活时出现（其余外观与激活无关）。 */
-    if (ev->type() == QEvent::ActivationChange) update();
+    if (ev->type() == QEvent::ActivationChange) {
+        if (!isActiveWindow()) {
+            /* 失活（例如点“打开”拉起浏览器）：悬停态与真实指针已脱节，清掉并归还默认光标，
+               否则回到窗口后手型会残留到下一次命中变化 */
+            m_hoverSide = -1;
+            m_hoverHit = -1;
+            m_hoverTagKind = m_hoverTagIdx = -1;
+            m_hoverTagDel = false;
+            unsetCursor();
+        }
+        update();
+    }
     QWidget::changeEvent(ev);
 }
 
@@ -5406,7 +5432,7 @@ void XjsSettingsWindow::PaintSidebar(QPainter& p, const Skin& s, qreal h, qreal 
 
 void XjsSettingsWindow::PaintContent(QPainter& p, const Skin& s, qreal w, qreal h, qreal sideW,
                                    SettingsPaintTip& tip) {
-    const QFont fTitle = App::Get().UiFont(12, QFont::Normal);
+    const QFont fTitle = App::Get().UiFont(13, QFont::DemiBold);   /* 卡标题高于/亮于行标题，层级不倒置 */
     const QFont fName = App::Get().UiFont(13, QFont::Normal);
     const QFont fDesc = App::Get().UiFont(11, QFont::Normal);
     const QFont fCtrl = App::Get().UiFont(12, QFont::Normal);
@@ -5505,7 +5531,7 @@ qreal XjsSettingsWindow::PaintCards(QPainter& p, const Skin& s, qreal h, qreal c
                 p.drawRoundedRect(cr, kCardRadius, kCardRadius);
             }
             DrawEllText(p, c.title, QRectF(cr.left() + 18, cr.top() + 12, cr.width() - 36, 28),
-                        fTitle, s.textDim);
+                        fTitle, s.text);
             p.fillRect(QRectF(cr.left() + 18, cr.top() + 44, cr.width() - 36, 1), s.border);
         }
         qreal ry = y + kCardTitleH + 8;
@@ -5518,7 +5544,8 @@ qreal XjsSettingsWindow::PaintCards(QPainter& p, const Skin& s, qreal h, qreal c
                      hoverAppearVal, hoverDriveVal, hoverTimeVal, tip);
             ry += rh;
         }
-        y += ch + 16;
+        /* 卡间距 12、末卡底部留 8：默认窗高正好容下"通用"页，不再为十来像素溢出常驻滚动条 */
+        y += ch + ((ci + 1 < m_cards.size()) ? 12.0 : 8.0);
     }
     return y;
 }
@@ -5595,11 +5622,15 @@ void XjsSettingsWindow::PaintRow(QPainter& p, const Skin& s, const QFont& fName,
     if (r.kind == 6) { PaintTagRow(c); return; }
     if (r.kind == 0) {            /* 开关 */
         const QRectF tr(rightMain - kSwitchW, rcy - kSwitchH / 2, kSwitchW, kSwitchH);
-        if (!r.switchLabel.isEmpty()) {
+        /* 开关左侧状态文字：未配自定义说明时画"开/关"，不让状态只靠颜色表达 */
+        const QString label = !r.switchLabel.isEmpty()
+                                  ? r.switchLabel
+                                  : Tr(r.checked ? QStringLiteral("通用词.开") : QStringLiteral("通用词.关"));
+        if (!label.isEmpty()) {
             const QFontMetricsF fm(fDesc);
-            const qreal lw = fm.horizontalAdvance(r.switchLabel);
+            const qreal lw = fm.horizontalAdvance(label);
             const QRectF lr(tr.left() - 10 - lw, rcy - 10, lw, 20);
-            DrawEllText(p, r.switchLabel, lr, fDesc,
+            DrawEllText(p, label, lr, fDesc,
                         r.disabled ? s.textFaint : s.textDim, Qt::AlignRight | Qt::AlignVCenter);
         }
         p.setPen(Qt::NoPen);
@@ -5616,14 +5647,23 @@ void XjsSettingsWindow::PaintRow(QPainter& p, const Skin& s, const QFont& fName,
                       knob / 2, knob / 2);
         hit.rect = tr;
         hit.kind = 0;
-    } else if (r.kind == 1) {     /* 胶囊（点击循环） */
+    } else if (r.kind == 1) {     /* 胶囊（有选项=下拉选择，空选项=点击循环） */
         const QFontMetricsF fm(fCtrl);
-        const qreal tw = qMax(fm.horizontalAdvance(r.value) + 24, qreal(56));
+        const bool arrow = !r.options.isEmpty();
+        const qreal tw = qMax<qreal>(fm.horizontalAdvance(r.value) + 24 + (arrow ? 16 : 0), qreal(56));
         const QRectF tr(rightMain - tw, rcy - kCtrlH / 2, tw, kCtrlH);
         p.setPen(QPen(r.disabled ? s.border : s.border, 1));
         p.setBrush(s.panel2);
         p.drawRoundedRect(tr, kCtrlR, kCtrlR);
-        DrawEllText(p, r.value, tr, fCtrl, r.disabled ? s.textFaint : s.textDim, Qt::AlignHCenter);
+        DrawEllText(p, r.value, tr.adjusted(0, 0, arrow ? -16 : 0, 0), fCtrl,
+                    r.disabled ? s.textFaint : s.text, Qt::AlignHCenter);
+        if (arrow) {
+            /* 下拉箭头（与行内菜单箭头同款）：与"按一下执行"的按钮区分开 */
+            const qreal ax = tr.right() - 12;
+            p.setPen(QPen(r.disabled ? s.textFaint : s.textDim, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(ax - 4, rcy - 2), QPointF(ax, rcy + 2));
+            p.drawLine(QPointF(ax, rcy + 2), QPointF(ax + 4, rcy - 2));
+        }
         hit.rect = tr;
         hit.kind = 1;
     } else if (r.kind == 2) {     /* 按钮 */

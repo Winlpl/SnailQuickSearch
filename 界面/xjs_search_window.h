@@ -304,6 +304,7 @@ public:
     QRectF RowClipRect() const;          /* 行内容裁剪区：扣除可见纵/横滚动条带 */
     int    ScrollbarHover() const { return m_scroll.ScrollbarHover(); }
     void   SetScrollbarHover(int v) { m_scroll.SetScrollbarHover(v); }
+    int    StatusHover() const { return m_statusHover; }   /* 状态栏插件槽悬停下标（-1 = 无） */
     bool   VScrollDragging() const { return m_scroll.VScrollDragging(); }
     bool   HScrollDragging() const { return m_scroll.HScrollDragging(); }
     void   SetScrollbarDragging(bool v, bool h) { m_scroll.SetScrollbarDragging(v, h); }
@@ -686,6 +687,7 @@ AppWindowConfig* m_cfg = nullptr;   /* 宿主注入的每窗显示配置（窗�
     mutable SearchRowCacheState m_rowCache;
     /* 列表指针反馈：悬停行 / 悬停拖尾 / 框选橡皮筋 */
     SearchListFeedbackState m_listFeedback;
+    int m_statusHover = -1;             /* 状态栏右端插件槽悬停下标（-1 = 无） */
     void RecordHoverLeft(int oldRow);   /* 悬停行换走时录拖尾（UpdateHover 变更分支调） */
     /* 搜索状态栏与慢查询进度：文字/错误/搜索中/三计数/防闪标志 */
     SearchStatusState m_searchStatus;

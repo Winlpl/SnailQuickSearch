@@ -7290,7 +7290,7 @@ static PropsItem MakePropsItem(const Engine& eng, int fileId, const QString& pat
     if (it.folder == QLatin1String(".")) it.folder.clear();
 
     const Engine::IndexMeta meta = fileId >= 0 ? eng.IndexMetaOf(fileId) : Engine::IndexMeta();
-    it.rating = meta.rating;
+    it.rating = IsUnratedScore(meta.rating) ? 0 : meta.rating;   /* 32767 = 未评分哨兵，属性窗按未评分显示 */
     it.alias = meta.alias;
     it.size = meta.sizeKnown ? meta.size : 0;
     if (it.exists && !it.isDir && fi.isFile()) it.size = fi.size();

@@ -354,13 +354,14 @@ qreal XjsSearchWindow::ListViewHeight() const {
 }
 
 qreal XjsSearchWindow::ColumnsContentWidth() const {
-    /* 内容宽只和可见列存储宽 + 左右 padding 有关，与纵条让位/当前滚动量无关 */
+    /* 内容宽 = 可见列按可用宽收缩/撑开后的实际布局宽 + 左右 padding，与当前滚动量无关 */
     return ColumnsGeometry(m_L, Columns(), false, PreviewVisible(), 0).contentWidth;
 }
 
 bool XjsSearchWindow::HScrollVisible() const {
+    /* 0.5px 容差：压缩到刚好贴合可用宽时不因浮点误差闪出横条 */
     return m_L.listView && m_L.list.width() > 0 &&
-           ColumnsContentWidth() > m_L.list.width();
+           ColumnsContentWidth() > m_L.list.width() + 0.5;
 }
 
 qreal XjsSearchWindow::MaxHScroll() const {
@@ -763,8 +764,8 @@ bool XjsSearchWindow::ColumnAutoFit(int visIdx) {
 }
 
 bool XjsSearchWindow::SidebarCloseHit(const QPointF& pt) const {
-    if (m_L.side.width() <= 1) return false;
-    return QRectF(m_L.side.right() - 26, m_L.side.top() + 4, 20, 20).contains(pt);
+    /* 渲染帧回写的命中矩形（与 ✕ 绘制同源，不再各处手算偏移） */
+    return m_L.sideClose.width() > 1 && m_L.sideClose.contains(pt);
 }
 
 bool XjsSearchWindow::PluginSidebarItemHit(const QPointF& pt, int* group, int* item) const {
@@ -817,8 +818,9 @@ bool XjsSearchWindow::SidebarThumbPress(const QPointF& pt) {
 
 bool XjsSearchWindow::SidebarThumbMove(const QPointF& pt) {
     if (!m_sidebar.ThumbDragging()) return false;
-    const qreal trackTop = m_L.side.top() + 4;
-    const qreal trackH = m_L.side.bottom() - trackTop;
+    /* 轨道与渲染同源（标题带下缘起），拖动/滚轮换算不各写一套偏移 */
+    const qreal trackTop = m_L.sideThumbTrack.top();
+    const qreal trackH = m_L.sideThumbTrack.height();
     const qreal thumbH = m_L.sideThumb.height();
     const qreal span = trackH - thumbH;
     const qreal mx = SidebarMaxScroll();
@@ -1436,7 +1438,8 @@ void XjsSearchWindow::Paint(Canvas& c) {
                                           ? Tr(QStringLiteral("状态栏.就绪"))
                                           : m_searchStatus.StatusText());
         StatusbarRender(p, m_L, s, status,
-                        selCount, selBytesText, tagHint, tagHintErr, m_searchStatus.ErrText());
+                        selCount, selBytesText, tagHint, tagHintErr, m_searchStatus.ErrText(),
+                        m_statusHover);
     }
 }
 
@@ -1526,6 +1529,7 @@ bool XjsSearchWindow::UpdateHover(const QPointF& pt) {
     const int chartHover = (pvCmd == 13) ? m_aggPreview.Pick() : -1;
     const int hoverRow = RowAtPoint(pt);
     const int sbHover = ScrollbarHoverAt(pt);
+    const int statusBadge = StatusbarPluginIndexAt(m_L, pt);
     const bool emptyScope = EmptyScopeHit(pt);
     int sideGroup = -1, sideItem = -1, sideHead = -1;
     bool sideClose = false, sideCta = false, sideThumb = false;
@@ -1557,6 +1561,7 @@ bool XjsSearchWindow::UpdateHover(const QPointF& pt) {
         (sideResizer != m_sidebar.ResizerHover()) ||
         (previewScrollbar != m_preview.ScrollbarHover()) ||
         (chartHover != m_aggPreview.HoverGroup()) || (sbHover != m_scroll.ScrollbarHover()) ||
+        (statusBadge != m_statusHover) ||
         (filterScrollbar != m_scroll.FilterScrollHover()) ||
         (sideGroup != m_sidebar.HoverGroup()) || (sideItem != m_sidebar.HoverItem()) ||
         (sideHead != m_sidebar.HoverHead()) || (sideClose != m_sidebar.HoverClose()) ||
@@ -1573,6 +1578,7 @@ bool XjsSearchWindow::UpdateHover(const QPointF& pt) {
     m_preview.SetScrollbarHover(previewScrollbar);
     m_scroll.SetFilterScrollHover(filterScrollbar);
     m_aggPreview.SetHoverGroup(chartHover);
+    m_statusHover = statusBadge;
     m_listFeedback.SetHoverRow(hoverRow);
     m_sidebar.SetHover(sideGroup, sideItem, sideHead, sideClose, sideCta, sideThumb);
     m_tags.hoverIndex = tag;
@@ -1593,6 +1599,7 @@ void XjsSearchWindow::ClearHover() {
     m_sidebar.ClearHover();
     m_preview.SetScrollbarHover(false);
     m_aggPreview.SetHoverGroup(-1);
+    m_statusHover = -1;
     m_tags.scrollHover = false;
     if (m_tags.hoverIndex >= 0) {
         m_tags.hoverIndex = -1;

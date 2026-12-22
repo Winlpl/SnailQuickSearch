@@ -36,6 +36,11 @@ constexpr qreal kSideBandH   = 28;
 constexpr qreal kSideHeadH   = 24;
 constexpr qreal kSideItemH   = 30;
 constexpr qreal kSideItemGap = 2;
+/* 侧栏内容左右内边距：高亮带/条目/拖入线同源，且左右对称（右 10 同时避开右缘滚动条 4px 槽） */
+constexpr qreal kSidePadL    = 10;
+constexpr qreal kSidePadR    = 10;
+/* 标题高亮带内左右留白：▾ 左缘与 ✕ 右缘到带子边缘等距（各 2px），✕ 尽量靠右同时保持对称 */
+constexpr qreal kHeadPadX    = 2;
 
 constexpr int kDangerRgb = 0xe0442e;   /* 现有版 XJS_DANGER_RGB（非皮肤变量） */
 constexpr qreal kFilterChipIconSize = 16.0;
@@ -947,18 +952,23 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
                    bool hoverClose, bool hoverCta, bool hoverThumb) {
     const QRectF side = L.side;
     L.sideCta = QRectF();
+    L.sideClose = QRectF();
     L.sideHits.clear();
     L.sideHeads.clear();
     L.sideMaxScroll = 0;
     L.sideThumb = QRectF();
+    L.sideThumbTrack = QRectF();
     if (side.width() <= 1) return;
 
-    constexpr qreal kPad = 6, kClose = 20;
+    constexpr qreal kClose = 20;
+    const qreal bandW = side.width() - kSidePadL - kSidePadR;
     p.fillRect(side, s.panel);
     p.fillRect(QRectF(side.right() - 1, side.top(), 1, side.height()), s.border);
 
-    /* 带头右端 ✕（关掉整条侧栏） */
-    const QRectF close(side.right() - kPad - kClose, side.top() + (kSideBandH - kClose) / 2, kClose, kClose);
+    /* 带头右端 ✕（关掉整条侧栏）：字形右缘距高亮带右缘 kHeadPadX（2px），与左侧 ▾ 的留白对称 */
+    const QRectF close(side.left() + kSidePadL + bandW + 7 - kHeadPadX - kClose,
+                       side.top() + (kSideBandH - kClose) / 2, kClose, kClose);
+    L.sideClose = close;
     const QColor closeColor = hoverClose ? s.textDim : s.textFaint;
     p.setPen(QPen(closeColor, 1.3));
     p.drawLine(QPointF(close.left() + 6, close.top() + 6), QPointF(close.right() - 6, close.bottom() - 6));
@@ -1004,9 +1014,13 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
     contentH += 2;
     L.sideMaxScroll = qMax<qreal>(0, contentH - side.height());
     if (L.sideMaxScroll > 0.5) {
-        const qreal trackH = side.height() - 4;
+        /* 滚动条最高只能顶到标题带下缘（top）：不进入 ✕ 所在行，也不压在标题带上；
+           拖动换算共用这条轨道 */
+        L.sideThumbTrack = QRectF(side.right() - 6, top, 4, qMax<qreal>(0, side.bottom() - top));
+        const qreal trackH = L.sideThumbTrack.height();
         const qreal th = qMax<qreal>(24, trackH * trackH / contentH);
-        const qreal ty = pin + (sideScroll / L.sideMaxScroll) * qMax<qreal>(0, trackH - th);
+        const qreal ty = L.sideThumbTrack.top() +
+                         (sideScroll / L.sideMaxScroll) * qMax<qreal>(0, trackH - th);
         L.sideThumb = QRectF(side.right() - 6, ty, 4, th);
     }
 
@@ -1028,7 +1042,7 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
         if (!grp.title.isEmpty()) {
             const qreal hy = qMax(blockTop, pin);
             if (blockTop + blockH > pin && hy < side.bottom()) {
-                heads.push_back({QRectF(side.left() + 6, hy, side.width() - 16, kSideHeadH), g});
+                heads.push_back({QRectF(side.left() + kSidePadL, hy, bandW, kSideHeadH), g});
             }
             y += kSideHeadH;
         } else if (y < top) {
@@ -1037,7 +1051,7 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
         if (grp.folded) continue;
         for (int i = 0; i < grp.items.size(); ++i) {
             const PluginSidebarItem& it = grp.items[i];
-            const QRectF r(side.left() + 6, y, side.width() - 16, kSideItemH);
+            const QRectF r(side.left() + kSidePadL, y, bandW, kSideItemH);
             y += kSideItemH + kSideItemGap;
             if (r.bottom() < top || r.top() > side.bottom()) continue;   /* 视口外不画也不记行 */
             if (it.selected) {
@@ -1156,19 +1170,20 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
                                      h.rect.width(), h.rect.height() - 2), 6, 6);
         }
         const QString mark = grp.folded ? QStringLiteral("▸") : QStringLiteral("▾");
-        DrawEllText(p, mark, QRectF(h.rect.left(), h.rect.top(), 18, h.rect.height()),
+        /* 折叠箭头字形左缘距高亮带左缘 kHeadPadX（2px），与右侧 ✕ 的留白对称 */
+        DrawEllText(p, mark, QRectF(h.rect.left() + kHeadPadX - 5, h.rect.top(), 18, h.rect.height()),
                     fMark, headHot ? s.text : s.textDim, Qt::AlignHCenter);
-        qreal tr = h.rect.right() - 4;
+        qreal tr = h.rect.right() - kHeadPadX;
         if (h.rect.top() <= pin + 0.5) tr = qMin(tr, close.left() - 4);
+        const qreal titleX = h.rect.left() + kHeadPadX + 12;   /* 箭头字形后留约 6px，与旧版间距一致 */
         DrawEllText(p, grp.title,
-                    QRectF(h.rect.left() + 19, h.rect.top(), tr - h.rect.left() - 19,
-                           h.rect.height()),
+                    QRectF(titleX, h.rect.top(), tr - titleX, h.rect.height()),
                     fHead, headHot ? s.textDim : s.textFaint, Qt::AlignLeft | Qt::AlignVCenter);
         /* “可拖入”跟着标题走（与参照同口径）：放不下就不画，不挤标题主区；
            拖拽已武装时变 accent，告诉用户这一组现在就能收。 */
         if (grp.acceptsDrop) {
             const QString hint = Tr(QStringLiteral("侧栏.可拖入"));
-            const qreal sx = h.rect.left() + 19 + MeasureText(grp.title, 12, QFont::DemiBold) + 6;
+            const qreal sx = titleX + MeasureText(grp.title, 12, QFont::DemiBold) + 6;
             const qreal hw = MeasureText(hint, 11);
             if (sx + hw <= tr)
                 DrawEllText(p, hint, QRectF(sx, h.rect.top(), tr - sx, h.rect.height()),
@@ -1250,15 +1265,15 @@ void SidebarGroupDragRender(QPainter& p, const Layout& L, const Skin& s,
         QColor ac = s.accent;
         ac.setAlphaF(0.85f);
         p.setPen(Qt::NoPen);
-        p.fillRect(QRectF(side.left() + 6, iy - 1, side.width() - 14, 2), ac);
+        p.fillRect(QRectF(side.left() + kSidePadL, iy - 1, side.width() - kSidePadL - kSidePadR, 2), ac);
     }
 
     const PluginSidebarGroup& grp = groups[dragIdx];
     if (grp.title.isEmpty()) return;
     constexpr qreal kGhostH = 24;
     const qreal gh = kGhostH;
-    const qreal gx = side.left() + 6;
-    const qreal gw = side.width() - 16;
+    const qreal gx = side.left() + kSidePadL;
+    const qreal gw = side.width() - kSidePadL - kSidePadR;
     const qreal gy = qBound(side.top() + 2, pt.y() - gh / 2,
                            qMax(side.top() + 2, side.bottom() - gh - 2));
     const QRectF gr(gx, gy, gw, gh);

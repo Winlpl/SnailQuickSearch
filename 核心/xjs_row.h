@@ -11,6 +11,10 @@
 
 namespace xjs {
 
+/* 评分哨兵：引擎对未评分行与驱动器根写 int16 上限 32767，展示层一律当"未评分" */
+inline constexpr int kUnratedScore = 32767;
+inline bool IsUnratedScore(int rating) { return rating == kUnratedScore; }
+
 struct RowInfo {
     int    fileId = -1;
     bool   valid  = false;

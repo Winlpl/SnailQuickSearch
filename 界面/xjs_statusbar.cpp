@@ -64,7 +64,8 @@ void SetStatusBarPluginSource(StatusBarPluginSource* source) {
 
 void StatusbarRender(QPainter& p, const Layout& L, const Skin& s, const QString& statusText,
                      int selCount, const QString& selBytes,
-                     const QString& hint, bool hintErr, const QString& errText) {
+                     const QString& hint, bool hintErr, const QString& errText,
+                     int hoverBadge) {
     p.fillRect(QRectF(0, L.statusbar.top(), L.w, 1), s.border);
     p.fillRect(QRectF(0, L.statusbar.top() + 1, L.w, L.statusbar.height() - 1), s.panel);
 
@@ -109,9 +110,32 @@ void StatusbarRender(QPainter& p, const Layout& L, const Skin& s, const QString&
         DrawEllText(p, hint, hr, fs, hintErr ? s.err : s.textDim);
     }
 
-    /* 右端插件槽（插件清单声明的状态栏项，按顺序横向排布） */
-    for (int i = 0; i < badges.size() && i < badgeRects.size(); ++i)
-        DrawEllText(p, badges[i].text, badgeRects[i], fs, s.textDim);
+    /* 右端插件槽（插件清单声明的状态栏项，按顺序横向排布）：
+       槽间细分隔线；悬停槽画淡底胶囊并提亮文字，让可点入口区别于纯状态文字 */
+    const qreal sbMid = L.statusbar.top() + L.statusbar.height() / 2.0;
+    for (int i = 1; i < badges.size() && i < badgeRects.size(); ++i) {
+        const qreal dx = (badgeRects[i - 1].right() + badgeRects[i].left()) / 2.0;
+        p.fillRect(QRectF(dx, sbMid - 5, 1, 10), s.border);
+    }
+    for (int i = 0; i < badges.size() && i < badgeRects.size(); ++i) {
+        const QRectF r = badgeRects[i];
+        const bool hot = (i == hoverBadge);
+        if (hot) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(s.rowHover);
+            p.drawRoundedRect(r.adjusted(-8, 3, 8, -3), 6, 6);
+        }
+        DrawEllText(p, badges[i].text, r, fs, hot ? s.text : s.textDim);
+    }
+}
+
+int StatusbarPluginIndexAt(const Layout& L, const QPointF& pos) {
+    const QFont fs = App::Get().UiFont(dims::kFontStatus, QFont::Normal);
+    const QVector<PluginBadge> badges = PluginBadges();
+    const QVector<QRectF> rects = BadgeRects(L, fs, nullptr, badges);
+    for (int i = 0; i < rects.size() && i < badges.size(); ++i)
+        if (rects[i].adjusted(-8, 0, 8, 0).contains(pos)) return i;
+    return -1;
 }
 
 QString StatusbarPluginTipAt(const Layout& L, const QPointF& pos) {
@@ -148,7 +172,8 @@ bool StatusbarPluginAt(const Layout& L, const QPointF& pos, QString* pluginId, Q
     const QVector<PluginBadge> badges = PluginBadges();
     const QVector<QRectF> rects = BadgeRects(L, fs, &leftEdge, badges);
     for (int i = 0; i < rects.size() && i < badges.size(); ++i) {
-        if (!rects[i].contains(pos)) continue;
+        /* 命中区与悬停胶囊同宽（±8），看到高亮就能点中 */
+        if (!rects[i].adjusted(-8, 0, 8, 0).contains(pos)) continue;
         if (pluginId) *pluginId = badges[i].pluginId;
         if (cmd) *cmd = badges[i].cmd;
         return true;
