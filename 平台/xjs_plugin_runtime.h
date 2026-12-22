@@ -54,7 +54,11 @@ public:
     const QVector<QSharedPointer<PluginEntry>>& Entries() const { return m_entries; }
     PluginEntry* FindById(const QString& id);
     const PluginEntry* FindById(const QString& id) const;
-    void ClearEntries() { m_entries.clear(); }
+    void AppendEntry(const QSharedPointer<PluginEntry>& e);
+    bool RemoveEntry(const QSharedPointer<PluginEntry>& e);
+    void ClearEntries();
+    /* 供插件工作线程安全持有条目生命周期（ctx->entry 裸指针 → 已加载条目的强引用） */
+    QSharedPointer<PluginEntry> FindLoadedEntry(PluginEntry* e);
 
     /* ---- 启用表路径（plugins.json） ---- */
     const QString& EnabledPath() const { return m_enabledPath; }
@@ -105,6 +109,7 @@ private:
     bool SendPanelEvent(PluginEntry* e, XjsWindowToken window, int type);
 
     QVector<QSharedPointer<PluginEntry>> m_entries;
+    mutable QMutex m_entriesMutex;
     XjsWindowToken m_mainToken = 0;
     IPluginDialogPort* m_dialogPort = nullptr;
     IPluginWindowPort* m_windowPort = nullptr;
@@ -146,7 +151,7 @@ bool ParseSidebarGroups(const QJsonArray& a, const QString& pluginId,
                         const QString& pluginDir = QString());
 
 bool IsUiThread();
-PluginEntry* EntryOfCtx(XjsPluginCtx* ctx);
+QSharedPointer<PluginEntry> EntryOfCtx(XjsPluginCtx* ctx);
 bool PluginHasCap(const PluginEntry& e, const char* cap);
 
 IPluginWindowPort* Port();

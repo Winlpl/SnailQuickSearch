@@ -243,6 +243,7 @@ XjsApiPanelWidget kPanelWidgetApi = {sizeof(XjsApiPanelWidget), &ApiPanelWidgetG
 /* ---------------- app.* 扩展: 保存 / 重建 / 体检 ---------------- */
 
 int HostSaveDatabase(XjsPluginCtx*, char* buf, int cap) {
+    if (!IsUiThread()) return kUiThreadError;
     QJsonObject o;
     Engine& eng = App::Get().engine;
     if (!eng.Ready()) {

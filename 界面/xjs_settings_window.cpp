@@ -56,6 +56,8 @@
 #include "xjs_config.h"
 #include "xjs_dims.h"
 #include "xjs_i18n.h"
+#include "xjs_crash.h"
+#include "xjs_crash_service.h"
 #include "xjs_menu.h"
 #include "xjs_path_rule.h"
 #include "xjs_search_window.h"
@@ -103,7 +105,7 @@ constexpr qreal kSideTop = 16, kSideItemH = 36, kSideGap = 4, kSideIndent = 24;
    本工程原先放成员，设置窗销毁重建会回到展开态。唯一副本放这里，不落配置键。 */
 static bool s_sideTreeOpen = true;
 constexpr qreal kCardRadius = 12, kCardTitleH = 48, kCardPad = 18;
-constexpr qreal kRowPlainH = 50, kRowDescH = 74;
+constexpr qreal kRowPlainH = 50, kRowDescH = 70;
 constexpr qreal kCtrlH = 32, kCtrlR = 8;
 constexpr qreal kSwitchW = 42, kSwitchH = 24;
 constexpr int    kAppearActBase = 380;   /* 出现位置网格：格 action = 380 + 档位值 */
@@ -177,90 +179,13 @@ static QString ExcludePathKey(const QString& path) {
     return QDir::cleanPath(p);
 }
 
-/* 关于页：编译时间读自身 PE 头的 TimeDateStamp（链接时刻，Unix 秒 UTC），
-   不用 __DATE__/__TIME__（增量重编会停在旧日期）。非 PE（Linux ELF）没有该字段，
-   退回落盘时间；两者都只表示“手上这个构建”，报障时先看这一行。 */
-static quint32 AboutReadU32(const QByteArray& b, int off) {
-    if (off < 0 || off + 4 > b.size()) return 0;
-    /* QByteArray::at 回 char（MSVC 默认有符号），先转 quint8 再拼，否则 ≥0x80 的字节会符号扩展 */
-    return quint32(quint8(b.at(off))) | (quint32(quint8(b.at(off + 1))) << 8)
-         | (quint32(quint8(b.at(off + 2))) << 16) | (quint32(quint8(b.at(off + 3))) << 24);
-}
-
-static bool AboutPeTimestamp(const QString& path, quint32* ts) {
-    if (ts) *ts = 0;
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return false;
-    const QByteArray dos = f.read(0x40);
-    if (dos.size() < 0x40 || dos.at(0) != 'M' || dos.at(1) != 'Z') return false;
-    const quint32 peOff = AboutReadU32(dos, 0x3C);
-    if (peOff < 0x40 || !f.seek(qint64(peOff))) return false;
-    const QByteArray nt = f.read(0x18);
-    if (nt.size() < 0x18 || nt.at(0) != 'P' || nt.at(1) != 'E'
-        || nt.at(2) != '\0' || nt.at(3) != '\0') return false;
-    const quint32 stamp = AboutReadU32(nt, 8);   /* IMAGE_FILE_HEADER.TimeDateStamp */
-    if (stamp == 0 || !ts) return false;
-    *ts = stamp;
-    return true;
-}
-
-static QString AboutBuildTimeText() {
-    quint32 stamp = 0;
-    if (AboutPeTimestamp(QCoreApplication::applicationFilePath(), &stamp)) {
-        const QDateTime t = QDateTime::fromSecsSinceEpoch(qint64(stamp), QTimeZone::UTC).toLocalTime();
-        if (t.isValid()) return t.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
-    }
-    const QDateTime t = QFileInfo(QCoreApplication::applicationFilePath()).lastModified();
-    return t.isValid() ? t.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
-                       : Tr(QStringLiteral("设置.关于.未知"));
-}
-
-/* 关于页：本次进程是否真以管理员/root 权限运行（参照 XjsIsRunningAsAdmin）。 */
-static bool AboutRunningAsAdmin() {
-#ifdef Q_OS_WIN
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    TOKEN_ELEVATION elev{};
-    DWORD cb = sizeof(elev);
-    const bool admin = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &cb)
-                    && elev.TokenIsElevated != 0;
-    CloseHandle(token);
-    return admin;
-#else
-    return ::geteuid() == 0;
-#endif
-}
-
-/* 关于页：系统 / 位数 / 权限 / 显示模式；Qt 宿主无旧版兼容档，显示模式固定标准自绘 */
-static QString AboutEnvText() {
-    QString os = QSysInfo::prettyProductName();
-    if (os.isEmpty()) os = QSysInfo::productType();
-    if (os.isEmpty()) os = Tr(QStringLiteral("设置.关于.未知"));
-#ifdef Q_OS_WIN
-    /* 现有版只报大类名 + 构建号，不把 26H2 这类营销名带进设置页 */
-    if (os.startsWith(QStringLiteral("Windows 11"))) os = QStringLiteral("Windows 11");
-    else if (os.startsWith(QStringLiteral("Windows 10"))) os = QStringLiteral("Windows 10");
-    const QStringList kv = QSysInfo::kernelVersion().split(QLatin1Char('.'));
-    if (kv.size() >= 3 && !os.contains(QStringLiteral("Build")))
-        os += QStringLiteral(" (Build ") + kv.at(2) + QLatin1Char(')');
-#endif
-    return os
-         + QStringLiteral(" · ")
-         + (sizeof(void*) == 8 ? Tr(QStringLiteral("设置.关于.64位"))
-                               : Tr(QStringLiteral("设置.关于.32位")))
-         + QStringLiteral(" · ")
-         + (AboutRunningAsAdmin() ? Tr(QStringLiteral("设置.关于.管理员权限"))
-                                  : Tr(QStringLiteral("设置.关于.标准权限")))
-         + QStringLiteral(" · ") + Tr(QStringLiteral("通用词.标准模式"));
-}
-
-/* 关于页“复制版本信息”：报障用，字段顺序与现有版 XjsSetVersionInfoText 同源 */
+/* 关于页：编译时间/运行环境统一走 xjs_app 公共实现（崩溃报告同源）。 */
 static QString AboutVersionInfoText(Engine& eng) {
     return Tr(QStringLiteral("设置.关于.版本信息模板"))
          + eng.Version()
          + Tr(QStringLiteral("设置.关于.换行软件版本")) + AppVersionText()
-         + Tr(QStringLiteral("设置.关于.换行编译时间")) + AboutBuildTimeText()
-         + Tr(QStringLiteral("设置.关于.换行运行环境")) + AboutEnvText()
+         + Tr(QStringLiteral("设置.关于.换行编译时间")) + AppBuildTimeText()
+         + Tr(QStringLiteral("设置.关于.换行运行环境")) + AppEnvText()
          + QStringLiteral("\n界面显示模式: 标准 (Qt 自绘)");
 }
 
@@ -854,6 +779,19 @@ void XjsSettingsWindow::FormAdapter::AddChoice(const QString& title, const QStri
     m_window.AddRow(m_card, std::move(r));
 }
 
+void XjsSettingsWindow::FormAdapter::AddButton(const QString& title, const QString& desc,
+                                               const QString& value, int action, bool disabled) {
+    if (!m_open) BeginCard(QString());
+    Row r;
+    r.kind = 2;
+    r.title = title;
+    r.desc = desc;
+    r.value = value;
+    r.action = action;
+    r.disabled = disabled;
+    m_window.AddRow(m_card, std::move(r));
+}
+
 void XjsSettingsWindow::FormAdapter::EndCard() {
     if (!m_open) return;
     m_window.m_cards.push_back(m_card);
@@ -881,6 +819,13 @@ SettingsPageContext XjsSettingsWindow::PageContext() {
     };
     context.applyDoubleCtrlTarget = [](const QString& name) {
         if (s_settingsSystemPort) s_settingsSystemPort->SetDoubleCtrlTarget(name);
+    };
+    context.applyCrashDiag = [](bool on) { CrashSetEnabled(on); };
+    context.openCrashDir = [] {
+        QString dir = CrashReportService::CrashDirectory();
+        if (dir.isEmpty()) dir = QDir::homePath();
+        QDir().mkpath(dir);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
     };
     context.showNotice = [this](const QString& text, bool err) { ShowNotice(text, err); };
     return context;
@@ -2111,7 +2056,7 @@ void XjsSettingsWindow::LoadState() {
         filterMode = qBound(0, c.filterMode, 2);
         showFilter = filterMode != 0;
         topmost = c.topmost; ctrlStyle = qBound(0, c.ctrlStyle, 3); minimalCtrl = c.minimalCtrl;
-        showPin = c.showPin;
+        showPin = c.showPin; nativeCtxMenu = c.nativeCtxMenu; mouseOpen = c.mouseOpen;
         taskbarIcon = c.taskbarIcon; timeStyle = c.timeStyle; rowHover = c.rowHover;
         searchDragWindow = c.searchDragWindow;
         dimInactive = c.dimInactive;
@@ -3339,10 +3284,12 @@ void XjsSettingsWindow::mouseMoveEvent(QMouseEvent* ev) {
         m_armKind = m_armIdx = -1;
         changed = true;
     }
+    /* 光标每次移动都按当前命中重算：失焦/弹层回来后 hover 表可能已被清空（changed=false），
+       只在 changed 里 setCursor 会让手型留在整个窗口上退不回去 */
+    setCursor(hh >= 0 ? (m_hits[hh].kind == 7 ? Qt::IBeamCursor : Qt::PointingHandCursor) : Qt::ArrowCursor);
     if (changed) {
         m_hoverSide = hs;
         m_hoverHit = hh;
-        setCursor(hh >= 0 ? (m_hits[hh].kind == 7 ? Qt::IBeamCursor : Qt::PointingHandCursor) : Qt::ArrowCursor);
         update();
     }
 }
@@ -3426,11 +3373,13 @@ void XjsSettingsWindow::leaveEvent(QEvent*) {
     m_armKind = m_armIdx = -1;
     if (m_tipTimer) { killTimer(m_tipTimer); m_tipTimer = 0; }
     m_tipOn = false;
+    unsetCursor();   /* 指针离窗归还默认光标，回来时由 mouseMoveEvent 按命中重设 */
     update();
 }
 
 void XjsSettingsWindow::hideEvent(QHideEvent* ev) {
     ClearPressPending();
+    unsetCursor();
     /* 设置窗隐藏/关闭时，先关掉自己打开的下拉；否则弹层会挂在隐藏窗上，
        再次打开同一页（尤其长选项列表）时 BuildPage 重建卡片会踩到悬垂弹层。 */
     if (XjsMenu* menu = XjsMenu::Active(); menu && menu->Owner() == this)
@@ -3652,10 +3601,21 @@ qreal XjsSettingsWindow::RowCtrlSpan(const Row& r) const {
     if (r.kind == 3) return 0;
     const QFontMetricsF fm(App::Get().UiFont(12, QFont::Normal));
     qreal span = (r.kind == 0) ? kSwitchW : 0;
-    if (r.kind == 0 && !r.switchLabel.isEmpty())
-        span += fm.horizontalAdvance(r.switchLabel) + 8;
-    if (r.kind == 1) span = qMax<qreal>(fm.horizontalAdvance(r.value) + 24, 56);
-    else if (r.kind == 2 || r.kind == 4) {
+    if (r.kind == 0) {
+        /* 开关左侧状态文字（自定义说明或默认"开/关"）占的宽度 */
+        qreal lw = 0;
+        if (r.switchLabel.isEmpty()) {
+            lw = qMax(fm.horizontalAdvance(Tr(QStringLiteral("通用词.开"))),
+                      fm.horizontalAdvance(Tr(QStringLiteral("通用词.关"))));
+        } else {
+            lw = fm.horizontalAdvance(r.switchLabel);
+        }
+        if (lw > 0) span += lw + 10;
+    }
+    if (r.kind == 1) {
+        const bool arrow = !r.options.isEmpty();
+        span = qMax<qreal>(fm.horizontalAdvance(r.value) + 24 + (arrow ? 16 : 0), 56);
+    } else if (r.kind == 2 || r.kind == 4) {
         span = fm.horizontalAdvance(r.value.isEmpty() ? QStringLiteral("添加") : r.value) + 36;
     }
     if (!r.action2Text.isEmpty())
@@ -5369,7 +5329,18 @@ void XjsSettingsWindow::RuleRender(QPainter& p) {
 
 void XjsSettingsWindow::changeEvent(QEvent* ev) {
     /* 激活状态变化要重画：失焦暗化层只在失活时出现（其余外观与激活无关）。 */
-    if (ev->type() == QEvent::ActivationChange) update();
+    if (ev->type() == QEvent::ActivationChange) {
+        if (!isActiveWindow()) {
+            /* 失活（例如点“打开”拉起浏览器）：悬停态与真实指针已脱节，清掉并归还默认光标，
+               否则回到窗口后手型会残留到下一次命中变化 */
+            m_hoverSide = -1;
+            m_hoverHit = -1;
+            m_hoverTagKind = m_hoverTagIdx = -1;
+            m_hoverTagDel = false;
+            unsetCursor();
+        }
+        update();
+    }
     QWidget::changeEvent(ev);
 }
 
@@ -5461,7 +5432,7 @@ void XjsSettingsWindow::PaintSidebar(QPainter& p, const Skin& s, qreal h, qreal 
 
 void XjsSettingsWindow::PaintContent(QPainter& p, const Skin& s, qreal w, qreal h, qreal sideW,
                                    SettingsPaintTip& tip) {
-    const QFont fTitle = App::Get().UiFont(12, QFont::Normal);
+    const QFont fTitle = App::Get().UiFont(13, QFont::DemiBold);   /* 卡标题高于/亮于行标题，层级不倒置 */
     const QFont fName = App::Get().UiFont(13, QFont::Normal);
     const QFont fDesc = App::Get().UiFont(11, QFont::Normal);
     const QFont fCtrl = App::Get().UiFont(12, QFont::Normal);
@@ -5560,7 +5531,7 @@ qreal XjsSettingsWindow::PaintCards(QPainter& p, const Skin& s, qreal h, qreal c
                 p.drawRoundedRect(cr, kCardRadius, kCardRadius);
             }
             DrawEllText(p, c.title, QRectF(cr.left() + 18, cr.top() + 12, cr.width() - 36, 28),
-                        fTitle, s.textDim);
+                        fTitle, s.text);
             p.fillRect(QRectF(cr.left() + 18, cr.top() + 44, cr.width() - 36, 1), s.border);
         }
         qreal ry = y + kCardTitleH + 8;
@@ -5573,7 +5544,8 @@ qreal XjsSettingsWindow::PaintCards(QPainter& p, const Skin& s, qreal h, qreal c
                      hoverAppearVal, hoverDriveVal, hoverTimeVal, tip);
             ry += rh;
         }
-        y += ch + 16;
+        /* 卡间距 12、末卡底部留 8：默认窗高正好容下"通用"页，不再为十来像素溢出常驻滚动条 */
+        y += ch + ((ci + 1 < m_cards.size()) ? 12.0 : 8.0);
     }
     return y;
 }
@@ -5650,11 +5622,15 @@ void XjsSettingsWindow::PaintRow(QPainter& p, const Skin& s, const QFont& fName,
     if (r.kind == 6) { PaintTagRow(c); return; }
     if (r.kind == 0) {            /* 开关 */
         const QRectF tr(rightMain - kSwitchW, rcy - kSwitchH / 2, kSwitchW, kSwitchH);
-        if (!r.switchLabel.isEmpty()) {
+        /* 开关左侧状态文字：未配自定义说明时画"开/关"，不让状态只靠颜色表达 */
+        const QString label = !r.switchLabel.isEmpty()
+                                  ? r.switchLabel
+                                  : Tr(r.checked ? QStringLiteral("通用词.开") : QStringLiteral("通用词.关"));
+        if (!label.isEmpty()) {
             const QFontMetricsF fm(fDesc);
-            const qreal lw = fm.horizontalAdvance(r.switchLabel);
+            const qreal lw = fm.horizontalAdvance(label);
             const QRectF lr(tr.left() - 10 - lw, rcy - 10, lw, 20);
-            DrawEllText(p, r.switchLabel, lr, fDesc,
+            DrawEllText(p, label, lr, fDesc,
                         r.disabled ? s.textFaint : s.textDim, Qt::AlignRight | Qt::AlignVCenter);
         }
         p.setPen(Qt::NoPen);
@@ -5671,14 +5647,23 @@ void XjsSettingsWindow::PaintRow(QPainter& p, const Skin& s, const QFont& fName,
                       knob / 2, knob / 2);
         hit.rect = tr;
         hit.kind = 0;
-    } else if (r.kind == 1) {     /* 胶囊（点击循环） */
+    } else if (r.kind == 1) {     /* 胶囊（有选项=下拉选择，空选项=点击循环） */
         const QFontMetricsF fm(fCtrl);
-        const qreal tw = qMax(fm.horizontalAdvance(r.value) + 24, qreal(56));
+        const bool arrow = !r.options.isEmpty();
+        const qreal tw = qMax<qreal>(fm.horizontalAdvance(r.value) + 24 + (arrow ? 16 : 0), qreal(56));
         const QRectF tr(rightMain - tw, rcy - kCtrlH / 2, tw, kCtrlH);
         p.setPen(QPen(r.disabled ? s.border : s.border, 1));
         p.setBrush(s.panel2);
         p.drawRoundedRect(tr, kCtrlR, kCtrlR);
-        DrawEllText(p, r.value, tr, fCtrl, r.disabled ? s.textFaint : s.textDim, Qt::AlignHCenter);
+        DrawEllText(p, r.value, tr.adjusted(0, 0, arrow ? -16 : 0, 0), fCtrl,
+                    r.disabled ? s.textFaint : s.text, Qt::AlignHCenter);
+        if (arrow) {
+            /* 下拉箭头（与行内菜单箭头同款）：与"按一下执行"的按钮区分开 */
+            const qreal ax = tr.right() - 12;
+            p.setPen(QPen(r.disabled ? s.textFaint : s.textDim, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(ax - 4, rcy - 2), QPointF(ax, rcy + 2));
+            p.drawLine(QPointF(ax, rcy + 2), QPointF(ax + 4, rcy - 2));
+        }
         hit.rect = tr;
         hit.kind = 1;
     } else if (r.kind == 2) {     /* 按钮 */
@@ -7344,9 +7329,9 @@ void XjsSettingsWindow::BuildAboutPage() {
         AddRow(c, {3, Tr(QStringLiteral("应用.名称")),
                    Tr(QStringLiteral("设置.关于.搜索核心版本前缀")) + Eng().Version(),
                    QString(), {}, 0, false, false, false, 0, QString(), 0, false, 0});
-        AddRow(c, {3, Tr(QStringLiteral("设置.关于.编译时间")), QString(), AboutBuildTimeText(),
+        AddRow(c, {3, Tr(QStringLiteral("设置.关于.编译时间")), QString(), AppBuildTimeText(),
                    {}, 0, false, false, false, 0, QString(), 0, false, 0});
-        AddRow(c, {3, Tr(QStringLiteral("设置.关于.运行环境")), QString(), AboutEnvText(),
+        AddRow(c, {3, Tr(QStringLiteral("设置.关于.运行环境")), QString(), AppEnvText(),
                    {}, 0, false, false, false, 0, QString(), 0, false, 0});
         AddRow(c, {2, Tr(QStringLiteral("设置.关于.复制版本信息")),
                    Tr(QStringLiteral("设置.关于.复制版本信息.说明")),

@@ -184,6 +184,20 @@ jobs:
         working-directory: host
         run: cmake --build build/windows-x64 --config Release --parallel
 
+      # 崩溃诊断闭环：发版 Release 的 PDB 作为私有 CI 产物归档（90 天），供把线上崩溃栈还原成源码行号。
+      # 只进 Actions 产物，绝不复制到 输出/Windows 或安装包；下载需要仓库权限。
+      - name: 归档崩溃符号（PDB，仅 CI 产物）
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-symbols-${{ github.sha }}
+          path: |
+            build/windows-x64/symbols/Release/*.pdb
+            build/windows-x64/Release/*.pdb
+            build/windows-x64/Release/plugins/**/*.pdb
+            build/windows-x64/plugins/**/Release/*.pdb
+          retention-days: 90
+          if-no-files-found: warn
+
       - name: 运行测试
         working-directory: host
         run: ctest --test-dir build/windows-x64 -C Release -j2 --output-on-failure --timeout 600

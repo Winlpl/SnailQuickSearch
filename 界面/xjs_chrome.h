@@ -146,11 +146,13 @@ void ChromeRenderTitlebar(QPainter& p, const Layout& L, const Skin& s, const Tit
 void StatusbarRender(QPainter& p, const Layout& L, const Skin& s, const QString& statusText,
                      int selCount = 0, const QString& selBytes = QString(),
                      const QString& hint = QString(), bool hintErr = false,
-                     const QString& errText = QString());
+                     const QString& errText = QString(), int hoverBadge = -1);
 
 /* 状态栏右端插件槽：读 plugins\*\manifest.json 的“状态栏”声明（按顺序），
    无插件目录时为空。返回该点命中的提示文本（空 = 未命中）。 */
 QString StatusbarPluginTipAt(const Layout& L, const QPointF& pos);
+/* 该点命中的插件槽下标（-1 = 未命中），悬停胶囊高亮用 */
+int StatusbarPluginIndexAt(const Layout& L, const QPointF& pos);
 /* 状态栏插件槽的几何事实源（绘制/命中/MCP layout 三处共用）：每个可见槽位的
    插件 id、命令 id、文字、提示与矩形（窗口逻辑像素，从右往左排）。 */
 struct StatusSlot {

@@ -35,6 +35,10 @@ namespace xjs {
    applicationVersion；Windows 的 VERSIONINFO 也由同一时刻生成。引擎版本单独保留，
    只作搜索核心版本显示。 */
 QString AppVersionText();
+/* 编译时间（读自身 PE 头 TimeDateStamp，非 PE 回落文件时间）；关于页与崩溃报告共用。 */
+QString AppBuildTimeText();
+/* 运行环境：系统/位数/权限/显示模式；关于页与崩溃报告共用。 */
+QString AppEnvText();
 
 /* 引擎适配：全程序唯一允许出现 xjs_* 引擎 API 的地方（界面对它一无所知）。 */
 class Engine {
@@ -301,6 +305,25 @@ public:
     QStringList SortFieldList() const;
     QString AliasOf(int fileId) const;
     bool    SetAlias(int fileId, const QString& alias);
+
+    /* 属性窗的单文件索引侧细节（大小/修改/创建/访问/属性/评分/别名）。
+       未开启的可选字段保持默认值（*Known=false / 时间为 0），不冒充真值；
+       属性位统一 Windows FILE_ATTRIBUTE_* 位掩码，时间统一 13 位 Unix 毫秒。 */
+    struct IndexMeta {
+        bool      sizeKnown = false;
+        qlonglong size = 0;
+        bool      mtimeKnown = false;
+        qlonglong mtimeMs = 0;
+        bool      ctimeKnown = false;
+        qlonglong ctimeMs = 0;
+        bool      atimeKnown = false;
+        qlonglong atimeMs = 0;
+        bool      attrsKnown = false;
+        quint32   attrs = 0;
+        int       rating = 0;
+        QString   alias;
+    };
+    IndexMeta IndexMetaOf(int fileId) const;
 
     /* Lua 统计结果列（xjs_result_GetLuaKeyArray/GetLuaStats 的宿主出口）：
        HasLuaStats = 本轮脚本建过统计列（清单非空）；SetLuaStatsActive = 行构建是否取组合串
@@ -640,7 +663,9 @@ inline bool CustomModeApplies(const CustomMode& m, const QString& winName) {
     return m.scope != 1 || m.ownerName == winName;
 }
 
-/* 数据目录（可执行同级 data/；设置 / 档案 / 插件状态落这里） */
+/* 可写数据根（可执行目录可写 = 可执行同级；只读安装目录 = 用户数据目录） */
+QString DataRoot();
+/* 数据目录（可写数据根下 data/；设置 / 档案 / 插件状态落这里） */
 QString DataDir();
 /* 索引库路径（可执行同级 xjs_db.dat；直接放软件根目录，便于打包/替换） */
 QString DbPath();

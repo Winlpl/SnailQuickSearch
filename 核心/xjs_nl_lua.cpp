@@ -142,10 +142,14 @@ bool XjsContainTimeLitToMs(const std::wstring& lit, long long* ms) {
 }
 
 bool XjsAttrLetterBit(wchar_t c, long long* bit) {
+    /* db.attr(c) 返回 Win32 原始属性位（引擎 Lua 绑定经 还原文件属性 还原），
+       位值必须与 xunjieso 存储/文件属性压缩.cpp 的原始位一致（不是压缩 16 位） */
     static const struct { wchar_t w; long long b; } T[] = {
-        { L'R', 0x1 }, { L'H', 0x2 }, { L'S', 0x4 }, { L'D', 0x10 }, { L'A', 0x20 },
-        { L'N', 0x80 }, { L'T', 0x100 }, { L'P', 0x200 }, { L'L', 0x400 }, { L'C', 0x800 },
-        { L'O', 0x1000 }, { L'I', 0x2000 }, { L'E', 0x4000 }, { L'\0', 0 }
+        { L'A', 0x00000020 }, { L'S', 0x00000004 }, { L'H', 0x00000002 }, { L'R', 0x00000001 },
+        { L'D', 0x00000010 }, { L'I', 0x00002000 }, { L'O', 0x00001000 }, { L'T', 0x00000100 },
+        { L'P', 0x00000200 }, { L'C', 0x00000800 }, { L'E', 0x00004000 }, { L'V', 0x00008000 },
+        { L'N', 0x00000080 }, { L'U', 0x00000400 }, { L'L', 0x00020000 }, { L'G', 0x00010000 },
+        { L'\0', 0 }
     };
     for (const auto* t = T; t->w; t++) if (towupper(c) == t->w) { *bit = t->b; return true; }
     return false;

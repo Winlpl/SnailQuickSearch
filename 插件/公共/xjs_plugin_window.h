@@ -355,7 +355,18 @@ public:
     /* 插件自绘标题栏的高度（DIP）。窗口已改系统原生标题栏，这段区域不再显示，
        但插件内部布局与命中计算仍按"含标题栏"的整窗坐标走 —— 基类用它在
        绘制/输入两端做同一偏移，插件源码一行不用改。 */
-    void SetChromeHeight(int h) { m_chromeH = qMax(0, h); }
+    void SetChromeHeight(int h) {
+        m_chromeH = qMax(0, h);
+#ifdef _WIN32
+        /* 自绘标题栏插件（m_chromeH==0）：窗口本来就是无系统标题栏的样式，
+           提前按 Qt 的 FramelessWindowHint 建原生窗，让 Qt 的 frame margins 保持 0；
+           否则 Qt 仍按 WS_OVERLAPPEDWINDOW 的标题栏边距解释外框，任何移动/外部
+           WM_WINDOWPOSCHANGED 都会把宽度改掉 12px（拖出屏幕再拖回的黑边根因）。
+           系统投影/1px NC 口径由 showEvent 里向宿主申请的 shadow proc 补。 */
+        if (m_chromeH == 0 && !isVisible() && !(windowFlags() & Qt::FramelessWindowHint))
+            setWindowFlag(Qt::FramelessWindowHint, true);
+#endif
+    }
     int ChromeHeight() const { return m_chromeH; }
 
     QPainter* CurrentPainter() const { return m_painter; }
@@ -416,6 +427,14 @@ private:
     bool m_titleDragging = false;
     QPointF m_titleDragOrigin;
     QPoint m_titleDragWindowPos;
+#ifdef _WIN32
+    /* 原生整窗矩形（物理像素）+ 起拖时 DPR：标题栏拖动按整窗平移，不能走 QWidget::move()。
+       QWidget::move() 会按 Qt 计算的 frame margins 反复修正位置，而插件窗的 1px NC 由宿主
+       native filter 接管，实测整窗外框宽度会被撑大 12~14px（右边生出一条黑边，拖出屏幕再
+       拖回也回不去）。这里直接 SetWindowPos(SWP_NOSIZE) 平移整窗，尺寸永不变。 */
+    RECT m_titleDragNativeRect = {};
+    qreal m_titleDragDpr = 1.0;
+#endif
 };
 
 inline Window*& CurrentWindowRef()
@@ -1113,6 +1132,13 @@ inline void Window::mousePressEvent(QMouseEvent* e)
             m_titleDragging = false;
             m_titleDragOrigin = e->globalPosition();
             m_titleDragWindowPos = pos();
+#ifdef _WIN32
+            m_titleDragNativeRect = {};
+            if (HWND hwnd = reinterpret_cast<HWND>(winId())) ::GetWindowRect(hwnd, &m_titleDragNativeRect);
+            const QWindow* wh = windowHandle();
+            m_titleDragDpr = wh ? wh->devicePixelRatio() : devicePixelRatioF();
+            if (m_titleDragDpr <= 0.0) m_titleDragDpr = 1.0;
+#endif
         } else {
             Qt::Edges edges;
             if (ht == HTLEFT) edges |= Qt::LeftEdge;
@@ -1172,6 +1198,8 @@ inline void Window::mouseReleaseEvent(QMouseEvent* e)
        标题栏或顶边缩放被误判。 */
     if (wasTitleDragging && e->button() == Qt::LeftButton) {
         if (!self) return;
+        /* 拖出屏幕再拖回时强制整窗重画一帧，避免部分暴露区残留旧内容/黑边 */
+        update();
         const QPointF global = e->globalPosition();
         QScreen* scr = QGuiApplication::screenAt(global.toPoint());
         if (!scr) scr = screen();
@@ -1197,6 +1225,17 @@ inline void Window::mouseMoveEvent(QMouseEvent* e)
         }
     }
     if (m_titleDragging) {
+#ifdef _WIN32
+        /* 平移整窗而不是 move()：保持外框与客户区尺寸严格不变（见 m_titleDragNativeRect 注释） */
+        if (HWND hwnd = reinterpret_cast<HWND>(winId())) {
+            const QPointF d = e->globalPosition() - m_titleDragOrigin;
+            const int nx = m_titleDragNativeRect.left + qRound(d.x() * m_titleDragDpr);
+            const int ny = m_titleDragNativeRect.top + qRound(d.y() * m_titleDragDpr);
+            ::SetWindowPos(hwnd, nullptr, nx, ny, 0, 0,
+                           SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            return;
+        }
+#endif
         move(m_titleDragWindowPos + (e->globalPosition() - m_titleDragOrigin).toPoint());
         return;
     }

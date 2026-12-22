@@ -10,6 +10,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -27,6 +28,16 @@ namespace {
 /* 插件退出前把本插件的 modes.add 运行时模式一起收走：会话级条目只活在 customModes，
    先从列表摘掉，再清各窗胶囊并按当前输入重搜，避免插件禁用后留下失效来源（参照
    XjsPluginApiPruneOwners → XjsHostedPurgeMode）。 */
+bool PluginDirWritable(const QString& dir) {
+    const QString probePath = XjsPathJoin(dir, QStringLiteral(".xjs_plug_probe_%1")
+                                                   .arg(QCoreApplication::applicationPid()));
+    QFile probe(probePath);
+    if (!probe.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    probe.close();
+    probe.remove();
+    return true;
+}
+
 void PurgeRuntimeModes(const QString& pluginId) {
     const QString prefix = QStringLiteral("p:%1:").arg(pluginId);
     QVector<QString> ids;
@@ -63,7 +74,13 @@ void PluginHost::Startup(XjsWindowToken mainWindow) {
         QSharedPointer<PluginEntry> e(new PluginEntry);
         e->dir = di.absoluteFilePath();
         e->id = di.fileName();
-        e->dataDir = XjsPathJoin(e->dir, QStringLiteral("data"));
+        if (PluginDirWritable(e->dir)) {
+            e->dataDir = XjsPathJoin(e->dir, QStringLiteral("data"));
+        } else {
+            /* 安装目录只读（如 Program Files）：插件私有数据落到可写数据根，与宿主设置/索引同口径 */
+            e->dataDir = XjsPathJoin(XjsPathJoin(XjsPathJoin(DataDir(), QStringLiteral("plugins")),
+                                                 e->id), QStringLiteral("data"));
+        }
         e->manifest = ReadJsonObject(manifestPath);
         e->name = e->manifest.value(QStringLiteral("名称")).toString(e->id);
         e->version = e->manifest.value(QStringLiteral("版本")).toString();
@@ -126,20 +143,21 @@ void PluginHost::Startup(XjsWindowToken mainWindow) {
         } else {
             e->manifestOk = true;
         }
-        /* 启用表：mcp-service / 空间地图 / SQL 生成器 / 批量重命名 + 默认侧栏的四个分组来源
+        /* 启用表：mcp-service / 空间地图 / SQL 生成器 / 批量重命名 / 磁盘活动 + 默认侧栏的四个分组来源
            （常用位置 / 磁盘卷 / 文件类型 / 快捷条件）默认开，其余默认关；侧栏没展开时这些分组
            不占界面，展开即得默认布局。 */
         bool enabled = (e->id == QLatin1String("mcp-service") ||
                         e->id == QLatin1String("space-map") ||
                         e->id == QLatin1String("sql-generator") ||
                         e->id == QLatin1String("batch-rename") ||
+                        e->id == QLatin1String("disk-activity") ||
                         e->id == QLatin1String("common-places") ||
                         e->id == QLatin1String("volumes") ||
                         e->id == QLatin1String("type-stats") ||
                         e->id == QLatin1String("quick-filters"));
         if (enabledTable.contains(e->id)) enabled = enabledTable.value(e->id).toBool(enabled);
         e->enabled = enabled && e->manifestOk;
-        Runtime().Entries().push_back(e);
+        Runtime().AppendEntry(e);
     }
 
     Runtime().SetStarted(true);
@@ -208,6 +226,7 @@ bool PluginHost::SetEnabled(const QString& id, bool enabled, QString* err) {
             if (target->fnOnDisabled) target->fnOnDisabled(target->ctx);
             if (target->fnShutdown) target->fnShutdown(target->ctx);
             target->loaded = false;
+            target->retained = false;
             if (target->lib) { target->lib->unload(); delete target->lib; target->lib = nullptr; }
             delete target->ctx;
             target->ctx = nullptr;
@@ -379,6 +398,20 @@ bool PluginHost::Uninstall(const QString& id, QString* err) {
         }
     }
 
+    /* 热保留的插件（带原生面板、无 OnDisabled）在卸载时必须真正停机并卸载 DLL：
+       否则目录仍被映射改名失败；条目摘掉后 ctx/lib 也再没人收尾。 */
+    if (target->retained || target->ctx || target->lib) {
+        Runtime().ClosePanelsFor(target.data());
+        if (target->fnOnHostGone && target->ctx) target->fnOnHostGone(target->ctx);
+        if (target->fnShutdown && target->ctx) target->fnShutdown(target->ctx);
+        target->loaded = false;
+        target->retained = false;
+        if (target->lib) { target->lib->unload(); delete target->lib; target->lib = nullptr; }
+        delete target->ctx;
+        target->ctx = nullptr;
+        target->enabled = false;
+    }
+
     /* 同卷改名到 plugins/.trash：DLL 句柄释放后仍可能被其它进程短暂占用，
        直接递归删除会半途失败；待删区不参与扫描（无 manifest 的子目录会被跳过）。 */
     const QString pluginsRoot = XjsPathJoin(QCoreApplication::applicationDirPath(), QStringLiteral("plugins"));
@@ -401,17 +434,9 @@ bool PluginHost::Uninstall(const QString& id, QString* err) {
         return false;
     }
 
-    /* 面板 owner 是 PluginEntry* 裸指针，摘条目之前必须清掉，否则宿主窗下一次
-       面板事件会踩已释放的条目。预览会话只带窗口/文件，不持有条目指针。 */
-    Runtime().ClearPanels();
-
-    QVector<QSharedPointer<PluginEntry>>& entries = Runtime().Entries();
-    for (int i = 0; i < entries.size(); ++i) {
-        if (entries.at(i) == target) {
-            entries.removeAt(i);
-            break;
-        }
-    }
+    /* 只关闭本插件占用的面板；别的插件仍可能在别的窗口接管预览 */
+    Runtime().ClosePanelsFor(target.data());
+    Runtime().RemoveEntry(target);
 
     QJsonObject table = ReadJsonObject(Runtime().EnabledPath()).value(QStringLiteral("启用")).toObject();
     table.remove(id);

@@ -53,6 +53,7 @@
 #include "api_common.h"
 #include "api_gif.h"
 #include "api_mask.h"
+#include "xjs_dataset_api.h"
 
 /* ==================== 通用小口 ==================== */
 static std::string JN(long long v) { return std::to_string(v); }
@@ -308,8 +309,8 @@ static std::string FidBlock(int fid, const std::vector<std::string>& fs, std::ve
 
 /* ==================== 私有结果对象: 检索 (HTTP 线程, 不碰窗口) ==================== */
 static xjs_result* g_res = nullptr;
-static CRITICAL_SECTION g_resCs;
-static bool g_resCsOk = false;
+/* 私有结果对象全局共享，所有创建/查询/读取/销毁都串行在这把递归锁下 */
+static std::recursive_mutex g_resMx;
 
 /* 内容片段与失败原因: 引擎只在命中/失败那一刻把数据推给回调 (不留存), 所以自己攒一张小表。
    回调在 TBB 工作线程被调 → 只拷字节 + 上小锁, 不干别的 (引擎读锁内, 禁止阻塞)。 */
@@ -346,7 +347,7 @@ static int XJS_CALL FailedCb(void*, xjs_engine*, xjs_result*, int, const char* e
 /* 建对象 + 挂回调。结果对象必须在引擎空闲态建: 建库/扫描中建出来的会被永久定成文件名序 (SDK 红线) */
 static bool EnsurePrivateResult(std::string* err)
 {
-    if (!g_resCsOk) { InitializeCriticalSection(&g_resCs); g_resCsOk = true; }
+    std::lock_guard<std::recursive_mutex> lk(g_resMx);
     if (g_res && xjs_result_IsEffective(g_res)) return true;
     if (!g_engine) { if (err) *err = "引擎句柄不可用"; return false; }
     const int st = xjs_db_GetEngineState(g_engine);
@@ -364,6 +365,7 @@ static bool EnsurePrivateResult(std::string* err)
 
 void OpsCleanup()
 {
+    std::lock_guard<std::recursive_mutex> lk(g_resMx);
     if (g_res) {
         if (g_engine) xjs_result_Destroy(g_res);   /* 内部异步删除线程执行 */
         g_res = nullptr;
@@ -407,8 +409,8 @@ static bool RunQuery(const std::string& q, int kt, const std::string& scopeJson,
 {
     err->clear();
     if (q.empty()) { *err = "查询条件为空"; return false; }
+    std::lock_guard<std::recursive_mutex> resLk(g_resMx);
     if (!EnsurePrivateResult(err)) return false;
-    EnterCriticalSection(&g_resCs);
     bool ok = false;
     do {
         /* 排队期间就被撤销了 = 别再发起 (引擎那条查询一跑起来就是几秒到几十秒的白工) */
@@ -444,7 +446,6 @@ static bool RunQuery(const std::string& q, int kt, const std::string& scopeJson,
         if (!failed.empty()) { *err = "搜索失败: " + failed; break; }   /* 正则/SQL 编译失败只报这个事件 */
         ok = true;
     } while (false);
-    LeaveCriticalSection(&g_resCs);
     return ok;
 }
 
@@ -528,6 +529,7 @@ static int OpStats(const Args& a, std::string* out, std::string* err)
 static int OpFields(const Args& a, std::string* out, std::string* err)
 {
     (void)a;
+    std::lock_guard<std::recursive_mutex> lk(g_resMx);
     std::string qe;
     if (!EnsurePrivateResult(&qe)) return Busy(err, qe);
     std::string j = "{\"已开启字段\":" + EngJsonOr(xjs_db_GetEnabledFields(g_engine), "[]") +
@@ -563,7 +565,10 @@ static int OpFile(const Args& a, std::string* out, std::string* err)
     std::string j = "{\"文件\":" + block + ",\"字段未开启\":" + StrArray(off) +
                     ",\"字段不认识\":" + StrArray(unk);
     /* 图标 (PNG, 引擎侧有缓存): 显式要才给, 免得每条目都带几 KB base64 */
-    if (ArgAnyFlag(a, "图标", "icon", false) && EnsurePrivateResult(err)) {
+    if (ArgAnyFlag(a, "图标", "icon", false)) {
+        std::lock_guard<std::recursive_mutex> lk(g_resMx);
+        std::string qe;
+        if (!EnsurePrivateResult(&qe)) return Busy(err, qe);
         int len = 0;
         const void* png = xjs_result_GetFileIco(g_res, fid, -1, 32, &len, nullptr);
         if (png && len > 0)
@@ -591,8 +596,24 @@ static int OpChildren(const Args& a, std::string* out, std::string* err)
     const bool rec = ArgAnyFlag(a, "递归", "recursive", false);
     const LimitPick lim = PickLimit(a);
     const int limit = lim.value;
-    const int offset = (int)ArgAnyNum(a, "偏移", "offset", 0);
-    std::vector<int> buf((size_t)(offset + limit + 1));
+    const long long offsetRaw = ArgAnyNum(a, "偏移", "offset", 0);
+    if (offsetRaw < 0) return Bad(err, "偏移不能为负数");
+    if (offsetRaw > 2147483647LL - limit - 1) return Bad(err, "偏移超出范围");
+    const int offset = (int)offsetRaw;
+    long long childTotal = -1;
+    if (offset > 0) {
+        childTotal = rec ? xjs_db_GetChildrenCount(g_engine, fid, XJS_CHILDREN_TREE_ALL)
+                         : (long long)xjs_db_GetChildrenCount(g_engine, fid, XJS_CHILDREN_DIRECT_FILES)
+                           + xjs_db_GetChildrenCount(g_engine, fid, XJS_CHILDREN_DIRECT_DIRS);
+        if (offset >= childTotal) {
+            return Ok(out, "{\"目录\":" + JStr(EngStr(xjs_db_GetPath(g_engine, fid))) + ",\"递归\":" + JB(rec) +
+                           ",\"取到\":0,\"还有更多\":false,\"字段未开启\":[],\"字段不认识\":[]" +
+                           LimitNote(lim) + ",\"items\":[]}");
+        }
+    }
+    const long long want = (long long)offset + limit + 1;
+    const size_t bufSize = (size_t)(childTotal > 0 && want > childTotal ? childTotal : want);
+    std::vector<int> buf(bufSize);
     const int got = xjs_db_GetChildrenIds(g_engine, fid, rec ? TRUE : FALSE, buf.data(), (int)buf.size());
     const auto fs = FieldList(a, "name,dir,size,mtime,ext");
     std::vector<std::string> off, unk;
@@ -607,7 +628,7 @@ static int OpChildren(const Args& a, std::string* out, std::string* err)
     }
     items += "]";
     return Ok(out, "{\"目录\":" + JStr(EngStr(xjs_db_GetPath(g_engine, fid))) + ",\"递归\":" + JB(rec) +
-                   ",\"取到\":" + JN(n) + ",\"还有更多\":" + JB(got > offset + limit) +
+                   ",\"取到\":" + JN(n) + ",\"还有更多\":" + JB(got > (long long)offset + limit) +
                    ",\"字段未开启\":" + StrArray(off) + ",\"字段不认识\":" + StrArray(unk) + LimitNote(lim) + ",\"items\":" + items + "}");
 }
 
@@ -741,6 +762,8 @@ static int OpSearch(const Args& a, std::string* out, std::string* err)
     /* 分类筛选: 私有结果对象跨请求复用, 分类**每次查询都要显式置** —— 不传 = 复位「全部」。
        旧版只在传了 分类 时才设, 上一次的档会粘到后续所有查询上 (2026-11-09 实测: filter=图片 之后
        不传 filter 的 q=* 也只回图片, 整库统计整体缩到那一类且回包看不出)。 */
+    /* 私有结果对象从设分类→查询→读取结果/表格全程独占，避免并发请求改掉同一对象 */
+    std::lock_guard<std::recursive_mutex> resLk(g_resMx);
     std::string qerr;
     if (!EnsurePrivateResult(&qerr)) return Busy(err, qerr);
     std::string fj = "[\"全部\"]";
@@ -786,7 +809,6 @@ static int OpSearch(const Args& a, std::string* out, std::string* err)
             fj = PathsJson(parts);
         }
     }
-    EnterCriticalSection(&g_resCs);
     /* 分类名逐项校验：引擎 SetSelectedFilter 对未知名字会回落「全部」（宿主人手点分类
        永远不会传错名，这个回落是兼容旧接口用的）。MCP 是机器输入，拼错必须 400，
        否则 分类=火星文件 会静默变成全库查询。 */
@@ -809,7 +831,6 @@ static int OpSearch(const Args& a, std::string* out, std::string* err)
             for (const auto& 名 : 请求名) {
                 if (名 == "全部") continue;
                 if (std::find(可用名.begin(), 可用名.end(), 名) == 可用名.end()) {
-                    LeaveCriticalSection(&g_resCs);
                     std::string 可用;
                     for (const auto& n : 可用名) { if (!可用.empty()) 可用 += "、"; 可用 += n; }
                     return Bad(err, "未知分类: " + 名 + "；可用分类: " + 可用);
@@ -818,7 +839,6 @@ static int OpSearch(const Args& a, std::string* out, std::string* err)
         }
     }
     const BOOL set = xjs_result_SetSelectedFilter(g_res, fj.c_str());
-    LeaveCriticalSection(&g_resCs);
     if (!set) return Bad(err, "分类设不上 (名字不在筛选表里?): " + fj + " 可用清单见 list_fields 的 筛选分类");
 
     if (!RunQuery(q, kt, scope, timeoutMs, wantSnip, &qerr)) return Busy(err, qerr);
@@ -1144,7 +1164,10 @@ static int OpWindowResult(const Args& a, std::string* out, std::string* err)
     const XjsWindowToken tok = WindowTok(a);
     const LimitPick lim = PickLimit(a);
     const int limit = lim.value;
-    const int offset = (int)ArgAnyNum(a, "偏移", "offset", 0);
+    const long long offsetRaw = ArgAnyNum(a, "偏移", "offset", 0);
+    if (offsetRaw < 0) return Bad(err, "偏移不能为负数");
+    if (offsetRaw > 2147483647LL) return Bad(err, "偏移超出范围 (最大 2147483647)");
+    const int offset = (int)offsetRaw;
     const auto fs = FieldList(a, "name,dir,size,mtime,ext");
     const bool wantSnip = ArgAnyFlag(a, "片段", "snippet", false);   /* true = 每行附内容搜索命中片段 (hosted 窗的宿主片段表) */
     std::string body, e;
@@ -1165,7 +1188,8 @@ static int OpWindowResult(const Args& a, std::string* out, std::string* err)
         std::string items = "[";
         int n = 0, skipped = 0;
         std::vector<std::string> off, unk;
-        int endIdx = offset + limit > total ? total : offset + limit;
+        const long long endRaw = (long long)offset + limit;
+        const int endIdx = endRaw > total ? total : (int)endRaw;
         for (int i = offset; i < endIdx; i++) {
             const int fid = xjs_result_GetFileId(r, i);
             if (fid < 0 || !xjs_db_IsFileIdValid(g_engine, fid)) { skipped++; continue; }
@@ -2397,6 +2421,7 @@ static int OpSortView(const Args& a, std::string* out, std::string* err)
     /* 排序列先验再动: url.run 那条路会把未校验的列名写进本窗档案默认排序, 引擎对未知名只是
        不排 —— 回包却宣称成功 (2026-11-09 实测 sort=xxx 回 ok:true)。合法值现问引擎, 不抄死表。 */
     if (!sort.empty()) {
+        std::lock_guard<std::recursive_mutex> lk(g_resMx);
         std::string qe;
         if (!EnsurePrivateResult(&qe)) return Busy(err, qe);
         const std::string sorts = EngJsonOr(xjs_result_GetAllSortFieldArray(g_res), "[]");
@@ -2678,6 +2703,96 @@ static int OpPluginMsg(const Args& a, std::string* out, std::string* err)
     }, UiTimeoutFor(OP_UI | OP_MODAL), out, &e);
     if (!ok) return Busy(err, e);
     return Ok(out, "{\"ok\":true,\"说明\":\"广播不收集回复, 也不达自己\"}");
+}
+
+/* ==================== 插件数据集桥 (dataset/1) ====================
+ * 通用桥: 任何插件只要在 OnPluginMessage 实现 核心/xjs_dataset_api.h 的 dataset/1 协议
+ * (list/query), 就能被 MCP 客户端 / AI 插件通过这两个工具发现与查询, 无需改 mcp-service。
+ * 当前首个提供者: disk-activity (总览/实时榜/关联账本/异常提醒/时间序列共 9 个数据集)。
+ * 只读, 不加 OP_OPS / OP_DANGER 闸门; 底层走宿主 msg.send (UI 线程同步)。 */
+static std::string DsJsonArg(const Args& a, const char* key)
+{
+    return JStr(a.Str(key, ""));
+}
+
+static int DsCallPlugin(const std::string& target, const std::string& payload,
+                        std::string* out, std::string* err)
+{
+    if (!g_fnMsgSend) return Bad(err, "数据集查询需要宿主的 msg.send 插件消息桥, 当前宿主太旧");
+    std::string reply, e;
+    const bool ok = UiPost("dataset/1", [target, payload](std::string* o, std::string* er) -> int {
+        const int code = HostCallOnce([&](char* b, int c) {
+            return g_fnMsgSend(g_ctx, target.c_str(), payload.c_str(), b, c);
+        }, o);
+        if (code < 0) {
+            *er = "插件「" + target + "」没有返回数据集: " + HostErrText(code) +
+                  " (需插件已启用/已加载并实现 dataset/1 接口; 先调 list_plugins 查状态与标识)";
+            return code;
+        }
+        return 0;
+    }, UiTimeoutFor(OP_UI | OP_MODAL), &reply, &e);
+    if (!ok) return Busy(err, e);
+    if (reply.empty()) return Bad(err, "插件「" + target + "」返回空回复 (可能未实现 dataset/1 协议, 或消息被忽略)");
+    picojson::value v;
+    const std::string pe = picojson::parse(v, reply);
+    if (!pe.empty() || !v.is<picojson::object>())
+        return Bad(err, "插件「" + target + "」数据集回复不是合法 JSON 对象: " + (pe.empty() ? reply.substr(0, 160) : pe));
+    const picojson::object& o = v.get<picojson::object>();
+    auto okIt = o.find("ok");
+    if (okIt != o.end() && okIt->second.is<bool>() && !okIt->second.get<bool>()) {
+        std::string code = "error";
+        std::string msg = "插件「" + target + "」数据集请求失败";
+        auto eIt = o.find("error");
+        if (eIt != o.end() && eIt->second.is<picojson::object>()) {
+            const picojson::object& eo = eIt->second.get<picojson::object>();
+            auto cIt = eo.find("code");
+            if (cIt != eo.end() && cIt->second.is<std::string>()) code = cIt->second.get<std::string>();
+            auto mIt = eo.find("message");
+            if (mIt != eo.end() && mIt->second.is<std::string>()) msg = mIt->second.get<std::string>();
+        }
+        *err = msg + " [" + code + "]";
+        return (code == "unknown_dataset" || code == "unknown_plugin") ? 404 : 400;
+    }
+    *out = reply;
+    return 200;
+}
+
+static int OpDatasetList(const Args& a, std::string* out, std::string* err)
+{
+    const std::string target = ArgAnyStr(a, "插件", "plugin", XJS_DATASET_DEFAULT_PLUGIN);
+    if (target.empty()) return Bad(err, "插件 不能为空");
+    const std::string only = ArgAnyStr(a, "数据集", "dataset", "");
+    std::string payload = "{\"api\":" + JStr(XJS_DATASET_API_VERSION) +
+                          ",\"action\":\"list\",\"plugin\":" + JStr(target);
+    if (!only.empty()) payload += ",\"dataset\":" + JStr(only);
+    payload += "}";
+    return DsCallPlugin(target, payload, out, err);
+}
+
+static int OpDatasetQuery(const Args& a, std::string* out, std::string* err)
+{
+    const std::string target = ArgAnyStr(a, "插件", "plugin", XJS_DATASET_DEFAULT_PLUGIN);
+    if (target.empty()) return Bad(err, "插件 不能为空");
+    const std::string ds = ArgAnyStr(a, "数据集", "dataset", "");
+    if (ds.empty()) return Bad(err, "要给 数据集 (如 processes / process_files / file_processes / alerts; 先调 list_datasets 看全部)");
+    std::string p = "{\"api\":" + JStr(XJS_DATASET_API_VERSION) +
+                    ",\"action\":\"query\",\"plugin\":" + JStr(target) + ",\"dataset\":" + JStr(ds);
+    if (a.Has("条数")) p += ",\"limit\":" + JN(a.Num("条数", 0));
+    if (a.Has("偏移")) p += ",\"offset\":" + JN(a.Num("偏移", 0));
+    if (a.Has("范围秒")) p += ",\"range\":" + JN(a.Num("范围秒", 0));
+    if (a.Has("步长")) p += ",\"step\":" + JN(a.Num("步长", 0));
+    if (a.Has("进程号")) p += ",\"pid\":" + JN(a.Num("进程号", 0));
+    if (a.Has("种类")) p += ",\"kind\":" + JN(a.Num("种类", 0));
+    if (a.Has("起始时间")) p += ",\"since\":" + JN(a.Num("起始时间", 0));
+    if (a.Has("结束时间")) p += ",\"until\":" + JN(a.Num("结束时间", 0));
+    if (a.Has("筛选")) p += ",\"filter\":" + DsJsonArg(a, "筛选");
+    if (a.Has("进程")) p += ",\"process\":" + DsJsonArg(a, "进程");
+    if (a.Has("路径")) p += ",\"path\":" + DsJsonArg(a, "路径");
+    if (a.Has("范围")) p += ",\"scope\":" + DsJsonArg(a, "范围");
+    if (a.Has("排序")) p += ",\"sort\":" + DsJsonArg(a, "排序");
+    if (a.Has("方向")) p += ",\"order\":" + DsJsonArg(a, "方向");
+    p += "}";
+    return DsCallPlugin(target, p, out, err);
 }
 
 static int OpModesManage(const Args& a, std::string* out, std::string* err)
@@ -3608,6 +3723,14 @@ const OpDef kOps[] = {
   "点对点同步发给某个插件并拿回它的回复 (宿主中转, 发送方身份不可伪造); 不给 目标 就是广播 (不收回复)。载荷 ≤1MB 的 JSON。",
   R"js({"type":"object","properties":{"目标":{"type":"string","description":"插件标识 (先 list_plugins 查已启用; 文档示例名不代表本机存在)"},"载荷":{"type":"object"}}})js",
   " -H 'X-Action: 1' -d '{\"目标\":\"插件id\",\"载荷\":{\"问\":\"你在哪个窗\"}}'", OP_WRITE | OP_UI | OP_OPS, OpPluginMsg },
+{ "list_datasets", "/datasets", "列出插件数据集", "数据集",
+  "发现某个插件对外提供的数据集与完整 schema (字段/类型/单位/支持筛选/可排序字段/默认与最大条数/时间窗上限/示例), 只读。当前默认插件 disk-activity (磁盘活动) 提供 9 个数据集: overview 总览、processes 进程榜、directories 目录榜、files 文件榜、ledger_files 账本文件汇总、process_files 账本「进程→读写过哪些文件」、file_processes 账本「文件→哪些进程读写过」、alerts 异常行为提醒、timeseries 读写速率时间序列。底层走插件互操作 msg.send 的通用 dataset/1 协议, 其它插件实现同一协议后无需改本工具即可查询。",
+  R"js({"type":"object","properties":{"插件":{"type":"string","description":"插件标识，缺省 disk-activity (磁盘活动)"},"数据集":{"type":"string","description":"可选: 只看某个数据集的 schema (如 processes)"}}})js",
+  " -H 'X-Action: 1' -d '{\"插件\":\"disk-activity\"}'", OP_UI, OpDatasetList },
+{ "query_dataset", "/dataset", "查询插件数据集", "数据集",
+  "对 list_datasets 返回的只读数据集做一次查询, 返回 {ok,plugin,dataset,total,count,offset,limit,truncated,fields,rows,meta}。先调 list_datasets 看目标插件的数据集名称/字段名/单位/可排序字段/支持参数与示例; 未知参数或该数据集不支持的参数会明确报错。常用参数: dataset(必填); limit/offset 分页; range 时间窗秒数 (实时榜默认 60 最大 3600, 时间序列默认 60 最大 86400, 账本省略=全部保留记录); step 时间序列聚合步长秒; since/until Unix 秒历史窗口 (实时榜与账本); filter 路径/名称子串; pid 进程号; process 进程名子串; path 文件完整路径 (file_processes 必填); scope 目录/盘符前缀; kind 异常类型 0..5; sort+order (asc|desc, 字段须在数据集 sorts 内, 否则报错)。数据来自 ETW 实时统计/关联账本/异常快照, 全部有界返回; 账本受 65536 会话/12288 路径上限约束并如实报告在 meta。",
+  R"js({"type":"object","properties":{"插件":{"type":"string","description":"插件标识，缺省 disk-activity"},"数据集":{"type":"string","description":"数据集名称 (先调 list_datasets 获取目标插件的数据集与 schema; 默认 disk-activity 提供 overview/processes/directories/files/ledger_files/process_files/file_processes/alerts/timeseries)"},"条数":{"type":"integer","description":"返回条数上限; 省略用数据集默认值, 超过 max_limit 会被压到上限并在 meta.limit_clamped 标出"},"偏移":{"type":"integer","description":"分页偏移, 缺省 0"},"范围秒":{"type":"integer","description":"统计时间窗秒数; 实时榜默认 60 上限 3600, 时间序列默认 60 上限 86400, 账本省略=全部保留记录"},"起始时间":{"type":"integer","description":"Unix 秒; 与 结束时间 组成历史窗口 (实时榜/账本支持)"},"结束时间":{"type":"integer","description":"Unix 秒; 缺省=当前"},"筛选":{"type":"string","description":"子串筛选: 进程榜匹配进程名/映像路径; 路径类匹配路径; 异常匹配标签/标题/描述/类型码"},"进程":{"type":"string","description":"进程名子串过滤 (processes/process_files/file_processes/alerts)"},"路径":{"type":"string","description":"路径匹配: file_processes 为必填的完整文件路径; 文件/目录/账本数据集为路径子串"},"范围":{"type":"string","description":"目录/盘符前缀过滤, 如 D:\\\\ 或 D:\\\\work"},"进程号":{"type":"integer","description":"精确 PID 过滤"},"种类":{"type":"integer","description":"alerts 类型: 0 句柄泄漏 / 1 读取后删除 / 2 跨目录删除 / 3 跨目录写入过多 / 4 批量改名 / 5 疑似勒索"},"排序":{"type":"string","description":"排序字段, 须属于该数据集 sorts; 支持 rd/wr/total 简写"},"方向":{"type":"string","enum":["asc","desc"],"description":"排序方向; 缺省按字段惯例 (数值降序, 名称/路径升序)"},"步长":{"type":"integer","description":"timeseries 聚合桶秒数; 省略自动选, 过大/过密会自动调整并在 meta 标出"}},"required":["数据集"]})js",
+  " -H 'X-Action: 1' -d '{\"数据集\":\"processes\",\"条数\":10}'", OP_UI, OpDatasetQuery },
 { "modes_manage", "/modes", "搜索模式增删用", "查询与胶囊",
   "add 加一个运行时模式 (会话级, 不写配置文件) | remove 删自己加的 | apply 按模式执行搜索 (= 用户在药丸菜单点了它)。类型只认 wildcard|regex|sql|lua。",
   R"js({"type":"object","properties":{"窗口":{"type":"integer"},"操作":{"type":"string","enum":["add","remove","apply"]},"标识":{"type":"string","description":"remove/apply 吃的模式 id (看 list_modes)"},"名称":{"type":"string"},"类型":{"type":"string"},"模板":{"type":"string","description":"原样执行的查询"},"输入":{"type":"string","description":"apply 时预填的词"}},"required":["操作"]})js",

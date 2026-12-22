@@ -34,11 +34,12 @@ QString DurationText(double seconds) {
     return QStringLiteral("%1:%2").arg(m).arg(s, 2, 10, QLatin1Char('0'));
 }
 
-/* 驱动器占用色：蓝 rgb(59,130,246) → 红 rgb(239,68,68) 逐通道线性（现有版 XjsDriveColor） */
+/* 驱动器占用色：三档语义色（正常=蓝 / ≥80% 琥珀 / ≥90% 红），与列表行同口径 */
 QColor DriveColor(int percent) {
     const int pc = qBound(0, percent, 100);
-    const qreal t = pc / 100.0;
-    return QColor(int(59 + 180 * t), int(130 - 62 * t), int(246 - 178 * t));
+    if (pc >= 90) return QColor(239, 68, 68);
+    if (pc >= 80) return QColor(245, 158, 11);
+    return QColor(96, 165, 250);
 }
 
 /* 面板标题按钮的三种字形（锁 / 宽窄 / ✕；现有版 XjsPanelHeaderBtn） */
@@ -804,7 +805,9 @@ void PreviewPanelView::Render(QPainter& p, const Layout& L, const Skin& s, XjsSe
             nextY += 24;
             InfoRow(p, nextY, Tr(QStringLiteral("列.修改时间")), TimeText(rd.mtime), px, body.right(), s);
             nextY += 24;
-            InfoRow(p, nextY, Tr(QStringLiteral("列.评分")), QString::number(rd.rating), px, body.right(), s);
+            InfoRow(p, nextY, Tr(QStringLiteral("列.评分")),
+                    IsUnratedScore(rd.rating) ? QStringLiteral("-") : QString::number(rd.rating),
+                    px, body.right(), s);
             nextY += 24;
             InfoRow(p, nextY, Tr(QStringLiteral("列.别名")), rd.hasAlias ? rd.alias : QStringLiteral("-"), px, body.right(), s);
             nextY += 24;

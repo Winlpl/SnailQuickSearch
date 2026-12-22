@@ -2,6 +2,7 @@
 #include "xjs_path.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -14,12 +15,16 @@
 #include <QStandardPaths>
 #include <QStringList>
 #include <QStorageInfo>
+#include <QSysInfo>
 #include <QThread>
+#include <QTimeZone>
 #include <QTimer>
 #include <QtDebug>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #include <cstring>
@@ -71,12 +76,12 @@ QString PickDataRoot() {
     return fallback;
 }
 
+} // namespace
+
 QString DataRoot() {
     static const QString root = PickDataRoot();
     return root;
 }
-
-} // namespace
 
 QString DataDir() {
     const QString dir = XjsPathJoin(DataRoot(), QStringLiteral("data"));
@@ -102,6 +107,76 @@ QString Engine::DatabasePath() const { return DbPath(); }
    引擎版本只作“搜索核心版本”显示，不再冒充软件版本。 */
 QString AppVersionText() {
     return QCoreApplication::applicationVersion();
+}
+
+/* 关于页“编译时间”与崩溃报告共用：读自身 PE 头 TimeDateStamp（链接时刻，Unix 秒 UTC），
+   不用 __DATE__/__TIME__（增量重编会停在旧日期）；非 PE 退回落盘时间。 */
+static quint32 AppReadU32(const QByteArray& b, int off) {
+    if (off < 0 || off + 4 > b.size()) return 0;
+    return quint32(quint8(b.at(off))) | (quint32(quint8(b.at(off + 1))) << 8)
+         | (quint32(quint8(b.at(off + 2))) << 16) | (quint32(quint8(b.at(off + 3))) << 24);
+}
+
+static bool AppPeTimestamp(const QString& path, quint32* ts) {
+    if (ts) *ts = 0;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QByteArray dos = f.read(0x40);
+    if (dos.size() < 0x40 || dos.at(0) != 'M' || dos.at(1) != 'Z') return false;
+    const quint32 peOff = AppReadU32(dos, 0x3C);
+    if (peOff < 0x40 || !f.seek(qint64(peOff))) return false;
+    const QByteArray nt = f.read(0x18);
+    if (nt.size() < 0x18 || nt.at(0) != 'P' || nt.at(1) != 'E'
+        || nt.at(2) != '\0' || nt.at(3) != '\0') return false;
+    const quint32 stamp = AppReadU32(nt, 8);
+    if (stamp == 0 || !ts) return false;
+    *ts = stamp;
+    return true;
+}
+
+QString AppBuildTimeText() {
+    quint32 stamp = 0;
+    if (AppPeTimestamp(QCoreApplication::applicationFilePath(), &stamp)) {
+        const QDateTime t = QDateTime::fromSecsSinceEpoch(qint64(stamp), QTimeZone::UTC).toLocalTime();
+        if (t.isValid()) return t.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    }
+    const QDateTime t = QFileInfo(QCoreApplication::applicationFilePath()).lastModified();
+    return t.isValid() ? t.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
+                       : QStringLiteral("?");
+}
+
+static bool AppRunningAsAdmin() {
+#ifdef Q_OS_WIN
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elev{};
+    DWORD cb = sizeof(elev);
+    const bool admin = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &cb)
+                    && elev.TokenIsElevated != 0;
+    CloseHandle(token);
+    return admin;
+#else
+    return ::geteuid() == 0;
+#endif
+}
+
+QString AppEnvText() {
+    QString os = QSysInfo::prettyProductName();
+    if (os.isEmpty()) os = QSysInfo::productType();
+    if (os.isEmpty()) os = QStringLiteral("?");
+#ifdef Q_OS_WIN
+    if (os.startsWith(QStringLiteral("Windows 11"))) os = QStringLiteral("Windows 11");
+    else if (os.startsWith(QStringLiteral("Windows 10"))) os = QStringLiteral("Windows 10");
+    const QStringList kv = QSysInfo::kernelVersion().split(QLatin1Char('.'));
+    if (kv.size() >= 3 && !os.contains(QStringLiteral("Build")))
+        os += QStringLiteral(" (Build ") + kv.at(2) + QLatin1Char(')');
+#endif
+    return os
+         + QStringLiteral(" · ") + QSysInfo::currentCpuArchitecture()
+         + QStringLiteral(" · ") + (sizeof(void*) == 8 ? QStringLiteral("64-bit") : QStringLiteral("32-bit"))
+         + QStringLiteral(" · ")
+         + (AppRunningAsAdmin() ? Tr(QStringLiteral("设置.关于.管理员权限"))
+                                : Tr(QStringLiteral("设置.关于.标准权限")));
 }
 
 bool Engine::Open(QString* err) {
@@ -1416,6 +1491,37 @@ QString Engine::AliasOf(int fileId) const {
     if (!m_e || fileId < 0) return QString();
     const char* a = ::xjs_db_GetAlias(m_e, fileId);
     return a ? QString::fromUtf8(a) : QString();
+}
+
+Engine::IndexMeta Engine::IndexMetaOf(int fileId) const {
+    IndexMeta m;
+    if (!m_e || fileId < 0 || !::xjs_db_IsFileIdValid(m_e, fileId)) return m;
+    if (SizeFieldEnabled()) {
+        const qlonglong v = ::xjs_db_GetFileSize(m_e, fileId);
+        if (v >= 0) { m.sizeKnown = true; m.size = v; }
+    }
+    if (FieldEnabled(QStringLiteral("修改时间"))) {
+        const qlonglong v = ::xjs_db_GetModifyTime(m_e, fileId);
+        if (v > 0) { m.mtimeKnown = true; m.mtimeMs = v; }
+    }
+    if (FieldEnabled(QStringLiteral("创建时间"))) {
+        const qlonglong v = ::xjs_db_GetCreateTime(m_e, fileId);
+        if (v > 0) { m.ctimeKnown = true; m.ctimeMs = v; }
+    }
+    if (FieldEnabled(QStringLiteral("访问时间"))) {
+        const qlonglong v = ::xjs_db_GetAccessTime(m_e, fileId);
+        if (v > 0) { m.atimeKnown = true; m.atimeMs = v; }
+    }
+    if (FieldEnabled(QStringLiteral("文件属性"))) {
+        const int a = ::xjs_db_GetFileAttributes(m_e, fileId);
+        if (a >= 0) { m.attrsKnown = true; m.attrs = quint32(a); }
+    }
+    if (FieldEnabled(QStringLiteral("文件评分"))) m.rating = ::xjs_db_GetRating(m_e, fileId);
+    if (AliasFieldEnabled()) {
+        const char* a = ::xjs_db_GetAlias(m_e, fileId);
+        if (a) m.alias = QString::fromUtf8(a);
+    }
+    return m;
 }
 
 bool Engine::SetAlias(int fileId, const QString& alias) {

@@ -16,6 +16,7 @@ struct GeneralSettingsDraft : SettingsDraft {
     bool singleInstance = true;
     bool urlProtocol = true;
     bool contextMenu = true;
+    bool crashDiag = true;
     QString doubleCtrlTarget;   /* 空 = 禁用 */
 };
 

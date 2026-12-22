@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -36,14 +37,55 @@ int AppWindowConfig::ResolveCtrlStyle(int cfgStyle) {
     }
 }
 
-QString ConfigDirPath() {
+namespace {
+
+bool DirWritable(const QString& dir) {
+    const QString probePath = XjsPathJoin(dir, QStringLiteral(".xjs_cfg_probe_%1")
+                                                   .arg(QCoreApplication::applicationPid()));
+    QFile probe(probePath);
+    if (!probe.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    probe.close();
+    probe.remove();
+    return true;
+}
+
+/* 只读安装目录回退到可写数据根时，把随包 Config 种子（Filter/Alias/词典/收藏）补齐过去；
+   已有文件不覆盖。 */
+void SeedConfigDir(const QString& from, const QString& to) {
+    QDir src(from);
+    QDirIterator it(from, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString s = it.next();
+        const QString dst = XjsPathJoin(to, src.relativeFilePath(s));
+        if (QFileInfo::exists(dst)) continue;
+        QDir().mkpath(QFileInfo(dst).absolutePath());
+        QFile::copy(s, dst);
+    }
+}
+
+QString ResolveConfigDir() {
     QDir d(QCoreApplication::applicationDirPath());
     for (int i = 0; i < 8; ++i) {
         const QString p = d.absoluteFilePath(QStringLiteral("Config/Filter.json"));
-        if (QFileInfo::exists(p)) return QFileInfo(p).absolutePath();
+        if (QFileInfo::exists(p)) {
+            const QString seed = QFileInfo(p).absolutePath();
+            if (DirWritable(seed)) return seed;
+            /* 安装目录只读（如 Program Files）：配置读写落到可写数据根的 Config/ */
+            const QString dst = XjsPathJoin(DataRoot(), QStringLiteral("Config"));
+            QDir().mkpath(dst);
+            SeedConfigDir(seed, dst);
+            return dst;
+        }
         if (!d.cdUp()) break;
     }
     return QString();
+}
+
+} // namespace
+
+QString ConfigDirPath() {
+    static const QString dir = ResolveConfigDir();
+    return dir;
 }
 
 QString ConfigFilePath(const QString& name) {

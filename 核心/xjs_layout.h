@@ -91,10 +91,12 @@ struct Layout {
     QRectF list;
     QRectF side;          /* 插件侧栏（空矩形 = 隐藏） */
     QRectF sideCta;       /* 空态「打开插件商城」按钮（渲染帧回写） */
+    QRectF sideClose;     /* 侧栏带头右上角 ✕（渲染帧回写；距离右缘留出滚动条槽） */
     QVector<SidebarHit> sideHits;       /* 侧栏项命中矩形（渲染帧回写） */
     QVector<SidebarHeadHit> sideHeads;  /* 侧栏分组标题命中矩形（渲染帧回写） */
     qreal sideMaxScroll = 0;            /* 侧栏最大滚动量（渲染帧回写） */
     QRectF sideThumb;                   /* 侧栏右缘滚动条 thumb（零矩形 = 无溢出） */
+    QRectF sideThumbTrack;              /* 侧栏滚动条轨道（标题带下缘起；拖动与渲染同源） */
     QRectF emptyScopeBtn; /* 空态「打开搜索范围设置」按钮（渲染帧回写；零 = 本帧无按钮） */
     QRectF statusbar;
     QRectF vtrack;

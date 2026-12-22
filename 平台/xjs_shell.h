@@ -76,6 +76,12 @@ bool IsExplorerMenuRegistered();
    返回 true = 已弹出并处理完（含用户取消）；false = 创建失败，调用方回退自绘/QMenu。 */
 bool ShowShellContextMenu(void* hwnd, int x, int y, const QStringList& paths);
 
+/* 磁盘文件属性位（属性窗展示用，不依赖索引可选字段）：
+   Windows 直接取 FILE_ATTRIBUTE_*；Linux/macOS 归一为同一套位口径
+   （只读 0x1 / 隐藏 0x2 / 目录 0x10 / 重解析点(符号链接) 0x400）。
+   路径不存在或读不到返回 false，不写 *out。 */
+bool ReadDiskAttributes(const QString& path, quint32* out);
+
 /* 系统“属性”对话框（右键 → 属性 / Alt+Enter）：Windows 走 shell 谓词；macOS 走
    Finder“显示简介”；Linux 无统一接口，返回 false。
    多选重载 = 一个合并属性表（Windows SHMultiFileProperties）；空表/单路径回落单对象。 */

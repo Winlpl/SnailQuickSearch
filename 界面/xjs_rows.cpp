@@ -17,10 +17,13 @@
 
 namespace xjs {
 namespace {
+/* 驱动器占用色：三档语义色（正常=蓝 / ≥80% 琥珀 / ≥90% 红），
+   不再沿蓝→红线性插值出中段的粉紫。 */
 QColor DriveColor(int percent) {
     const int pc = qBound(0, percent, 100);
-    const qreal t = pc / 100.0;
-    return QColor(int(59 + 180 * t), int(130 - 62 * t), int(246 - 178 * t));
+    if (pc >= 90) return QColor(239, 68, 68);
+    if (pc >= 80) return QColor(245, 158, 11);
+    return QColor(96, 165, 250);
 }
 
 /* 剪切待移动行罩灰（参照 XjsFillCutDim：bg1 × 0.55 圆角层，压在行内容之上） */
@@ -211,7 +214,7 @@ void DrawTimeBadge(QPainter& p, const Skin& s, const QString& text, const QRectF
         if (ageDays < 0) ageDays = 90;
     }
     qreal alpha = 1.0 - qreal(ageDays) / 90.0;
-    if (alpha < 0.12) alpha = 0.12;
+    if (alpha < 0.4) alpha = 0.4;   /* 下限 0.4：旧文件"9个月/1年"仍要读得清 */
     if (alpha > 1) alpha = 1;
     QColor badge = s.timeBadge;
     badge.setAlphaF(badge.alphaF() * alpha);
@@ -236,7 +239,8 @@ QString ColumnTextForInternal(const ColSpec& col, const RowInfo& rd, Engine& eng
     if (f == QStringLiteral("统计结果")) return rd.luaStats.isEmpty() ? QStringLiteral("-") : rd.luaStats;
     if (f == QStringLiteral("别名")) return rd.hasAlias ? rd.alias : QStringLiteral("-");
     if (f == QStringLiteral("文件夹")) return rd.folder;
-    if (f == QStringLiteral("文件评分")) return QString::number(rd.rating);
+    if (f == QStringLiteral("文件评分"))
+        return IsUnratedScore(rd.rating) ? QStringLiteral("-") : QString::number(rd.rating);
     if (f == QStringLiteral("文件大小")) {
         if (rd.isDrive)
             return Fmt(Tr(QStringLiteral("列表.已用百分比")), {QString::number(rd.drivePercent)});
@@ -356,8 +360,12 @@ void DrawRow(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g, c
             DrawHlText(p, rd.folder, w.Eng().MatchKeywords(rd.fileId).folder, cr,
                        App::Get().UiFont(dense ? kFontDim : kFontTiny, QFont::Normal), s.textFaint, s.hl);
         } else if (key == QStringLiteral("列.评分")) {
-            DrawEllText(p, QString::number(rd.rating), cr,
-                        App::Get().UiFont(kFontRow, QFont::Normal), s.textDim);
+            if (IsUnratedScore(rd.rating))
+                DrawEllText(p, QStringLiteral("-"), cr,
+                            App::Get().UiFont(kFontRow, QFont::Normal), s.textFaint);
+            else
+                DrawEllText(p, QString::number(rd.rating), cr,
+                            App::Get().UiFont(kFontRow, QFont::Normal), s.textDim);
         } else if (key == QStringLiteral("列.大小")) {
             if (rd.isDrive) {
                 const QString pct = Fmt(Tr(QStringLiteral("列表.已用百分比")), {QString::number(rd.drivePercent)});

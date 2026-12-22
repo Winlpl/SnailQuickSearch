@@ -158,6 +158,8 @@ private:
                        bool checked, bool disabled = false) override;
         void AddChoice(const QString& title, const QString& desc, const QString& value,
                        const QStringList& options, int action, bool disabled = false) override;
+        void AddButton(const QString& title, const QString& desc, const QString& value,
+                       int action, bool disabled = false) override;
         void EndCard() override;
 
     private:

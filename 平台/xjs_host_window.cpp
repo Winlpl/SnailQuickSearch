@@ -54,6 +54,7 @@
 
 #include "xjs_category_icons.h"
 #include "xjs_feedback_service.h"
+#include "xjs_crash_service.h"
 #include "xjs_update_service.h"
 #include "xjs_window_token_registry.h"
 #include "xjs_tray_service.h"
@@ -790,7 +791,15 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
     {
         const int profileIndex = App::Get().profiles.IndexOfId(m_session.ProfileId());
         const QRect rc = ProfileWindowService::FitProfileRect(App::Get().profiles.Items()[profileIndex].rect);
-        if (!rc.isNull()) setGeometry(rc);
+        if (!rc.isNull()) {
+            setGeometry(rc);
+        } else if (QScreen* scr = QGuiApplication::primaryScreen()) {
+            /* 首次运行无档案矩形：主屏工作区居中（否则按系统默认落点贴在左上角级联） */
+            const QRect a = scr->availableGeometry();
+            const QSize sz = size().boundedTo(a.size());
+            resize(sz);
+            move(a.x() + (a.width() - sz.width()) / 2, a.y() + (a.height() - sz.height()) / 2);
+        }
     }
     setWindowTitle(m_win.Title());
     setWindowIcon(QApplication::windowIcon());
@@ -822,6 +831,15 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
     });
     connect(m_feedback, &FeedbackService::failed, this, [this] {
         ShowToast(Tr(QStringLiteral("反馈.提交失败")), true);
+    });
+    m_crash = new CrashReportService(this);
+    connect(m_crash, &CrashReportService::submitted, this, [this](const QString& path) {
+        CrashReportService::MarkHandled(path, QStringLiteral("sent"));
+        ShowToastType(Tr(QStringLiteral("崩溃.已发送")), 3);
+    });
+    connect(m_crash, &CrashReportService::failed, this, [this](const QString& path) {
+        CrashReportService::MarkHandled(path, QStringLiteral("failed"));
+        ShowToast(Tr(QStringLiteral("崩溃.发送失败")), true);
     });
 
     /* 现有版逐字即搜、无节流；状态栏"正在搜索…"有 200ms 防闪（ID_TIMER_SEARCHSTATUS 同义） */
@@ -2749,6 +2767,11 @@ void XjsHostWindow::keyPressEvent(QKeyEvent* ev) {
         return;
     }
     /* 模态层先于插件面板焦点块：卡片/灯箱打开期间键盘不再漏进面板 */
+    if (m_props.Active()) {
+        PropertiesKey(ev);
+        ev->accept();
+        return;
+    }
     if (m_modeDlg.Active()) {
         ModeDlgKey(ev);   /* 模态卡自己的输入/光标/快捷键；补一次重绘让键入立即上屏 */
         update();
@@ -2763,9 +2786,17 @@ void XjsHostWindow::keyPressEvent(QKeyEvent* ev) {
     if (m_confirm.Active()) {
         const int key = ev->key();
         if (key == Qt::Key_Escape) {
+            const ConfirmAskKind kind = m_ask.Kind();
+            if (kind == ConfirmAskKind::CrashPrompt || kind == ConfirmAskKind::CrashReview)
+                SkipCrashReport(m_ask.CrashPath());
             CloseConfirmAsk();
         } else if (key == Qt::Key_Return || key == Qt::Key_Enter || key == Qt::Key_Space) {
-            if (m_confirm.Focus() == 1 && m_confirm.HasCancel()) CloseConfirmAsk();
+            if (m_confirm.Focus() == 1 && m_confirm.HasCancel()) {
+                const ConfirmAskKind kind = m_ask.Kind();
+                if (kind == ConfirmAskKind::CrashPrompt || kind == ConfirmAskKind::CrashReview)
+                    SkipCrashReport(m_ask.CrashPath());
+                CloseConfirmAsk();
+            }
             else ConfirmAskCommit();
         } else if (key == Qt::Key_Left || key == Qt::Key_Up || key == Qt::Key_Right ||
                    key == Qt::Key_Down || key == Qt::Key_Tab || key == Qt::Key_Backtab) {
@@ -4874,6 +4905,11 @@ void XjsHostWindow::ApplyCursorFor(Zone z) {
 }
 
 void XjsHostWindow::ApplyHoverCursorAt(const QPointF& posDip) {
+    /* 属性窗模态：按钮/路径条/滚动条 = 手型，其余箭头 */
+    if (m_props.Active()) {
+        setCursor(m_props.HandAt(posDip) ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        return;
+    }
     /* 模式对话框模态：字段 = I-beam，段/按钮 = 手型，其余箭头 */
     if (m_modeDlg.Active()) {
         if (ModeDlgFieldAt(posDip) >= 0) {
@@ -5176,6 +5212,11 @@ void XjsHostWindow::mousePressEvent(QMouseEvent* ev) {
     if (m_win.GuideActive()) {
         if (ev->button() == Qt::LeftButton) m_win.GuideMousePress(ContentPos(ev->position()));
         update();            /* 按下态要即时可见 */
+        ev->accept();
+        return;
+    }
+    if (m_props.Active()) {
+        if (ev->button() == Qt::LeftButton) PropertiesPress(ContentPos(ev->position()));
         ev->accept();
         return;
     }
@@ -5675,6 +5716,13 @@ void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
         return;
     }
     /* 模态层/灯箱输入优先于插件面板与宿主其余控件（覆盖子控件把移动事件转回这里） */
+    if (m_props.Active()) {
+        const QPointF pt = ContentPos(ev->position());
+        if (PropertiesMove(pt)) update();
+        setCursor(m_props.HandAt(pt) ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        ev->accept();
+        return;
+    }
     if (m_modeDlg.Active()) {
         const QPointF pt = ContentPos(ev->position());
         ModeDlgMove(pt);
@@ -6052,6 +6100,11 @@ void XjsHostWindow::mouseReleaseEvent(QMouseEvent* ev) {
         return;
     }
     /* 模态层/灯箱松开优先于插件面板与宿主其余控件（覆盖子控件把松开事件转回这里） */
+    if (m_props.Active()) {
+        if (ev->button() == Qt::LeftButton) PropertiesRelease(ContentPos(ev->position()));
+        ev->accept();
+        return;
+    }
     if (m_modeDlg.Active()) {
         if (ev->button() == Qt::LeftButton) ModeDlgRelease(ContentPos(ev->position()));
         ev->accept();
@@ -6538,6 +6591,11 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
         return a != 0 ? a : e->pixelDelta().y();
     };
     /* 模态层/灯箱滚轮优先于插件面板（覆盖子控件把滚轮事件转回这里） */
+    if (m_props.Active()) {
+        if (PropertiesWheel(ContentPos(ev->position()), wheelY(ev))) update();
+        ev->accept();
+        return;
+    }
     if (m_modeDlg.Active()) {
         /* 模板多行字段：滚轮滚内容（纵向 3 行/格，Shift 横向）；单行字段/其余区域吞掉 */
         const QPointF pt = ContentPos(ev->position());
@@ -6879,6 +6937,7 @@ void XjsHostWindow::ClearHostHover() {
     m_win.ClearHover();
     StopPreviewScrollbarTrack();
     if (m_modeDlg.Active()) m_modeDlg.ClearSbHover();
+    if (m_props.Active()) m_props.ClearHover();
     update();
 }
 
@@ -6985,7 +7044,7 @@ void XjsHostWindow::changeEvent(QEvent* ev) {
             if (QInputMethod* im = QGuiApplication::inputMethod()) im->update(Qt::ImQueryAll);
             update();
         }
-        m_win.SetCaretActive(active && !m_alias.Active() && !m_modeDlg.Active());
+        m_win.SetCaretActive(active && !m_alias.Active() && !m_modeDlg.Active() && !m_props.Active());
         m_win.SetTitlebarActive(active);
         SyncCaretBlink();
         /* D-452：后台期同步刷新被放宽（见 SyncPollTick），切回前台补一次收口，列表立刻是新的 */
@@ -7208,108 +7267,55 @@ void XjsHostWindow::AskDeleteSelected(bool permanentDefault) {
     update();
 }
 
-/* 属性卡：Linux 没有系统属性页，Windows/macOS 原生面板失败时也走这里。
-   只读 QFileInfo，不读文件内容、不阻塞元数据之外的操作。 */
-static QString PropsSizeText(qint64 bytes, bool zh) {
-    if (bytes < 1024)
-        return zh ? QStringLiteral("%1 字节").arg(bytes)
-                  : QStringLiteral("%1 bytes").arg(bytes);
-    static const char* const kUnits[] = { "KB", "MB", "GB", "TB" };
-    double v = double(bytes);
-    int u = 0;
-    while (v >= 1024.0 && u < 3) {
-        v /= 1024.0;
-        ++u;
+/* 属性窗单项快照（索引侧 + 磁盘侧合并）：磁盘值优先（实时），磁盘不可读时回退索引值。
+   多选封顶：超过 kPropsMaxItems 只抓前 N 项明细，总项数仍如实记在 totalCount。 */
+static constexpr int kPropsMaxItems = 1000;
+
+static PropsItem MakePropsItem(const Engine& eng, int fileId, const QString& path) {
+    PropsItem it;
+    it.fileId = fileId;
+    it.path = path;
+    const QFileInfo fi(path);
+    it.exists = fi.exists();
+    it.isDrive = (fileId >= 0 && eng.IsDriveId(fileId));
+    it.isDir = (fileId >= 0 && eng.IsDirId(fileId));
+    if (it.exists) it.isDir = fi.isDir();
+    it.isSymLink = fi.isSymLink();
+    QString name = fi.fileName();
+    if (name.isEmpty() && fileId >= 0) name = eng.NameOf(fileId);
+    if (name.isEmpty()) name = path;
+    it.name = name;
+    it.folder = fi.path();
+    if (it.folder.isEmpty() && !it.isDrive) it.folder = QFileInfo(path).absolutePath();
+    if (it.folder == QLatin1String(".")) it.folder.clear();
+
+    const Engine::IndexMeta meta = fileId >= 0 ? eng.IndexMetaOf(fileId) : Engine::IndexMeta();
+    it.rating = IsUnratedScore(meta.rating) ? 0 : meta.rating;   /* 32767 = 未评分哨兵，属性窗按未评分显示 */
+    it.alias = meta.alias;
+    it.size = meta.sizeKnown ? meta.size : 0;
+    if (it.exists && !it.isDir && fi.isFile()) it.size = fi.size();
+    if (meta.mtimeKnown) { it.hasMtime = true; it.mtimeMs = meta.mtimeMs; }
+    if (meta.ctimeKnown) { it.hasCtime = true; it.ctimeMs = meta.ctimeMs; }
+    if (meta.atimeKnown) { it.hasAtime = true; it.atimeMs = meta.atimeMs; }
+    if (it.exists) {
+        const QDateTime mt = fi.lastModified();
+        const QDateTime ct = fi.birthTime();
+        const QDateTime at = fi.lastRead();
+        if (mt.isValid()) { it.hasMtime = true; it.mtimeMs = mt.toMSecsSinceEpoch(); }
+        if (ct.isValid()) { it.hasCtime = true; it.ctimeMs = ct.toMSecsSinceEpoch(); }
+        if (at.isValid()) { it.hasAtime = true; it.atimeMs = at.toMSecsSinceEpoch(); }
     }
-    return QStringLiteral("%1 %2").arg(QString::number(v, 'f', 1), QString::fromLatin1(kUnits[u]));
-}
-
-static QString PropsPermissionText(QFileDevice::Permissions p) {
-    QString s;
-    auto bit = [&p, &s](QFileDevice::Permission q, QChar c) { s += (p & q) ? c : QLatin1Char('-'); };
-    bit(QFileDevice::ReadOwner, QLatin1Char('r'));
-    bit(QFileDevice::WriteOwner, QLatin1Char('w'));
-    bit(QFileDevice::ExeOwner, QLatin1Char('x'));
-    bit(QFileDevice::ReadGroup, QLatin1Char('r'));
-    bit(QFileDevice::WriteGroup, QLatin1Char('w'));
-    bit(QFileDevice::ExeGroup, QLatin1Char('x'));
-    bit(QFileDevice::ReadOther, QLatin1Char('r'));
-    bit(QFileDevice::WriteOther, QLatin1Char('w'));
-    bit(QFileDevice::ExeOther, QLatin1Char('x'));
-    return s;
-}
-
-static QString PropsLabel(const QString& key, const QString& zhText,
-                          const QString& enText, bool zh) {
-    if (!key.isEmpty()) {
-        const QString t = Tr(key);
-        if (!t.isEmpty() && t != key) return t;
+    quint32 diskAttrs = 0;
+    if (xjs::ReadDiskAttributes(path, &diskAttrs)) {
+        it.attrsKnown = true;
+        it.attrs = diskAttrs;
+        if (it.isDir) it.attrs |= 0x10u;
+    } else if (meta.attrsKnown) {
+        it.attrsKnown = true;
+        it.attrs = meta.attrs;
+        if (it.isDir) it.attrs |= 0x10u;
     }
-    return zh ? zhText : enText;
-}
-
-static QString PropsTypeText(const QFileInfo& fi, bool zh) {
-    if (fi.isSymLink()) return zh ? QStringLiteral("符号链接") : QStringLiteral("Symbolic link");
-    if (fi.isDir()) return PropsLabel(QStringLiteral("列.文件夹"), QStringLiteral("文件夹"),
-                                      QStringLiteral("Folder"), zh);
-    const QString suffix = fi.suffix();
-    if (suffix.isEmpty()) return zh ? QStringLiteral("文件") : QStringLiteral("File");
-    return zh ? QStringLiteral("%1 文件").arg(suffix.toUpper())
-              : QStringLiteral("%1 file").arg(suffix.toUpper());
-}
-
-static QString BuildPropertiesText(const QStringList& paths, bool zh) {
-    if (paths.isEmpty()) return QString();
-    const QFileInfo fi(paths.first());
-    const auto line = [](const QString& label, const QString& value) {
-        return label + QStringLiteral(": ") + value;
-    };
-    const QString nameLabel = PropsLabel(QStringLiteral("列.名称"), QStringLiteral("名称"),
-                                         QStringLiteral("Name"), zh);
-    const QString pathLabel = PropsLabel(QStringLiteral("搜索框.维度路径"), QStringLiteral("路径"),
-                                         QStringLiteral("Path"), zh);
-    const QString typeLabel = PropsLabel(QStringLiteral("模式对话框.类型"), QStringLiteral("类型"),
-                                         QStringLiteral("Type"), zh);
-    const QString sizeLabel = PropsLabel(QStringLiteral("列.大小"), QStringLiteral("大小"),
-                                         QStringLiteral("Size"), zh);
-    const QString modifiedLabel = PropsLabel(QStringLiteral("列.修改时间"), QStringLiteral("修改时间"),
-                                             QStringLiteral("Modified"), zh);
-    const QString createdLabel = PropsLabel(QStringLiteral("列.创建时间"), QStringLiteral("创建时间"),
-                                            QStringLiteral("Created"), zh);
-    const QString accessedLabel = PropsLabel(QStringLiteral("列.访问时间"), QStringLiteral("访问时间"),
-                                             QStringLiteral("Accessed"), zh);
-    const QString permissionsLabel = PropsLabel(QString(), QStringLiteral("权限"),
-                                                QStringLiteral("Permissions"), zh);
-    const QString ownerLabel = PropsLabel(QString(), QStringLiteral("所有者"),
-                                          QStringLiteral("Owner"), zh);
-    const QString groupLabel = PropsLabel(QString(), QStringLiteral("用户组"),
-                                          QStringLiteral("Group"), zh);
-    const QString statusLabel = PropsLabel(QString(), QStringLiteral("状态"),
-                                           QStringLiteral("Status"), zh);
-    QStringList lines;
-    if (paths.size() > 1)
-        lines << (zh ? QStringLiteral("共 %1 项，以下为首项属性").arg(paths.size())
-                     : QStringLiteral("%1 items selected; showing the first").arg(paths.size()));
-    if (!fi.exists()) {
-        lines << line(pathLabel, paths.first());
-        lines << line(statusLabel, zh ? QStringLiteral("不存在或无法访问")
-                                      : QStringLiteral("does not exist or is inaccessible"));
-        return lines.join(QLatin1Char('\n'));
-    }
-    lines << line(nameLabel, fi.fileName().isEmpty() ? fi.absoluteFilePath() : fi.fileName());
-    lines << line(pathLabel, fi.absoluteFilePath());
-    lines << line(typeLabel, PropsTypeText(fi, zh));
-    if (!fi.isDir()) lines << line(sizeLabel, PropsSizeText(fi.size(), zh));
-    if (fi.lastModified().isValid())
-        lines << line(modifiedLabel, fi.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
-    if (fi.birthTime().isValid())
-        lines << line(createdLabel, fi.birthTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
-    if (fi.lastRead().isValid())
-        lines << line(accessedLabel, fi.lastRead().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
-    lines << line(permissionsLabel, PropsPermissionText(fi.permissions()));
-    if (!fi.owner().isEmpty()) lines << line(ownerLabel, fi.owner());
-    if (!fi.group().isEmpty()) lines << line(groupLabel, fi.group());
-    return lines.join(QLatin1Char('\n'));
+    return it;
 }
 
 /* 通用确认卡：卡片自身的显示/命中/绘制已收进 XjsConfirmDialog。
@@ -7341,23 +7347,149 @@ void XjsHostWindow::ShowConfirmAsk(ConfirmAskKind kind, const QVector<int>& ids,
     update();
 }
 
-/* Linux 没有系统属性页；Windows/macOS 原生面板打不开时也用这张内置卡兜底。
-   多选只展示首项，避免把整份选中集塞进卡片。 */
+/* 属性窗：右键「属性」/ Alt+Enter / URL props= / MCP 属性统一入口。
+   自己画一张信息卡（信息丰富 + 简约），卡内“系统属性”按钮才调原生属性面板。
+   传入的是路径表（非选中集，调用方已保证规模很小）；选中集走 ShowPropertiesSelected（封顶）。 */
 void XjsHostWindow::ShowProperties(const QStringList& paths) {
     if (paths.isEmpty()) return;
-    if (xjs::ShowProperties(paths)) return;
-    ShowPropertiesCard(paths);
+    PropsSnapshot snap;
+    int total = 0;
+    for (const QString& path : paths) {
+        if (path.isEmpty()) continue;
+        ++total;
+        if (int(snap.items.size()) >= kPropsMaxItems) continue;
+        const int id = m_win.Eng().FileIdByPath(path);
+        snap.items.push_back(MakePropsItem(m_win.Eng(), id, path));
+        snap.allPaths << path;
+    }
+    snap.totalCount = total;
+    snap.truncated = total > int(snap.items.size());
+    OpenPropertiesCard(snap);
 }
 
-void XjsHostWindow::ShowPropertiesCard(const QStringList& paths) {
-    if (paths.isEmpty() || m_confirm.Active() || m_del.Active()) return;
-    const QString lang = EffectiveLanguageCode(m_session.Cfg().language);
-    const bool zh = lang.startsWith(QStringLiteral("zh"), Qt::CaseInsensitive);
-    m_ask.Begin(ConfirmAskKind::Properties);
-    m_confirm.Open(Tr(QStringLiteral("右键菜单.属性")),
-                   BuildPropertiesText(paths, zh),
-                   Tr(QStringLiteral("通用词.确定")), QString(), false,
-                   XjsConfirmDialog::WideAccentStyle(), XjsBlurBackdrop(CaptureModalBackdrop()));
+/* 当前选中集：不复制整份选中路径表（Ctrl+A 几百万行只读前 kPropsMaxItems 项明细，
+   总项数按选中行现数）；空选中集回落当前焦点项（与 SelectedPaths 同口径）。 */
+void XjsHostWindow::ShowPropertiesSelected() {
+    const QSet<int>& sel = m_win.SelectedRows();
+    QVector<int> rows;
+    int total = 0;
+    if (!sel.isEmpty()) {
+        rows.reserve(qMin(int(sel.size()), kPropsMaxItems));
+        for (int row : sel) {
+            if (m_win.IdAt(row) < 0) continue;
+            ++total;
+            if (int(rows.size()) < kPropsMaxItems) rows.push_back(row);
+        }
+        std::sort(rows.begin(), rows.end());
+    } else {
+        const int id = m_win.SelectedFileId();
+        if (id < 0) return;
+        rows.push_back(-1);
+        total = 1;
+    }
+    if (total <= 0) return;
+    PropsSnapshot snap;
+    snap.totalCount = total;
+    for (int row : rows) {
+        const int id = row >= 0 ? m_win.IdAt(row) : m_win.SelectedFileId();
+        if (id < 0) continue;
+        const QString path = m_win.Eng().PathOf(id);
+        if (path.isEmpty()) continue;
+        snap.items.push_back(MakePropsItem(m_win.Eng(), id, path));
+        snap.allPaths << path;
+    }
+    snap.truncated = total > int(snap.items.size());
+    if (snap.items.isEmpty()) return;
+    OpenPropertiesCard(snap);
+}
+
+void XjsHostWindow::OpenPropertiesCard(const PropsSnapshot& snap) {
+    if (snap.items.isEmpty()) return;
+    if (m_props.Active() || m_confirm.Active() || m_del.Active() || m_alias.Active() ||
+        m_modeDlg.Active() || m_win.GuideActive() || m_lb.Active()) return;
+    FocusSearch(false);
+    m_win.SetCaretActive(false);
+    SyncCaretBlink();
+    m_props.Open(snap, XjsBlurBackdrop(CaptureModalBackdrop()),
+                 m_win.WidthDip(), m_win.HeightDip());
+    ApplyHoverCursorAt(ContentPos(mapFromGlobal(QCursor::pos())));
+    update();
+}
+
+void XjsHostWindow::ClosePropertiesCard() {
+    if (!m_props.Active()) return;
+    m_props.Close();
+    m_win.SetCaretActive(isActiveWindow());
+    SyncCaretBlink();
+    update();
+}
+
+bool XjsHostWindow::PropertiesPress(const QPointF& pt) {
+    if (!m_props.Active()) return false;
+    const bool handled = m_props.PressAt(pt);
+    update();
+    return handled;
+}
+
+bool XjsHostWindow::PropertiesRelease(const QPointF& pt) {
+    if (!m_props.Active()) return false;
+    PropsCard::Action action = PropsCard::Action::None;
+    if (!m_props.ReleaseAt(pt, &action)) return false;
+    if (action != PropsCard::Action::None) PropertiesRunAction(action);
+    else update();
+    return true;
+}
+
+bool XjsHostWindow::PropertiesMove(const QPointF& pt) {
+    return m_props.Active() && m_props.MoveTo(pt);
+}
+
+bool XjsHostWindow::PropertiesWheel(const QPointF& pt, qreal angleDeltaY) {
+    return m_props.Active() && m_props.WheelAt(pt, angleDeltaY);
+}
+
+void XjsHostWindow::PropertiesKey(QKeyEvent* ev) {
+    if (!m_props.Active()) return;
+    const PropsCard::Action action = m_props.Key(ev);
+    if (action != PropsCard::Action::None) PropertiesRunAction(action);
+    else update();
+}
+
+void XjsHostWindow::RenderPropertiesCard(QPainter& p) {
+    m_props.Paint(p, m_win.WidthDip(), m_win.HeightDip());
+}
+
+void XjsHostWindow::PropertiesRunAction(PropsCard::Action action) {
+    if (!m_props.Active()) return;
+    switch (action) {
+    case PropsCard::Action::Close:
+        ClosePropertiesCard();
+        return;
+    case PropsCard::Action::CopyPath: {
+        const QStringList paths = m_props.Snapshot().allPaths;
+        if (!paths.isEmpty()) {
+            QGuiApplication::clipboard()->setText(paths.join(QLatin1Char('\n')));
+            ShowToast(Tr(QStringLiteral("属性窗.已复制路径")), false);
+        }
+        break;
+    }
+    case PropsCard::Action::CopyInfo: {
+        const QString text = m_props.PlainText();
+        if (!text.isEmpty()) {
+            QGuiApplication::clipboard()->setText(text);
+            ShowToast(Tr(QStringLiteral("属性窗.已复制信息")), false);
+        }
+        break;
+    }
+    case PropsCard::Action::SystemProps: {
+        const QStringList paths = m_props.Snapshot().allPaths;
+        if (!xjs::ShowProperties(paths))
+            ShowToast(Tr(QStringLiteral("属性窗.无系统属性面板")), true);
+        break;
+    }
+    default:
+        break;
+    }
     update();
 }
 
@@ -7394,6 +7526,64 @@ void XjsHostWindow::PostFeedback(const QString& sentence, const QString& chain) 
                            EffectiveLanguageCode(m_session.Cfg().language));
 }
 
+void XjsHostWindow::CheckPendingCrashReports() {
+    if (m_crashChecked) return;
+    m_crashChecked = true;
+    const QJsonObject cfg = App::Get().config.ReadAll();
+    if (cfg.contains(QStringLiteral("崩溃诊断")) && !cfg.value(QStringLiteral("崩溃诊断")).toBool())
+        return;
+    const QStringList pending = CrashReportService::PendingReports();
+    if (pending.isEmpty()) return;
+    ShowCrashPrompt(pending.first());
+}
+
+void XjsHostWindow::ShowCrashPrompt(const QString& path) {
+    if (path.isEmpty() || m_confirm.Active() || m_del.Active() || m_alias.Active() || m_modeDlg.Active())
+        return;
+    const QString text = CrashReportService::ReadReport(path);
+    if (text.trimmed().isEmpty()) {
+        /* 空文件/读失败也别每次启动弹一遍 */
+        CrashReportService::MarkHandled(path, QStringLiteral("skipped"));
+        return;
+    }
+    m_ask.Begin(ConfirmAskKind::CrashPrompt);
+    m_ask.SetCrash(path, text);
+    m_confirm.Open(Tr(QStringLiteral("崩溃.提示标题")),
+                   Fmt(Tr(QStringLiteral("崩溃.提示说明")), {QFileInfo(path).fileName()}),
+                   Tr(QStringLiteral("崩溃.查看发送")), Tr(QStringLiteral("崩溃.暂不发送")), true,
+                   XjsConfirmDialog::WideAccentStyle(), XjsBlurBackdrop(CaptureModalBackdrop()));
+    update();
+}
+
+void XjsHostWindow::ShowCrashReview(const QString& path, const QString& text) {
+    if (path.isEmpty() || m_confirm.Active()) return;
+    m_ask.Begin(ConfirmAskKind::CrashReview);
+    m_ask.SetCrash(path, text);
+    const QString shown = CrashReportService::FormatReportForDisplay(text, 1400);
+    m_confirm.Open(Tr(QStringLiteral("崩溃.内容标题")), shown,
+                   Tr(QStringLiteral("崩溃.发送")), Tr(QStringLiteral("崩溃.不发送")), true,
+                   XjsConfirmDialog::WideAccentStyle(), XjsBlurBackdrop(CaptureModalBackdrop()));
+    update();
+}
+
+void XjsHostWindow::SkipCrashReport(const QString& path) {
+    if (!path.isEmpty()) CrashReportService::MarkHandled(path, QStringLiteral("skipped"));
+}
+
+void XjsHostWindow::SendCrashReport(const QString& path) {
+    if (path.isEmpty() || !m_crash) return;
+    if (m_crash->Busy()) {
+        ShowToast(Tr(QStringLiteral("崩溃.正在发送")), false, true);
+        return;
+    }
+    ShowToast(Tr(QStringLiteral("崩溃.发送中")), false);
+    if (!m_crash->Submit(path, AppVersionText(),
+                         EffectiveLanguageCode(m_session.Cfg().language))) {
+        CrashReportService::MarkHandled(path, QStringLiteral("failed"));
+        ShowToast(Tr(QStringLiteral("崩溃.发送失败")), true);
+    }
+}
+
 void XjsHostWindow::CloseConfirmAsk() {
     m_confirm.Close();
     m_ask.Clear();
@@ -7420,7 +7610,12 @@ bool XjsHostWindow::ConfirmAskRelease(const QPointF& pt) {
     if (!m_confirm.Active()) return false;
     const int action = m_confirm.Release(pt);
     if (action == 1) ConfirmAskCommit();
-    else if (action == 2) CloseConfirmAsk();
+    else if (action == 2) {
+        const ConfirmAskKind kind = m_ask.Kind();
+        if (kind == ConfirmAskKind::CrashPrompt || kind == ConfirmAskKind::CrashReview)
+            SkipCrashReport(m_ask.CrashPath());
+        CloseConfirmAsk();
+    }
     else update();
     return true;
 }
@@ -7433,6 +7628,8 @@ void XjsHostWindow::ConfirmAskCommit() {
     const QString askPath = m_ask.Path();
     const QString fbkSentence = m_ask.Sentence();
     const QString fbkChain = m_ask.Chain();
+    const QString crashPath = m_ask.CrashPath();
+    const QString crashText = m_ask.CrashText();
     CloseConfirmAsk();
     if (kind == ConfirmAskKind::OpenMulti) {
         for (int id : ids) OpenFileId(id);
@@ -7447,6 +7644,10 @@ void XjsHostWindow::ConfirmAskCommit() {
         PostFeedback(fbkSentence, fbkChain);
     } else if (kind == ConfirmAskKind::UrlRun) {
         if (!askPath.isEmpty()) OpenUrlRunTarget(askPath);
+    } else if (kind == ConfirmAskKind::CrashPrompt) {
+        ShowCrashReview(crashPath, crashText);
+    } else if (kind == ConfirmAskKind::CrashReview) {
+        SendCrashReport(crashPath);
     }
 }
 
@@ -8148,6 +8349,7 @@ void XjsHostWindow::StartGuideAutoTimer() {
     QTimer::singleShot(800, this, [this] {
         if (App::Get().guideDismissed || !isVisible() || isMinimized()) return;
         if (QApplication::activePopupWidget()) return;   /* 弹窗菜单开着不播（参照 XjsPopupMenuOpen 闸） */
+        if (AskModal()) return;   /* 崩溃确认卡等模态层占着时不叠新手引导 */
         if (m_win.GuideActive()) return;
         GuideStart();
     });
@@ -8559,7 +8761,7 @@ void XjsHostWindow::ToastTick() {
 
 bool XjsHostWindow::ModalOverlayActive() const {
     return m_win.GuideActive() || m_modeDlg.Active() || m_alias.Active() ||
-           m_confirm.Active() || m_del.Active() || m_lb.Active();
+           m_props.Active() || m_confirm.Active() || m_del.Active() || m_lb.Active();
 }
 
 void XjsHostWindow::RaiseModalOverlay() {
@@ -8585,13 +8787,14 @@ void XjsHostWindow::PaintModalOverlay(QPainter& p) {
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
     const qreal W = m_win.WidthDip(), H = m_win.HeightDip(), z = UiZoom();
     if (m_del.Active() || m_confirm.Active() || m_alias.Active() || m_modeDlg.Active()
-        || m_win.GuideActive()) {
+        || m_props.Active() || m_win.GuideActive()) {
         p.save();
         p.scale(z, z);
         if (m_del.Active()) m_del.Paint(p, W, H);
         if (m_confirm.Active()) m_confirm.Paint(p, W, H);
         if (m_alias.Active()) m_alias.Paint(p, W, H);
         if (m_modeDlg.Active()) m_modeDlg.Paint(p, W, H);
+        if (m_props.Active()) RenderPropertiesCard(p);
         if (m_win.GuideActive()) m_win.GuideRender(p);
         p.restore();
     }
@@ -8873,6 +9076,8 @@ void XjsHostWindow::PaintToast(QPainter& p) {
         qreal bandEnd = c.left() + c.width() * frac;
         if (bandEnd < c.left() + 12) bandEnd = c.left() + 12;
         QPainterPath clip;
+        /* 三段裁剪矩形有重叠，默认奇偶填充会把重叠处（左上/左下转角）挖成空洞造成断点 */
+        clip.setFillRule(Qt::WindingFill);
         clip.addRect(QRectF(c.left(), c.top(), band, c.height()));
         clip.addRect(QRectF(c.left(), c.top(), 12, 12));
         clip.addRect(QRectF(c.left(), c.bottom() - 12, qMax<qreal>(12, bandEnd - c.left()), 12));
@@ -11210,11 +11415,9 @@ bool XjsHostWindow::ActivateContextMenuCommand(int id) {
         if (m_win.SetPathTags(dirs)) StartSearch(true);
         return true;
     }
-    case mid::CtxProps: {
-        const QStringList ps = SelectedPaths();
-        if (!ps.isEmpty()) ShowProperties(ps);
+    case mid::CtxProps:
+        ShowPropertiesSelected();
         return true;
-    }
     case mid::CtxAlias:
         ShowAliasAsk();
         return true;

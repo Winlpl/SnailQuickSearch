@@ -524,6 +524,15 @@ static const struct { const char* cn; const char* en; } kAliasTable[] = {
     { "画质", "quality" }, { "帧率", "fps" },
     { "最大秒数", "max_seconds" }, { "保存路径", "save_path" },
     { "打码", "mask" },                    /* 2026-11-12: 截图/录像隐私打码 */
+    { "插件", "plugin" },                  /* 2026-12-22: 数据集工具 */
+    { "数据集", "dataset datasets" },
+    { "筛选", "filter" },
+    { "进程", "process" },
+    { "范围秒", "range" },
+    { "进程号", "pid" },
+    { "种类", "kind" },
+    { "起始时间", "since" },
+    { "结束时间", "until" },
 };
 
 static void AddAliases(const std::string& cn, std::vector<std::string>& into)
@@ -668,6 +677,7 @@ struct UiJob {
     HANDLE evt = NULL;
     std::atomic<bool> done{ false };
     std::atomic<bool> cancelled{ false };
+    ~UiJob() { if (evt) CloseHandle(evt); }   /* 事件句柄随最后持有者释放，超时路径不再抢关 */
 };
 
 static HWND g_msgHwnd = NULL;
@@ -727,18 +737,22 @@ bool UiPost(const char* what, std::function<int(std::string*, std::string*)> fn,
         for (size_t i = 0; i < g_queue.size(); i++)
             if (g_queue[i] == job) { g_queue.erase(g_queue.begin() + (long)i); break; }
         LeaveCriticalSection(&g_qcs);
-        CloseHandle(job->evt);
         if (err) *err = "投递到 UI 线程失败";
         return false;
     }
     const DWORD r = WaitForSingleObject(job->evt, timeoutMs);
     if (r != WAIT_OBJECT_0) {
         job->cancelled = true;                       /* UI 线程走到时会跳过它 (可能正卡在弹框里) */
-        CloseHandle(job->evt);
+        if (r == WAIT_TIMEOUT) {
+            /* 还在队列里就摘掉；已被 UI 线程取走则让 UI 持有到执行完再释放句柄 */
+            EnterCriticalSection(&g_qcs);
+            for (size_t i = 0; i < g_queue.size(); i++)
+                if (g_queue[i] == job) { g_queue.erase(g_queue.begin() + (long)i); break; }
+            LeaveCriticalSection(&g_qcs);
+        }
         if (err) *err = "等宿主 UI 线程执行超时 (" + std::string(what) + ")";
         return false;
     }
-    CloseHandle(job->evt);
     if (!job->err.empty()) { if (err) *err = job->err; return false; }
     if (out) *out = job->out;
     return true;
@@ -1262,6 +1276,8 @@ std::string MissingApiText(const OpDef* op, const Args& a)
         return need(to ? (const void*)g_fnMsgSend : (const void*)g_fnMsgBroadcast,
                     to ? "msg.send" : "msg.broadcast");
     }
+    if (n == "list_datasets" || n == "query_dataset")
+        return need((const void*)g_fnMsgSend, "msg.send");
     if (n == "list_windows") {
         const std::string m = need((const void*)g_fnWinEnum, "windows.enum");
         return !m.empty() ? m : (ArgAnyFlag(a, "详细", "detail", true)

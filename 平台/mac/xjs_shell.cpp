@@ -22,6 +22,9 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreServices/CoreServices.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace xjs {
 namespace {
 
@@ -129,6 +132,23 @@ bool SetStartWithWindows(bool on) {
 }
 
 bool IsStartWithWindows() { return QFileInfo::exists(LaunchAgentPath()); }
+
+bool ReadDiskAttributes(const QString& path, quint32* out) {
+    if (!out || path.isEmpty()) return false;
+    struct stat st{};
+    if (::lstat(QFile::encodeName(path).constData(), &st) != 0) return false;
+    quint32 a = 0;
+    if (S_ISDIR(st.st_mode)) a |= 0x10;
+    if (S_ISLNK(st.st_mode)) a |= 0x400;
+    if (!(st.st_mode & S_IWUSR)) a |= 0x1;
+    const QString base = QFileInfo(path).fileName();
+    if (base.startsWith(QLatin1Char('.'))) a |= 0x2;
+#ifdef UF_HIDDEN
+    if (st.st_flags & UF_HIDDEN) a |= 0x2;
+#endif
+    *out = a;
+    return true;
+}
 
 bool ShowProperties(const QString& path) {
     if (path.isEmpty()) return false;
