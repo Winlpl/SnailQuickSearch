@@ -54,6 +54,7 @@
   "状态栏.驱动器不可重命名": "Drives and system items cannot be renamed",
   "状态栏.批量重命名未实现": "Batch rename is a full-version plugin feature; not implemented in this demo",
   "状态栏.数据库保存失败": "Failed to save the database! The next launch will require a full rescan.",
+  "状态栏.数据库加载失败": "Failed to load the database; using an empty index. Rebuild the index in Settings > Index.",
   "状态栏.扫描中禁止重建": "Scanning the disk; wait for it to finish before rebuilding or removing the index.",
   "托盘.恢复窗口": "Restore Window",
   "托盘.退出程序": "Exit Program",

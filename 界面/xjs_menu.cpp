@@ -35,22 +35,31 @@ using namespace dims;
 
 qreal RowH(const MenuItem& it) { return it.sep ? kMenuSepH : kMenuRowH; }
 
+bool RowHasIcon(const MenuItem& it) {
+    return it.icon != MenuIcon::None || !it.iconPix.isNull();
+}
+
 bool PanelHasIcon(const QVector<MenuItem>& v) {
     for (const auto& it : v)
-        if (!it.sep && !it.header && (it.icon != MenuIcon::None || !it.iconPix.isNull())) return true;
+        if (!it.sep && !it.header && RowHasIcon(it)) return true;
     return false;
 }
 
 qreal RowIndent(const MenuItem& it, bool panelHasIcon) {
-    return (it.icon != MenuIcon::None || !it.iconPix.isNull() || panelHasIcon)
-               ? kMenuIndentIcon : kMenuIndentCheck;
+    return (RowHasIcon(it) || panelHasIcon) ? kMenuIndentIcon : kMenuIndentCheck;
+}
+
+/* 有图标的行左槽被图标占用，勾选标记改放右侧尾槽；无图标行仍走左槽 */
+bool CheckAtTail(const MenuItem& it) {
+    return it.checked && RowHasIcon(it);
 }
 
 qreal RowTail(const MenuItem& it) {
     /* 尾部让位同参照 XjsPopupRowTail：✎✕ 双按钮 62 / 仅 ✕ 34 / 子菜单 ▸ 22 / 无尾部 10 */
-    if (it.editBtn) return 62;
-    if (it.delBtn) return 34;
-    return it.children.isEmpty() ? kMenuTailPlain : kMenuTailArrow;
+    qreal tail = it.editBtn ? 62 : it.delBtn ? 34
+               : it.children.isEmpty() ? kMenuTailPlain : kMenuTailArrow;
+    if (CheckAtTail(it)) tail += kMenuCheckTail;
+    return tail;
 }
 
 /* 参照 XjsPopupChecked：菜单打开时键盘游标起点 = 当前 ✓ 项（无 ✓ 时 -1，首次 ↑↓ 从面板头/尾进） */
@@ -729,7 +738,10 @@ void XjsMenu::paintEvent(QPaintEvent*) {
         const qreal tx = x0 + RowIndent(it, panelHasIcon);
         if (it.checked) {
             p.setPen(QPen(s.accent, 1.8));
-            const qreal cx = x0 + kMenuCheckX, cy = (y0 + y1) / 2, r = 3.4;
+            const qreal cy = (y0 + y1) / 2, r = 3.4;
+            const qreal cx = CheckAtTail(it)
+                ? x1 - (RowTail(it) - kMenuCheckTail) - kMenuCheckTail / 2.0
+                : x0 + kMenuCheckX;
             p.drawLine(QPointF(cx - r, cy), QPointF(cx - r * 0.2, cy + r * 0.8));
             p.drawLine(QPointF(cx - r * 0.2, cy + r * 0.8), QPointF(cx + r * 0.9, cy - r * 0.7));
         }

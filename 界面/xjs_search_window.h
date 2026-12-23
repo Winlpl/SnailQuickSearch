@@ -19,6 +19,7 @@
 #include "xjs_aggregation_preview.h"
 #include "xjs_chrome.h"
 #include "xjs_column_header_gesture.h"
+#include "xjs_columns.h"
 #include "xjs_dims.h"
 #include "xjs_layout.h"
 #include "xjs_list_scroll_state.h"
@@ -693,6 +694,12 @@ AppWindowConfig* m_cfg = nullptr;   /* 宿主注入的每窗显示配置（窗�
     SearchStatusState m_searchStatus;
     /* 表头列交互（悬停手柄 / 拖宽 / 换位待定）；几何与列集修改仍在本类 */
     ColumnHeaderGesture m_colHeader;
+    /* 拖宽冻结：起拖那一刻各可见列的"渲染宽"快照 + 是否已按快照冻结。
+       存储宽 ≠ 渲染宽（弹性伸展 / 溢出压缩），第一次移动时据此把被拖列及其左侧列转固定列，
+       左侧列才不会被重新分配、手柄才跟手，被拖列也才从眼前的位置起算。 */
+    qreal m_colResizeW[ColumnSet::MAX] = {};
+    int   m_colResizeN = 0;
+    bool  m_colResizeFrozen = false;
     /* 查询语义与每模式历史：模式 / 内容搜索开关 / 5 档 MRU */
     SearchQueryState m_query;
 

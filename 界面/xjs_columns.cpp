@@ -20,7 +20,7 @@ using namespace dims;
 /* 列分隔线 = rgba(127,127,127,.14)（现有版 XjsCol(0x7f7f7f, 0.14f)，皮肤无关） */
 QColor ColSep() { return QColor(127, 127, 127, 36); }
 
-/* 溢出时允许压缩的列下限；未列出的列（评分/大小/时间等）不参与压缩 */
+/* 溢出时允许压缩的弹性列下限；未列出的列（评分/大小/时间等）不参与压缩 */
 qreal ColumnMinWidth(const ColSpec* col) {
     const QString f = col->sortField ? QString::fromUtf8(col->sortField) : QString();
     if (f == QStringLiteral("文件名")) return 160;
@@ -60,12 +60,14 @@ ColumnGeom ColumnsGeometry(const Layout& L, const ColumnSet& set, bool vscrollVi
                    : qreal(col->width);
         total += w[i];
     }
-    /* 溢出：先压"名称/文件夹/别名"三列（各自压到下限，按可让出的余量比例分摊），
-       压完仍放不下才保留横向滚动；否则末列会被窗口右缘裁掉。 */
+    /* 溢出：先压弹性列（各自压到下限，按可让出的余量比例分摊），压完仍放不下才保留横向滚动；
+       否则末列会被窗口右缘裁掉。固定列（用户拖宽/双击接管 = 永久像素宽）不参与压缩 ——
+       压缩一旦吃掉固定列，拖宽时边界就被重新分配拽走、手柄追不上光标。 */
     if (total > avail) {
         qreal slack[ColumnSet::MAX] = {};
         qreal slackSum = 0;
         for (int i = 0; i < g.n; ++i) {
+            if (!g.cols[i]->flex) continue;
             slack[i] = qMax<qreal>(0, w[i] - ColumnMinWidth(g.cols[i]));
             slackSum += slack[i];
         }

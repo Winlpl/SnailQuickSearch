@@ -158,6 +158,7 @@ inline constexpr int kMenuSubMinW     = 140;
 inline constexpr int kMenuSubMaxPanelW = 320;
 inline constexpr int kMenuIconX       = 18;    /* 图标中心距面板左缘 */
 inline constexpr int kMenuCheckX      = 14;
+inline constexpr int kMenuCheckTail   = 16;    /* 有图标行勾选标记改放右侧时占的尾槽宽 */
 
 /* ---------- 预览面板（预览面板口径） ---------- */
 inline constexpr int kPreviewMinW     = 280;   /* XJS_PREVIEW_MIN_W */

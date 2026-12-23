@@ -1,4 +1,4 @@
-﻿#include "xjs_search_window.h"
+#include "xjs_search_window.h"
 
 #include <QClipboard>
 #include <QDateTime>
@@ -663,6 +663,12 @@ int XjsSearchWindow::ColumnHandleAt(const QPointF& pt) const {
 bool XjsSearchWindow::ColumnResizeStart(const QPointF& pt) {
     const int h = ColumnHandleAt(pt);
     if (h < 0) return false;
+    /* 起拖先记渲染宽快照：存储宽 ≠ 渲染宽（弹性伸展 / 溢出压缩），
+       第一次移动时据此冻结被拖列及其左侧列（见 ColumnResizeMove）。 */
+    const ColumnGeom g = ColumnsGeometry(m_L, Columns(), VScrollVisible(), PreviewVisible(), m_scroll.HScroll());
+    m_colResizeN = qMin(g.n, int(ColumnSet::MAX));
+    for (int i = 0; i < m_colResizeN; ++i) m_colResizeW[i] = g.ws[i];
+    m_colResizeFrozen = false;
     m_colHeader.BeginResize(h, pt.x());
     return true;
 }
@@ -670,24 +676,42 @@ bool XjsSearchWindow::ColumnResizeStart(const QPointF& pt) {
 bool XjsSearchWindow::ColumnResizeMove(const QPointF& pt) {
     int add = 0;
     if (!m_colHeader.ResizeStep(pt.x(), &add)) return false;
-    const int full = ColumnVisibleToFull(Columns(), m_colHeader.ResizeIndex());
+    const int h = m_colHeader.ResizeIndex();
+    const int full = ColumnVisibleToFull(Columns(), h);
     if (full < 0) return false;
     ColumnSet& set = ColumnsMut();
+    bool changed = false;
+    if (!m_colResizeFrozen) {
+        /* 冻结：被拖列及其左侧可见列按起拖时的渲染宽转固定列。
+           左侧列不再参与弹性伸展/溢出压缩 → 边界跟着光标走；被拖列也从眼前的位置起算，
+           不会一动手就跳回存储宽。右侧列照旧自适应，吸收拖出来的差额。 */
+        m_colResizeFrozen = true;
+        changed = true;   /* 冻结本身也可能改动右侧列的分配，这一帧必须重画 */
+        for (int i = 0; i <= h && i < m_colResizeN; ++i) {
+            const int f = ColumnVisibleToFull(set, i);
+            if (f < 0) continue;
+            set.arr[f].width = qBound(50, qRound(m_colResizeW[i]), 800);
+            set.arr[f].flex = false;
+        }
+    }
     const int oldW = set.arr[full].width;
     const int newW = qBound(50, oldW + add, 800);
     set.arr[full].flex = false;   /* 用户拖宽即接管为固定列（源样式 flex 清空） */
-    if (newW == oldW) return false;
+    if (newW == oldW) return changed;
     set.arr[full].width = newW;
-    ClampHScroll();
-    return true;
+    return true;   /* 拖动期不夹横向滚动量（夹了手柄会被拽离光标），松开再夹 */
 }
 
 void XjsSearchWindow::ColumnResizeEnd() {
     m_colHeader.EndResize();
+    m_colResizeFrozen = false;
+    ClampHScroll();
 }
 
 void XjsSearchWindow::ColumnCancelGesture() {
     m_colHeader.Cancel();
+    m_colResizeFrozen = false;
+    ClampHScroll();
 }
 
 bool XjsSearchWindow::ColumnPressStart(const QPointF& pt) {
@@ -808,6 +832,9 @@ void XjsSearchWindow::ClampSidebarScroll() {
 void XjsSearchWindow::SidebarWheel(int delta) {
     const qreal step = qreal(delta) / 120.0 * 30.0 * 3.0;   /* 每格 3 行 */
     m_sidebar.SetScroll(qBound<qreal>(0, m_sidebar.Scroll() - step, SidebarMaxScroll()));
+    /* 命中表立刻按新偏移重算：宿主随后 UpdateHover 用的就是滚动后的行位置，
+       不会拿旧行号让高亮留在已经被滚走的另一行上。 */
+    SidebarSyncHits(m_L, m_sidebar.Groups(), m_sidebar.Scroll());
 }
 
 bool XjsSearchWindow::SidebarThumbPress(const QPointF& pt) {
@@ -824,8 +851,10 @@ bool XjsSearchWindow::SidebarThumbMove(const QPointF& pt) {
     const qreal thumbH = m_L.sideThumb.height();
     const qreal span = trackH - thumbH;
     const qreal mx = SidebarMaxScroll();
-    if (mx > 0 && span > 1)
+    if (mx > 0 && span > 1) {
         m_sidebar.SetScroll(qBound<qreal>(0, (pt.y() - m_sidebar.ThumbGrab() - trackTop) / span * mx, mx));
+        SidebarSyncHits(m_L, m_sidebar.Groups(), m_sidebar.Scroll());
+    }
     return true;
 }
 
@@ -2751,3 +2780,4 @@ HitKind XjsSearchWindow::HitTest(const QPointF& pt) const {    if (pt.y() < m_L.
 }
 
 } // namespace xjs
+

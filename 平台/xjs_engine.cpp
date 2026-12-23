@@ -183,6 +183,12 @@ bool Engine::Open(QString* err) {
     if (m_e) return true;
     m_exitSaved = false;
     ClearFieldCache();
+    {
+        std::lock_guard<std::mutex> lk(m_loadMu);
+        m_loadFinished = false;
+        m_loadOk = true;
+        m_loadError.clear();
+    }
     m_e = ::xjs_Create();
     if (!m_e) {
         if (err) *err = QStringLiteral("引擎创建失败: xjs_Create 返回空");
@@ -245,15 +251,35 @@ bool Engine::Open(QString* err) {
         /* 首启无库 = 空索引没有意义，按参照第一次启动的口径直接建库：先开默认字段、
            下发分类/别名词典，再异步遍历本机固定盘。扫描失败不拦启动（用户仍可在
            设置-索引页手动重建），失败原因写日志。 */
+        /* 无库 = 空索引直接建库并异步扫描，不走 xjs_db_Load 回调；提前置加载已收口，
+           让首帧揭幕后插件可立即启动（扫描由引擎后台线程进行，不阻塞插件加载）。 */
+        {
+            std::lock_guard<std::mutex> lk(m_loadMu);
+            m_loadFinished = true;
+            m_loadOk = true;
+            m_loadError.clear();
+        }
         StartInitialScan();
         return true;
     }
+
+    /* 加载回调必须先于 xjs_db_Load 登记：异步加载可能极快收口，晚登记会漏掉事件。 */
+    ::xjs_SetCallback(m_e, XJS_EVENT_LOAD_FAILED,
+                      reinterpret_cast<const void*>(&Engine::LoadFailedCallback), this);
+    ::xjs_SetCallback(m_e, XJS_EVENT_LOAD_COMPLETE,
+                      reinterpret_cast<const void*>(&Engine::LoadCompleteCallback), this);
 
     /* 引擎要 UTF-8 路径（现有版 Utf16ToUtf8 同口径），不能用 QFile::encodeName 的本地码页 */
     const QByteArray dbUtf8 = dst.toUtf8();
     const int st = ::xjs_db_Load(m_e, dbUtf8.constData(), TRUE);
     if (st != XJS_LOAD_OK) {
         if (err) *err = QStringLiteral("数据库加载提交失败: code=%1（%2）").arg(st).arg(dst);
+        {
+            std::lock_guard<std::mutex> lk(m_loadMu);
+            m_loadFinished = true;
+            m_loadOk = false;
+            m_loadError = *err;
+        }
         ::xjs_Destroy(m_e);
         m_e = nullptr;
         return false;
@@ -289,7 +315,13 @@ void Engine::Close() {
     }
     if (m_e) {
         /* 共享引擎对象只借数据库：不 Destroy、不 Save，主引擎还活着。 */
-        if (m_ownsEngine) ::xjs_Destroy(m_e);   /* 只销毁，不 Save：绝不覆盖用户数据库 */
+        if (m_ownsEngine) {
+            {
+                std::lock_guard<std::mutex> lk(m_loadMu);
+                m_loadNotify = nullptr;
+            }
+            ::xjs_Destroy(m_e);   /* 只销毁，不 Save：绝不覆盖用户数据库 */
+        }
         m_e = nullptr;
     }
     ClearFieldCache();
@@ -950,6 +982,54 @@ int Engine::EnumProgressCallback(void* userData, ::xjs_engine*, const char* driv
     return 0;   /* 永不中止遍历 */
 }
 
+void Engine::LoadFailedCallback(void* userData, ::xjs_engine*, int loadState,
+                                int errorCode, const char* errorText) {
+    if (!userData) return;
+    Engine* eng = static_cast<Engine*>(userData);
+    const QString error = (errorText && *errorText)
+                              ? QString::fromUtf8(errorText)
+                              : QStringLiteral("数据库加载失败（状态 %1，错误码 %2）")
+                                    .arg(loadState)
+                                    .arg(errorCode);
+    std::lock_guard<std::mutex> lk(eng->m_loadMu);
+    eng->m_loadOk = false;
+    eng->m_loadError = error;
+}
+
+void Engine::LoadCompleteCallback(void* userData, ::xjs_engine*, int /*fileCount*/) {
+    if (!userData) return;
+    Engine* eng = static_cast<Engine*>(userData);
+    std::function<void(bool, const QString&)> notify;
+    bool ok = false;
+    QString error;
+    {
+        std::lock_guard<std::mutex> lk(eng->m_loadMu);
+        eng->m_loadFinished = true;
+        ok = eng->m_loadOk;
+        error = eng->m_loadError;
+        notify = std::move(eng->m_loadNotify);
+        eng->m_loadNotify = nullptr;
+    }
+    if (notify) notify(ok, error);
+}
+
+void Engine::SetLoadCompleteNotify(std::function<void(bool, const QString&)> fn) {
+    bool finished = false;
+    bool ok = false;
+    QString error;
+    {
+        std::lock_guard<std::mutex> lk(m_loadMu);
+        if (!m_loadFinished) {
+            m_loadNotify = std::move(fn);
+            return;
+        }
+        finished = true;
+        ok = m_loadOk;
+        error = m_loadError;
+    }
+    if (finished && fn) fn(ok, error);
+}
+
 int Engine::FailCallback(void* userData, ::xjs_engine*, ::xjs_result*, int searchFingerprint,
                          const char* errorJson) {
     if (!userData || !errorJson) return 0;
@@ -1016,12 +1096,20 @@ int Engine::SnippetCallback(void* userData, ::xjs_engine*, ::xjs_result*, int se
 }
 
 int Engine::StartQuery(const QString& keyword, int mode) {
+    return SubmitQuery(keyword, mode, m_filter);
+}
+
+int Engine::StartQueryWithFilter(const QString& keyword, int mode, const QString& filterName) {
+    return SubmitQuery(keyword, mode, filterName);
+}
+
+int Engine::SubmitQuery(const QString& keyword, int mode, const QString& filterName) {
     if (!EnsureResult(nullptr)) return -1;
     m_groupRows.reset();
     ClearGroupRowProvider();
     m_sqlGroupFallback = 0;
     m_sqlGroupsReleased = false;
-    ApplyFilter();   /* 分类筛选跟随每次查询（引擎查询会重置结果集） */
+    ApplyFilterName(filterName);   /* 分类筛选跟随每次查询（引擎查询会重置结果集） */
     ResetProgress();
     /* 模式 → 引擎关键字类型（现有版 g_modeToKeyword 五档表） */
     static constexpr int kModeToKeyword[5] = {
@@ -1411,12 +1499,16 @@ bool Engine::SetFilter(const QString& name) {
 }
 
 bool Engine::ApplyFilter() {
+    return ApplyFilterName(m_filter);
+}
+
+bool Engine::ApplyFilterName(const QString& name) {
     if (!m_result) return false;
     QJsonArray arr;
-    if (m_filter == QStringLiteral("全部")) {
+    if (name.isEmpty() || name == QStringLiteral("全部")) {
         arr.append(QStringLiteral("全部"));
     } else {
-        QString n = m_filter;
+        QString n = name;
         n.replace(QChar(0xFF0C), QChar(0x3001));   /* 全角逗号 → 顿号（QChar，不能走 Latin-1） */
         for (const QString& p : n.split(QChar(0x3001), Qt::SkipEmptyParts)) arr.append(p.trimmed());
     }

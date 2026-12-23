@@ -25,4 +25,8 @@ bool SetWindowToolWindow(QWidget* w, bool tool);
 bool WindowZoomed(QWidget* w);
 void SetWindowZoomed(QWidget* w, bool on);
 
+/* Windows DWM 隐藏/显示顶层窗（cloak）：用于首帧落屏前挡住原生映射，
+   避免出现未绘制的空白帧。其余平台为空操作。 */
+void SetWindowCloaked(QWidget* w, bool on);
+
 } // namespace xjs

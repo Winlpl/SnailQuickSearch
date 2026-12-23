@@ -781,6 +781,11 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
     /* 无边框 + 自绘：与现有版"全自绘、无原生控件"一致 */
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
     setAttribute(Qt::WA_OpaquePaintEvent, true);   /* 全帧重绘，不需要系统擦背景 */
+    {
+        QPalette pal = palette();
+        pal.setColor(QPalette::Window, App::Get().skin.bg1);
+        setPalette(pal);
+    }
     setAttribute(Qt::WA_InputMethodEnabled, true); /* 自绘输入框：IME 事件发到本窗 */
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
@@ -977,7 +982,6 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
         if (!m_run.Running()) StartSearch(true, false);
         m_idle.stop();
     });
-    m_idle.start();
 
     /* 现有版 XjsListTrackTick：轨道空白按住 400ms 首延，之后 150ms/步 */
     m_sbTrack.setSingleShot(false);
@@ -1642,6 +1646,28 @@ void XjsHostWindow::StartSearch(bool immediate, bool record) {
         !groupSpec.contains(QStringLiteral("最大")) &&
         !groupSpec.contains(QStringLiteral("最长文件名")) &&
         !groupSpec.contains(QStringLiteral("最短文件名"));
+    /* 空词 + 链上仅一颗纯正向 @分类 胶囊 + 顶部筛选为「全部」：
+       与顶部筛选里选中同一批分类是完全相同的集合（引擎文件类型字节与类型筛选同口径），
+       直接走引擎「空词 + 类型筛选」的位图快路径（实测 ~20ms），不再拼 SQL 全表扫（~250ms）。
+       值不在分类表里（取反 / 别名 / 扩展名等）或设了搜索范围时照旧走 SQL 链，口径不变。 */
+    QString classifyFastFilter;
+    if (hasTags && text.isEmpty() && !m_win.IsEditingTag() &&
+        m_win.Tags().items.size() == 1 &&
+        (m_win.FilterName().isEmpty() || m_win.FilterName() == QStringLiteral("全部")) &&
+        !eng.HasScope()) {
+        const InputTag& t = m_win.Tags().items.at(0);
+        if (t.dim == TD_TYPE && !t.bad && !t.value.isEmpty()) {
+            const QStringList cats = LoadFilterCategories();
+            QStringList picked;
+            bool ok = true;
+            for (const QString& raw : t.value.split(QLatin1Char('|'), Qt::SkipEmptyParts)) {
+                const QString one = raw.trimmed();
+                if (one.isEmpty() || !cats.contains(one)) { ok = false; break; }
+                if (!picked.contains(one)) picked << one;
+            }
+            if (ok && !picked.isEmpty()) classifyFastFilter = picked.join(QChar(0x3001));
+        }
+    }
     const int fp = [&] {
         /* 首轮查询前把档案里的排序字段落到结果对象（现有版 g_sortField 口径），
            引擎空字段 = 尚未设置，不能每轮都覆盖用户点表头选的方向 */
@@ -1655,7 +1681,11 @@ void XjsHostWindow::StartSearch(bool immediate, bool record) {
              text.contains(QStringLiteral("group by"), Qt::CaseInsensitive));
         eng.SetSQLCompactGroupOutput(compactGroup);
         eng.SetSQLCompactGroupNoProjection(compactGroup && skipGroupProjection);
-        if (hasTags) return eng.StartMultiQuery(stagesJson);
+        if (hasTags) {
+            if (!classifyFastFilter.isEmpty())
+                return eng.StartQueryWithFilter(QString(), 0, classifyFastFilter);
+            return eng.StartMultiQuery(stagesJson);
+        }
         /* 空词首搜：无范围 = 空串全量（引擎按“空词显示全部”判定）；
            有范围 = 显式 `*` —— 引擎对“空词 + scope”不走范围过滤，`/dir` 右键会退回全盘。 */
         if (emptyAll)
@@ -5809,7 +5839,9 @@ void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
         }
     }
     if (m_win.SidebarThumbDragging()) {
-        m_win.SidebarThumbMove(ContentPos(ev->position()));
+        const QPointF pt = ContentPos(ev->position());
+        m_win.SidebarThumbMove(pt);
+        m_win.UpdateHover(pt);   /* 拖动改了偏移：行/标题悬停按新位置重算，不落在被拖走的旧行上 */
         update();
         setCursor(Qt::ArrowCursor);
         ev->accept();
@@ -6629,7 +6661,11 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
     const Layout& L = m_win.CurrentLayout();
     /* 侧栏滚轮：每格 3 行；Ctrl+滚轮让给列表视图缩放，不抢。 */
     if (!(ev->modifiers() & Qt::ControlModifier) && L.side.contains(ContentPos(ev->position()))) {
+        const QPointF pt = ContentPos(ev->position());
         m_win.SidebarWheel(ev->angleDelta().y());
+        /* 滚动只改偏移不改指针：必须按同一指针位置重算悬停，否则高亮仍记着滚动前的行号，
+           会跟着内容一起滚到别的位置（看似高亮留在鼠标上方那行）。 */
+        m_win.UpdateHover(pt);
         update();
         ev->accept();
         return;
@@ -6648,7 +6684,9 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
             ? qreal(hd.x()) * (ev->angleDelta().x() != 0 ? 0.5 : 1.0)
             : -qreal(ev->angleDelta().y());
         if (dx != 0) {
+            const QPointF pt = ContentPos(ev->position());
             m_win.ScrollFilterBy(dx);
+            m_win.UpdateHover(pt);
             update();
             ev->accept();
             return;
@@ -6665,8 +6703,10 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
             dx = -qreal(ev->angleDelta().y()) / 120.0 * 64.0;
         }
         if (dx != 0) {
+            const QPointF pt = ContentPos(ev->position());
             m_win.Tags().ScrollBy(dx);
             m_win.RefreshTagsLayout();
+            m_win.UpdateHover(pt);
             update();
             ev->accept();
             return;
@@ -6674,7 +6714,9 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
     }
     /* Shift+滚轮 = 横向滚动（现有版 WM_MOUSEWHEEL 的 Shift 分支，3×120 DIP/格） */
     if ((ev->modifiers() & Qt::ShiftModifier) && L.list.contains(ContentPos(ev->position()))) {
+        const QPointF pt = ContentPos(ev->position());
         m_win.ScrollHBy(-qreal(ev->angleDelta().y()) * 3.0);
+        m_win.UpdateHover(pt);
         update();
         ev->accept();
         return;
@@ -6682,7 +6724,9 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
     /* 横向滚轮/触控板 = 横向滚动（现有版 WM_MOUSEHWHEEL，60 DIP/格） */
     const QPoint hd = ev->angleDelta().x() != 0 ? ev->angleDelta() : ev->pixelDelta();
     if (hd.x() != 0 && L.list.contains(ContentPos(ev->position()))) {
+        const QPointF pt = ContentPos(ev->position());
         m_win.ScrollHBy(qreal(hd.x()) * (ev->angleDelta().x() != 0 ? 0.5 : 1.0));
+        m_win.UpdateHover(pt);
         update();
         ev->accept();
         return;
@@ -6702,8 +6746,10 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
         return;
     }
     if (L.list.contains(ContentPos(ev->position()))) {
+        const QPointF pt = ContentPos(ev->position());
         const int dy = (ev->angleDelta().y() > 0) ? -3 : 3;
         m_win.ScrollBy(dy * int(m_win.RowHeight()));
+        m_win.UpdateHover(pt);   /* 行悬停跟滚动后的指针位置走，不留在旧行号上 */
         update();
         ev->accept();
         return;
@@ -7162,6 +7208,10 @@ void XjsHostWindow::showEvent(QShowEvent* ev) {
     m_win.SetCaretOn(true);
     SyncCaretBlink();
     setFocus(Qt::ActiveWindowFocusReason);
+    if (!m_idleStarted) {
+        m_idleStarted = true;
+        m_idle.start();
+    }
     if (!m_syncPoll.isActive()) m_syncPoll.start();
     /* 前台兜底拍随可见期起停；“这一轮有没有真拿到过前台”在 show 时清零重记 */
     m_fgSeen = false;
@@ -8376,23 +8426,107 @@ bool XjsHostWindow::DimInactiveNow() const {
     return isVisible();
 }
 
+/* D-461：把本帧画出来的视口行 ID 留一份快照。下一轮换血时拿它比对就知道“视口里
+   有没有行换人”，纯尾部追加（空词全量列表最常见的形态）时不必整窗重画。 */
+void XjsHostWindow::SnapshotVisibleRows() {
+    const int vf = m_win.VisFirst();
+    const int vl = m_win.VisLast();
+    m_visFirst = vf;
+    m_visLast = vl;
+    m_visIds.clear();
+    if (vf >= 0 && vl >= vf) {
+        m_visIds.resize(vl - vf + 1);
+        for (int r = vf; r <= vl; ++r) m_visIds[r - vf] = m_win.IdAt(r);
+    }
+}
+
+/* 启动时窗口映射前先把首帧画进背缓冲：Windows 映射一个尚未绘制过的窗口会先露出
+   默认白底，随后插件启动/首帧绘制还会阻塞事件循环，白屏就会持续到整帧真正画完。
+   这里在插件已就绪、窗口未显示时把完整首帧预渲染好，show 后首次 paintEvent 只贴图。 */
+void XjsHostWindow::PrepareFirstFrame() {
+    if (m_frameValid) return;
+    (void)winId();   /* 先落原生窗，确保 DPR/屏幕信息与真正显示时一致 */
+    m_win.SetSizeDip(width(), height());
+    RefreshStatus();
+    m_canvas.Begin(width(), height(), devicePixelRatioF(), UiZoom());
+    if (!m_canvas.P().isActive()) return;
+    const bool caretWasOn = m_win.CaretOn();
+    m_win.SetCaretOn(false);
+    m_win.Paint(m_canvas);
+    m_win.SetCaretOn(caretWasOn);
+    m_canvas.End();
+    m_frameValid = true;
+    m_warmFirstFrame = true;
+    SnapshotVisibleRows();
+}
+
+void XjsHostWindow::ShowPrewarmed() {
+    PrepareFirstFrame();
+    if (m_frameValid) {
+        /* 原生映射先让 DWM 藏着：show 到首次 paintEvent 之间系统还来不及把窗口内容
+           合成上屏，不藏会在映射瞬间露出未绘制底色（闪一下）。 */
+        xjs::SetWindowCloaked(this, true);
+    }
+    m_revealAfterFirstFrame = true;
+    show();
+}
+
+void XjsHostWindow::SetAfterRevealCallback(std::function<void()> cb) {
+    m_afterReveal = std::move(cb);
+}
+
+void XjsHostWindow::ScheduleRevealAfterFirstFrame() {
+    if (!m_revealAfterFirstFrame) return;
+    /* 排在本次 paintEvent 之后：Qt 把背缓冲刷新到原生窗再取消 cloak，避免揭出旧内容。 */
+    QTimer::singleShot(0, this, [this] {
+        if (!m_revealAfterFirstFrame) return;
+        m_revealAfterFirstFrame = false;
+        xjs::SetWindowCloaked(this, false);
+        if (m_afterReveal) {
+            auto cb = std::move(m_afterReveal);
+            /* 让事件循环先处理新窗口的曝光/合成，再执行插件启动等延后工作。 */
+            QTimer::singleShot(0, this, [cb = std::move(cb)]() { cb(); });
+        }
+    });
+}
+
 void XjsHostWindow::paintEvent(QPaintEvent* ev) {
     /* D-453：局部失效（光标相位、状态栏数字、Toast 等）不必整窗重画。
        背缓冲里已有同尺寸整帧时，直接把它按裁剪区贴回 —— 一次 blit 代替 7ms 全量重绘。 */
     const QRect dirty = ev->rect();
+    const bool sameCanvas = m_frameValid && m_canvas.WidthDip() == width()
+                          && m_canvas.HeightDip() == height();
+    /* 预渲染的首帧直接用整图贴回，不再重跑一次 m_win.Paint（那正是首帧最贵的部分）。 */
+    if (m_warmFirstFrame && sameCanvas) {
+        m_warmFirstFrame = false;
+        {
+            QPainter fast(this);
+            fast.drawImage(0, 0, m_canvas.Image());
+            if (DimInactiveNow())
+                fast.fillRect(rect(), QColor(0, 0, 0, dims::kInactiveDimAlpha));
+            PaintSearchCaret(fast);
+        }
+        if (m_win.PreviewPending() && !m_previewPoll.isActive()) m_previewPoll.start();
+        ScheduleRevealAfterFirstFrame();
+        return;
+    }
+    m_warmFirstFrame = false;
     /* 背缓冲只含“画布内”内容：灯箱 / 失焦暗化 / 各模态卡 / 引导都在覆盖子控件或窗口表面叠层，
        不进背缓冲，所以局部贴回快路径不受它们影响。 */
-    if (m_frameValid && m_canvas.WidthDip() == width() && m_canvas.HeightDip() == height()
-        && dirty != rect() && !DimInactiveNow()) {
+    if (sameCanvas && dirty != rect() && !DimInactiveNow()) {
         QPainter fast(this);
         fast.setClipRect(dirty);
         fast.drawImage(0, 0, m_canvas.Image());
         PaintSearchCaret(fast);
+        ScheduleRevealAfterFirstFrame();
         return;
     }
     m_frameValid = false;     /* 整窗重绘开始即作废旧帧：Begin 失败时局部贴回不能拿旧画面顶上 */
     m_canvas.Begin(width(), height(), devicePixelRatioF(), UiZoom());
-    if (!m_canvas.P().isActive()) return;
+    if (!m_canvas.P().isActive()) {
+        ScheduleRevealAfterFirstFrame();
+        return;
+    }
 
     /* D-453：画布里永远不画搜索框光标（光标由 PaintSearchCaret 按相位补在本窗表面），
        否则背缓冲里会烫一条旧光标，闪烁时还得为它整窗重绘。 */
@@ -8414,19 +8548,7 @@ void XjsHostWindow::paintEvent(QPaintEvent* ev) {
     QPainter p(this);
     p.drawImage(0, 0, m_canvas.Image());
     m_frameValid = true;      /* 这一帧已完整落在背缓冲里，后续局部失效直接贴回 */
-    /* D-461：把本帧画出来的视口行 ID 留一份快照。下一轮换血时拿它比对就知道“视口里
-       有没有行换人”，纯尾部追加（空词全量列表最常见的形态）时不必整窗重画。 */
-    {
-        const int vf = m_win.VisFirst();
-        const int vl = m_win.VisLast();
-        m_visFirst = vf;
-        m_visLast = vl;
-        m_visIds.clear();
-        if (vf >= 0 && vl >= vf) {
-            m_visIds.resize(vl - vf + 1);
-            for (int r = vf; r <= vl; ++r) m_visIds[r - vf] = m_win.IdAt(r);
-        }
-    }
+    SnapshotVisibleRows();
     /* 失焦暗化：macOS 原生窗口切到后台时整体压暗（设置-窗口-窗口行为可关）。
        叠在内容之上、Toast 与灯箱之下——短提示与放大查看仍保持清晰。 */
     if (DimInactiveNow())
@@ -8436,6 +8558,7 @@ void XjsHostWindow::paintEvent(QPaintEvent* ev) {
        路径树图表 12–16ms 都放到下一帧呈现之后，不再挡这一帧的呈现。 */
     if (m_sqlReleasePending || m_aggChartPending)
         QTimer::singleShot(16, this, [this]() { FlushSqlRelease(); });
+    ScheduleRevealAfterFirstFrame();
 }
 
 void XjsHostWindow::PluginPanelEnd() {
@@ -12670,3 +12793,4 @@ void XjsHostWindow::PluginToast(const QString& text, int type) {
 }
 
 } // namespace xjs
+
