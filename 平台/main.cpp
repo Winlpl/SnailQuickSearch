@@ -456,6 +456,49 @@ void ReportDbSaveFailure(const QString& detail, bool interactive) {
                               QStringLiteral("\n\n") + detail);
 }
 
+/* 插件启动闸门：必须同时满足首帧已揭幕 + 数据库加载已收口。
+   加载收口走引擎 XJS_EVENT_LOAD_COMPLETE/LOAD_FAILED（异步加载线程）再排队回 UI 线程，
+   不用定时器轮询；无库（Open 已视为收口）、空库、损坏库失败都会走到这里，不会卡死插件启动。 */
+struct PluginStartGate {
+    xjs::XjsHostWindow* window = nullptr;
+    bool revealed = false;
+    bool databaseReady = false;
+    bool started = false;
+    QString loadError;
+
+    void OnReveal() {
+        revealed = true;
+        TryStart();
+    }
+
+    void OnDatabaseLoaded(bool ok, const QString& err) {
+        databaseReady = true;
+        if (!ok) loadError = err;
+        TryStart();
+    }
+
+    void TryStart() {
+        if (started || !revealed || !databaseReady) return;
+        started = true;
+        if (!loadError.isEmpty()) {
+            qCritical().noquote() << "数据库加载失败，已按空索引启动:" << loadError;
+            const QString logPath = xjs::XjsPathJoin(xjs::DataDir(), QStringLiteral("load-error.log"));
+            QFile log(logPath);
+            if (log.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+                log.write(QDateTime::currentDateTime().toString(Qt::ISODate).toUtf8());
+                log.write("  ");
+                log.write(loadError.toUtf8());
+                log.write("\n");
+            }
+            if (!xjs::IsAutoStartLaunch(QCoreApplication::arguments()))
+                window->PluginToast(xjs::Tr(QStringLiteral("状态栏.数据库加载失败")) +
+                                        QStringLiteral(": ") + loadError,
+                                    3);
+        }
+        xjs::PluginHost::Instance().Startup(window->PluginToken());
+    }
+};
+
 } // namespace
 
 void xjs::RefreshNativeMenuBar() {
@@ -491,6 +534,12 @@ public:
 #endif
 
 int main(int argc, char** argv) {
+#ifdef Q_OS_WIN
+    /* Windows 默认 DirectWrite 字体数据库首次遇到缺字回退时会遍历系统全部字体，
+       本机 500+ 字体下首帧排版会卡约 2 秒；GDI 引擎字宽/渲染与默认一致且初始化快约四倍。 */
+    if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM"))
+        qputenv("QT_QPA_PLATFORM", "windows:fontengine=gdi");
+#endif
     /* 崩溃取证必须早于 QApplication：Qt 初始化/插件加载阶段的致命异常也要有栈。 */
     xjs::CrashInstall();
     xjs::CrashSetPhase("main.enter");
@@ -1347,17 +1396,30 @@ int main(int argc, char** argv) {
 #ifdef Q_OS_MACOS
     InstallMacMenuBar(app, w);
 #endif
+    /* 参照插件运行时：首窗已就绪且数据库加载结束后再启动插件（xjs_db_Load 为异步加载，
+       加载期间数据库接口不可用），MCP 的 Init 才能拿到 xjs_GetDefaultEngine。
+       首帧上屏不等待数据库/插件，避免窗口延迟出现；加载收口由引擎回调通知并排队回主线程，
+       无库/损坏库失败同样会触发，不依赖定时器轮询。 */
+    PluginStartGate 插件启动;
+    插件启动.window = &w;
+    xjs::App::Get().engine.SetLoadCompleteNotify(
+        [&w, &插件启动](bool ok, const QString& err) {
+            QMetaObject::invokeMethod(
+                &w, [&插件启动, ok, err]() { 插件启动.OnDatabaseLoaded(ok, err); },
+                Qt::QueuedConnection);
+        });
     if (autostart) {
         w.setAttribute(Qt::WA_ShowWithoutActivating, true);
         w.show();
         w.hide();
         w.setAttribute(Qt::WA_ShowWithoutActivating, false);   /* 托盘唤起仍要正常激活 */
+        插件启动.OnReveal();
     } else {
-        w.show();
+        /* 先把首帧画进背缓冲再映射窗口：窗口出现即完整界面，不经过未绘制的白底/空窗。
+           插件在首帧揭幕且数据库加载完成后加载，窗口出现不被插件扫描/初始化阻塞。 */
+        w.SetAfterRevealCallback([&插件启动] { 插件启动.OnReveal(); });
+        w.ShowPrewarmed();
     }
-    /* 参照插件运行时：首窗与引擎都已就绪，MCP 的 Init 才能拿到 xjs_GetDefaultEngine。
-       必须在 UI 线程、事件循环启动前加载；插件的 message-only HWND 由本线程消息泵分发。 */
-    xjs::PluginHost::Instance().Startup(w.PluginToken());
     if (!automation && !autostart) {
         w.StartGuideAutoTimer();   /* 参照主窗创建 +800ms 自动播；抓帧/回归/自启不播 */
         /* 上次崩溃留下的未发送报告：启动后非阻塞询问（确认卡占着模态层时新手引导自动让位）。 */
@@ -1479,3 +1541,4 @@ int main(int argc, char** argv) {
 #endif
     return rc;
 }
+

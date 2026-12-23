@@ -403,6 +403,17 @@ void QueryCancelMark(const std::string& idJson)
     if (it != g_cxl.end()) it->second->store(true);   /* 查不到 = 那条已经跑完了, 无需取消 */
 }
 
+/* SQL GROUP BY 结果对象在非紧凑态会把每个组成员展开成一行字段值：
+   626 万行两列分组实测 SQL输出约 478 MiB。MCP 聚合查询只读 分组/聚合值，
+   与宿主窗口一致按本轮查询设置紧凑输出；每轮都显式设置并复位投影开关，
+   避免上一轮分组查询的紧凑态残留到普通 SQL。 */
+static bool IsGroupByQuery(const std::string& q)
+{
+    std::string s = q;
+    for (auto& c : s) c = (char)tolower((unsigned char)c);
+    return s.find("group by") != std::string::npos;
+}
+
 /* 异步发起 + 轮询等完成 (到点取消 / 客户端撤销也取消)。同一结果对象串行: 后来的排队等, 不并发跑两条查询 */
 static bool RunQuery(const std::string& q, int kt, const std::string& scopeJson, DWORD timeoutMs,
                      bool wantSnippets, std::string* err)
@@ -422,6 +433,9 @@ static bool RunQuery(const std::string& q, int kt, const std::string& scopeJson,
             g_snipFull = false;
             g_snipOn = wantSnippets;
         }
+        const bool compactGroup = IsGroupByQuery(q);
+        xjs_result_SetSQLCompactGroupOutput(g_res, compactGroup ? TRUE : FALSE);
+        xjs_result_SetSQLCompactGroupNoProjection(g_res, FALSE);
         const int fp = xjs_result_Query(g_res, q.c_str(), kt, scopeJson.empty() ? nullptr : scopeJson.c_str(), FALSE);
         if (fp < 0) { *err = "查询发起失败: " + EngineLastMsg(); break; }
         const DWORD t0 = GetTickCount();

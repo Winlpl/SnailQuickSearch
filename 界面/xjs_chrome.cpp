@@ -17,6 +17,7 @@
 #include <QLinearGradient>
 #include <QRadialGradient>
 #include <QTransform>
+#include <cmath>
 #include <vector>
 
 #include "xjs_app.h"
@@ -39,8 +40,8 @@ constexpr qreal kSideItemGap = 2;
 /* 侧栏内容左右内边距：高亮带/条目/拖入线同源，且左右对称（右 10 同时避开右缘滚动条 4px 槽） */
 constexpr qreal kSidePadL    = 10;
 constexpr qreal kSidePadR    = 10;
-/* 标题高亮带内左右留白：▾ 左缘与 ✕ 右缘到带子边缘等距（各 2px），✕ 尽量靠右同时保持对称 */
-constexpr qreal kHeadPadX    = 2;
+/* 标题高亮带内左右留白：▾ 左缘与 ✕ 右缘到带子边缘等距（各留 8px），不再贴边 */
+constexpr qreal kHeadPadX    = 8;
 
 constexpr int kDangerRgb = 0xe0442e;   /* 现有版 XJS_DANGER_RGB（非皮肤变量） */
 constexpr qreal kFilterChipIconSize = 16.0;
@@ -326,7 +327,8 @@ int PreviewWidthMaxDip(qreal winW) {
     return qMax(kPreviewMinW, int(avail + 0.5));
 }
 
-qreal MeasureText(const QString& text, qreal px, int weight) {    QFontMetricsF fm(FontOf(px, weight));
+qreal MeasureText(const QString& text, qreal px, int weight) {
+    QFontMetricsF fm(FontOf(px, weight));
     return fm.horizontalAdvance(text);
 }
 
@@ -473,10 +475,51 @@ void ChromeRenderBackground(QPainter& p, const Layout& L, const Skin& s) {
     /* 硬清屏：无条件用不透明底色刷掉整屏旧内容 */
     p.fillRect(QRectF(0, 0, w, h), s.bg1);
 
-    QLinearGradient lin(0, 0, 0, h);
-    lin.setColorAt(0.0, s.bg1);
-    lin.setColorAt(1.0, s.bg2);
-    p.fillRect(QRectF(0, 0, w, h), lin);
+    /* 暗色渐变跨度只有十几个色阶，8 位栅格直出会按整行跳色形成明显横线；
+       按设备像素预生成带有序抖动的渐变并缓存，混色打散横线（平均色不变）。 */
+    const qreal dpr = qMax<qreal>(1.0, p.device() ? p.device()->devicePixelRatioF() : 1.0);
+    const int pw = qMax(1, qRound(w * dpr));
+    const int ph = qMax(1, qRound(h * dpr));
+    struct BackgroundGradientCache {
+        QImage img;
+        int w = 0, h = 0;
+        qreal dpr = 0;
+        QRgb c1 = 0, c2 = 0;
+    };
+    /* 线程局部 + QImage：避免多线程/退出阶段析构静态 QPixmap 访问已销毁的 QGuiApplication。 */
+    thread_local BackgroundGradientCache cache;
+    const QRgb c1 = s.bg1.rgba(), c2 = s.bg2.rgba();
+    if (cache.w != pw || cache.h != ph || cache.dpr != dpr || cache.c1 != c1 || cache.c2 != c2) {
+        QImage img(pw, ph, QImage::Format_RGB32);
+        const float r1 = s.bg1.red(), g1 = s.bg1.green(), b1 = s.bg1.blue();
+        const float r2 = s.bg2.red(), g2 = s.bg2.green(), b2 = s.bg2.blue();
+        for (int y = 0; y < ph; ++y) {
+            const float t = ph > 1 ? (float(y) + 0.5f) / float(ph) : 0.f;
+            const float rf = r1 + (r2 - r1) * t;
+            const float gf = g1 + (g2 - g1) * t;
+            const float bf = b1 + (b2 - b1) * t;
+            QRgb* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < pw; ++x) {
+                /* 交错梯度噪声：确定性、无周期，只做 ±1 色阶的量化抖动，不产生闪动。 */
+                float n = 0.06711056f * float(x) + 0.00583715f * float(y);
+                n -= std::floor(n);
+                n *= 52.9829189f;
+                n -= std::floor(n);
+                const int r = qBound(0, int(rf + n), 255);
+                const int g = qBound(0, int(gf + n), 255);
+                const int b = qBound(0, int(bf + n), 255);
+                line[x] = qRgb(r, g, b);
+            }
+        }
+        img.setDevicePixelRatio(dpr);
+        cache.img = std::move(img);
+        cache.w = pw;
+        cache.h = ph;
+        cache.dpr = dpr;
+        cache.c1 = c1;
+        cache.c2 = c2;
+    }
+    p.drawImage(QPointF(0, 0), cache.img);
 
     /* 右上角径向辉光：圆心 (0.88w, -80)，椭圆半径 450×170（现有版 CreateRadialGradientBrush） */
     const QPointF c(w * 0.88, -80.0);
@@ -945,6 +988,85 @@ void ChromeRenderTitlebar(QPainter& p, const Layout& L, const Skin& s, const Tit
 }
 
 /* ==================== 插件侧栏 ==================== */
+/* 侧栏内容流几何唯一入口：滚动偏移 → 可见行/标题命中表 + 带头 ✕ + 右缘 thumb。
+   渲染（SidebarRender）与滚轮后的悬停重算（SidebarSyncHits）共用这一份，两处不各算一套 y。 */
+static void SidebarFlowGeometry(const Layout& L, const QVector<PluginSidebarGroup>& groups,
+                                qreal sideScroll, QRectF* close, QVector<SidebarHit>* hits,
+                                QVector<SidebarHeadHit>* heads, qreal* maxScroll,
+                                QRectF* thumbTrack, QRectF* thumb) {
+    constexpr qreal kClose = 20;
+    const QRectF side = L.side;
+    if (close) *close = QRectF();
+    if (hits) hits->clear();
+    if (heads) heads->clear();
+    if (maxScroll) *maxScroll = 0;
+    if (thumbTrack) *thumbTrack = QRectF();
+    if (thumb) *thumb = QRectF();
+    if (side.width() <= 1) return;
+
+    const qreal bandW = side.width() - kSidePadL - kSidePadR;
+    const qreal bandRight = side.left() + kSidePadL + bandW;
+    /* 带头右端 ✕（关掉整条侧栏）：✕ 字形（钮内左右各缩 6px）右缘距高亮带右缘 kHeadPadX（8px），
+       与左侧 ▾ 的留白对称；20px 命中框仍完整落在侧栏内。 */
+    if (close) {
+        *close = QRectF(bandRight - kHeadPadX - 14,
+                        side.top() + (kSideBandH - kClose) / 2, kClose, kClose);
+    }
+    if (groups.isEmpty()) return;
+
+    const qreal top = side.top() + kSideBandH;   /* 项的裁剪顶 = 带头下缘 */
+    const qreal pin = side.top() + kSidePinPad;  /* 标题吸顶槽位 = 内容流起点 */
+    /* 内容高/可滚量/thumb 与命中表同源；滚轮/拖 thumb 的钳制另在窗口类里做。 */
+    qreal contentH = kSidePinPad;
+    for (const PluginSidebarGroup& grp : groups) {
+        if (!grp.title.isEmpty()) contentH += kSideHeadH;
+        if (!grp.folded) contentH += grp.items.size() * (kSideItemH + kSideItemGap);
+    }
+    contentH += 2;
+    const qreal maxS = qMax<qreal>(0, contentH - side.height());
+    if (maxScroll) *maxScroll = maxS;
+    if (maxS > 0.5) {
+        /* 滚动条最高只能顶到标题带下缘（top）：不进入 ✕ 所在行，也不压在标题带上；
+           拖动换算共用这条轨道 */
+        const QRectF track(side.right() - 6, top, 4, qMax<qreal>(0, side.bottom() - top));
+        const qreal trackH = track.height();
+        const qreal th = qMax<qreal>(24, trackH * trackH / contentH);
+        const qreal ty = track.top() +
+                         (qBound<qreal>(0, sideScroll, maxS) / maxS) * qMax<qreal>(0, trackH - th);
+        if (thumbTrack) *thumbTrack = track;
+        if (thumb) *thumb = QRectF(side.right() - 6, ty, 4, th);
+    }
+
+    /* 内容流：项只登记视口内的；标题行按吸顶后的位置登记（下一组会把上一组顶开）。 */
+    qreal y = pin - qBound<qreal>(0, sideScroll, maxS);
+    for (int g = 0; g < groups.size(); ++g) {
+        const PluginSidebarGroup& grp = groups[g];
+        const qreal blockTop = y;
+        const qreal blockH = (grp.title.isEmpty() ? 0 : kSideHeadH) +
+                             (grp.folded ? 0 : grp.items.size() * (kSideItemH + kSideItemGap));
+        if (!grp.title.isEmpty()) {
+            const qreal hy = qMax(blockTop, pin);
+            if (blockTop + blockH > pin && hy < side.bottom() && heads)
+                heads->push_back({QRectF(side.left() + kSidePadL, hy, bandW, kSideHeadH), g});
+            y += kSideHeadH;
+        } else if (y < top) {
+            y = top;   /* 无标题组没有吸顶槽位，项从带头下缘起排 */
+        }
+        if (grp.folded) continue;
+        for (int i = 0; i < grp.items.size(); ++i) {
+            const QRectF r(side.left() + kSidePadL, y, bandW, kSideItemH);
+            y += kSideItemH + kSideItemGap;
+            if (r.bottom() < top || r.top() > side.bottom()) continue;   /* 视口外不画也不记行 */
+            if (hits) hits->push_back({r, g, i});
+        }
+    }
+}
+
+void SidebarSyncHits(Layout& L, const QVector<PluginSidebarGroup>& groups, qreal sideScroll) {
+    SidebarFlowGeometry(L, groups, sideScroll, &L.sideClose, &L.sideHits, &L.sideHeads,
+                        &L.sideMaxScroll, &L.sideThumbTrack, &L.sideThumb);
+}
+
 void SidebarRender(QPainter& p, Layout& L, const Skin& s,
                    const QVector<PluginSidebarGroup>& groups, qreal sideScroll,
                    bool dropArmed, int dropGroup, int dropItem,
@@ -952,30 +1074,20 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
                    bool hoverClose, bool hoverCta, bool hoverThumb) {
     const QRectF side = L.side;
     L.sideCta = QRectF();
-    L.sideClose = QRectF();
-    L.sideHits.clear();
-    L.sideHeads.clear();
-    L.sideMaxScroll = 0;
-    L.sideThumb = QRectF();
-    L.sideThumbTrack = QRectF();
+    SidebarSyncHits(L, groups, sideScroll);   /* 命中表/✕/thumb 由同一份几何回写 */
     if (side.width() <= 1) return;
 
-    constexpr qreal kClose = 20;
-    const qreal bandW = side.width() - kSidePadL - kSidePadR;
     p.fillRect(side, s.panel);
     p.fillRect(QRectF(side.right() - 1, side.top(), 1, side.height()), s.border);
 
-    /* 带头右端 ✕（关掉整条侧栏）：字形右缘距高亮带右缘 kHeadPadX（2px），与左侧 ▾ 的留白对称 */
-    const QRectF close(side.left() + kSidePadL + bandW + 7 - kHeadPadX - kClose,
-                       side.top() + (kSideBandH - kClose) / 2, kClose, kClose);
-    L.sideClose = close;
+    const QRectF close = L.sideClose;
     const QColor closeColor = hoverClose ? s.textDim : s.textFaint;
     p.setPen(QPen(closeColor, 1.3));
     p.drawLine(QPointF(close.left() + 6, close.top() + 6), QPointF(close.right() - 6, close.bottom() - 6));
     p.drawLine(QPointF(close.left() + 6, close.bottom() - 6), QPointF(close.right() - 6, close.top() + 6));
 
     const qreal top = side.top() + kSideBandH;   /* 项的裁剪顶 = 带头下缘 */
-    const qreal pin = side.top() + 4;        /* 标题吸顶槽位 = 内容流起点 */
+    const qreal pin = side.top() + kSidePinPad;  /* 标题吸顶槽位 = 内容流起点 */
 
     if (groups.isEmpty()) {
         /* 空态：一条提醒 + 去插件商城的按钮 */
@@ -1005,55 +1117,21 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
         return;
     }
 
-    /* 内容高/可滚量/thumb 与命中表同源；滚轮/拖 thumb 的钳制另在窗口类里做。 */
-    qreal contentH = 4;
-    for (const PluginSidebarGroup& grp : groups) {
-        if (!grp.title.isEmpty()) contentH += kSideHeadH;
-        if (!grp.folded) contentH += grp.items.size() * (kSideItemH + kSideItemGap);
-    }
-    contentH += 2;
-    L.sideMaxScroll = qMax<qreal>(0, contentH - side.height());
-    if (L.sideMaxScroll > 0.5) {
-        /* 滚动条最高只能顶到标题带下缘（top）：不进入 ✕ 所在行，也不压在标题带上；
-           拖动换算共用这条轨道 */
-        L.sideThumbTrack = QRectF(side.right() - 6, top, 4, qMax<qreal>(0, side.bottom() - top));
-        const qreal trackH = L.sideThumbTrack.height();
-        const qreal th = qMax<qreal>(24, trackH * trackH / contentH);
-        const qreal ty = L.sideThumbTrack.top() +
-                         (sideScroll / L.sideMaxScroll) * qMax<qreal>(0, trackH - th);
-        L.sideThumb = QRectF(side.right() - 6, ty, 4, th);
-    }
-
     const QFont fHead = App::Get().UiFont(12, QFont::DemiBold);
     const QFont fMark = App::Get().UiFont(18, QFont::DemiBold);
     const QFont fItem = App::Get().UiFont(12, QFont::Normal);
     const QFont fBadge = App::Get().UiFont(11, QFont::Normal);
-    QVector<SidebarHeadHit> heads;
 
     /* 第一遍：项裁在带头下缘以下；滚出的行从吸顶标题底下穿过去。 */
     p.save();
     p.setClipRect(QRectF(side.left(), top, side.width(), side.bottom() - top));
-    qreal y = pin - sideScroll;
-    for (int g = 0; g < groups.size(); ++g) {
+    for (const SidebarHit& hit : L.sideHits) {
+        const int g = hit.group;
+        const int i = hit.item;
+        if (g < 0 || g >= groups.size() || i < 0 || i >= groups[g].items.size()) continue;
         const PluginSidebarGroup& grp = groups[g];
-        const qreal blockTop = y;
-        const qreal blockH = (grp.title.isEmpty() ? 0 : kSideHeadH) +
-                            (grp.folded ? 0 : grp.items.size() * (kSideItemH + kSideItemGap));
-        if (!grp.title.isEmpty()) {
-            const qreal hy = qMax(blockTop, pin);
-            if (blockTop + blockH > pin && hy < side.bottom()) {
-                heads.push_back({QRectF(side.left() + kSidePadL, hy, bandW, kSideHeadH), g});
-            }
-            y += kSideHeadH;
-        } else if (y < top) {
-            y = top;   /* 无标题组没有吸顶槽位，项从带头下缘起排 */
-        }
-        if (grp.folded) continue;
-        for (int i = 0; i < grp.items.size(); ++i) {
-            const PluginSidebarItem& it = grp.items[i];
-            const QRectF r(side.left() + kSidePadL, y, bandW, kSideItemH);
-            y += kSideItemH + kSideItemGap;
-            if (r.bottom() < top || r.top() > side.bottom()) continue;   /* 视口外不画也不记行 */
+        const PluginSidebarItem& it = grp.items[i];
+        const QRectF& r = hit.rect;
             if (it.selected) {
                 p.setPen(Qt::NoPen);
                 p.setBrush(s.accentSoft);
@@ -1142,15 +1220,13 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
                             QRectF(r.right() - 8 - bw, r.top(), bw, r.height()),
                             fBadge, s.textFaint, Qt::AlignRight | Qt::AlignVCenter);
             }
-            L.sideHits.push_back({r, g, i});
-        }
     }
     p.restore();
 
     /* 第二遍：标题行画在项之上；后画的盖住前画的 = 吸顶标题被下一组顶开。 */
     p.save();
     p.setClipRect(QRectF(side.left(), pin, side.width(), side.bottom() - pin));
-    for (const SidebarHeadHit& h : heads) {
+    for (const SidebarHeadHit& h : L.sideHeads) {
         const PluginSidebarGroup& grp = groups[h.group];
         const bool headHot = (hoverHead == h.group);
         p.fillRect(h.rect, s.panel);
@@ -1170,7 +1246,7 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
                                      h.rect.width(), h.rect.height() - 2), 6, 6);
         }
         const QString mark = grp.folded ? QStringLiteral("▸") : QStringLiteral("▾");
-        /* 折叠箭头字形左缘距高亮带左缘 kHeadPadX（2px），与右侧 ✕ 的留白对称 */
+        /* 折叠箭头字形左缘距高亮带左缘≈kHeadPadX（8px），与右侧 ✕ 的留白对称 */
         DrawEllText(p, mark, QRectF(h.rect.left() + kHeadPadX - 5, h.rect.top(), 18, h.rect.height()),
                     fMark, headHot ? s.text : s.textDim, Qt::AlignHCenter);
         qreal tr = h.rect.right() - kHeadPadX;
@@ -1190,7 +1266,6 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
                             fBadge, dropArmed ? s.accent : s.textFaint,
                             Qt::AlignLeft | Qt::AlignVCenter);
         }
-        L.sideHeads.push_back(h);
     }
     p.restore();
 
@@ -1308,3 +1383,4 @@ void DrawAskLabel(QPainter& p, const QString& text, const QRectF& rect,
 }
 
 } // namespace xjs
+

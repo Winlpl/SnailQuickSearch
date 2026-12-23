@@ -7,6 +7,7 @@
 #include <QPainter>
 #include <QTextLayout>
 #include <QTextOption>
+#include <cmath>
 
 #include "xjs_app.h"
 #include "xjs_columns.h"
@@ -34,6 +35,55 @@ void DrawCutDim(QPainter& p, const Skin& s, const QRectF& rect, qreal radius) {
     p.setBrush(dim);
     p.drawRoundedRect(rect, radius, radius);
     p.setBrush(Qt::NoBrush);
+}
+
+/* 选中行横向渐变底：透明度只有几十个色阶，8 位直出会按整列跳色形成竖向色带；
+   预生成带交错噪声抖动的窄条纹理并缓存，按每行实际 y 取相位错开，色彩平均不变。 */
+const QImage& SelectionFillTile(int pw, qreal dpr, const QColor& color) {
+    struct Cache {
+        QImage img;
+        int pw = 0;
+        qreal dpr = 0;
+        QRgb rgba = 0;
+    };
+    /* 线程局部 + QImage：避免多线程/退出阶段析构静态 QPixmap 访问已销毁的 QGuiApplication。 */
+    thread_local Cache cache;
+    const QRgb rgba = color.rgba();
+    if (cache.pw == pw && cache.dpr == dpr && cache.rgba == rgba) return cache.img;
+    const int th = qMax(1, qRound(64.0 * dpr));
+    QImage img(pw, th, QImage::Format_ARGB32_Premultiplied);
+    const float baseAlpha = color.alphaF() * 255.0f;
+    const int r = color.red(), g = color.green(), b = color.blue();
+    for (int y = 0; y < th; ++y) {
+        QRgb* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+        for (int x = 0; x < pw; ++x) {
+            const float t = pw > 1 ? (float(x) + 0.5f) / float(pw) : 0.f;
+            const float k = t < 0.88f ? (1.0f - t / 0.88f) : 0.f;
+            float n = 0.06711056f * float(x) + 0.00583715f * float(y);
+            n -= std::floor(n);
+            n *= 52.9829189f;
+            n -= std::floor(n);
+            const int a = qBound(0, int(baseAlpha * k + n), 255);
+            line[x] = qPremultiply(qRgba(r, g, b, a));
+        }
+    }
+    img.setDevicePixelRatio(dpr);
+    cache.img = std::move(img);
+    cache.pw = pw;
+    cache.dpr = dpr;
+    cache.rgba = rgba;
+    return cache.img;
+}
+
+void DrawSelectionFill(QPainter& p, const QRectF& row, qreal radius, const QColor& color) {
+    const qreal dpr = qMax<qreal>(1.0, p.device() ? p.device()->devicePixelRatioF() : 1.0);
+    const int pw = qMax(1, qRound(row.width() * dpr));
+    p.save();
+    p.setPen(Qt::NoPen);
+    p.setBrushOrigin(row.topLeft());
+    p.setBrush(QBrush(SelectionFillTile(pw, dpr, color)));
+    p.drawRoundedRect(row, radius, radius);
+    p.restore();
 }
 
 using namespace dims;
@@ -276,6 +326,16 @@ void DrawRow(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g, c
     const qreal cyMid = (row.top() + row.bottom()) / 2.0;
     const bool dense = viewMode == 0;
     const bool details = viewMode == 2;
+    /* 一行只向引擎取一次命中词，名称/别名/文件夹三列共用同一份，避免每列重复解析 JSON。 */
+    Engine::MatchSeg 命中;
+    bool 命中已取 = false;
+    const auto 取命中 = [&]() -> const Engine::MatchSeg& {
+        if (!命中已取) {
+            if (rd.fileId >= 0) 命中 = w.Eng().MatchKeywords(rd.fileId);
+            命中已取 = true;
+        }
+        return 命中;
+    };
 
     for (int i = 0; i < g.n; ++i) {
         const ColSpec* col = g.cols[i];
@@ -320,7 +380,7 @@ void DrawRow(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g, c
             const QFont f = App::Get().UiFont(kFontRow, (rd.isDrive || groupRow) ? QFont::DemiBold : QFont::Normal);
             /* 重命名中：输入框替换名称文本，行内旧名不再绘制（否则旧名露出框外成重影，参照 renHide） */
             if (w.RenameTargetIdx() != idx)
-                DrawHlText(p, rd.name, w.Eng().MatchKeywords(rd.fileId).name, nr, f, s.text, s.hl);
+                DrawHlText(p, rd.name, 取命中().name, nr, f, s.text, s.hl);
             /* 组行的日期桶：组键后贴一枚"多久之前"徽章（现有版 XjsColDrawName 同口径），
                时间列在最右边，横向不滚动对不上号。放不下就不画，不把组键挤成省略号。 */
             if (rd.fileId < 0 && rd.aggBucket > 0 &&
@@ -349,7 +409,8 @@ void DrawRow(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g, c
         } else if (key == QStringLiteral("列.别名")) {
             const int fs = kFontDim;
             if (rd.hasAlias)
-                DrawEllText(p, rd.alias, cr, App::Get().UiFont(fs, QFont::Normal), s.textDim);
+                DrawHlText(p, rd.alias, 取命中().alias, cr,
+                           App::Get().UiFont(fs, QFont::Normal), s.textDim, s.hl);
             else
                 DrawEllText(p, QStringLiteral("-"), cr, App::Get().UiFont(fs, QFont::Normal), s.textFaint);
         } else if (key == QStringLiteral("列.统计结果")) {
@@ -357,7 +418,7 @@ void DrawRow(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g, c
             DrawEllText(p, rd.luaStats.isEmpty() ? QStringLiteral("-") : rd.luaStats, cr,
                         App::Get().UiFont(kFontDim, QFont::Normal), s.textDim);
         } else if (key == QStringLiteral("列.文件夹")) {
-            DrawHlText(p, rd.folder, w.Eng().MatchKeywords(rd.fileId).folder, cr,
+            DrawHlText(p, rd.folder, 取命中().folder, cr,
                        App::Get().UiFont(dense ? kFontDim : kFontTiny, QFont::Normal), s.textFaint, s.hl);
         } else if (key == QStringLiteral("列.评分")) {
             if (IsUnratedScore(rd.rating))
@@ -607,21 +668,12 @@ void RowsRender(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g
     const int last = qMin(st.count - 1, int((st.scrollTop + clip.height()) / rowH) + 1);
     if (st.win) st.win->SetVisRange(first, last);   // 最近一帧可见区间（异步图标闸门读）
 
-    /* ① 背景层：选中渐变 / 悬停亮底（原顺序：底 → 选中描边 → 左侧竖条 → 行内容 → 罩灰）。 */
+    /* ① 背景层：选中渐变 / 悬停亮底（底 → 行内容 → 选中描边 → 左侧竖条 → 罩灰）。 */
     for (int idx = first; idx <= last; ++idx) {
         const qreal y = L.list.top() + idx * rowH - st.scrollTop;
         const QRectF row(rowL, y, rowR - rowL, rowH - kRowGap);
         if (rowSelected(idx)) {
-            QLinearGradient grad(row.left(), y, row.right(), y);
-            QColor a = s.accentSoft;
-            a.setAlphaF(qMin(1.0f, a.alphaF() * 1.0f));
-            grad.setColorAt(0.0, a);
-            QColor none = s.accentSoft;
-            none.setAlpha(0);
-            grad.setColorAt(0.88, none);
-            p.setPen(Qt::NoPen);
-            p.setBrush(grad);
-            p.drawRoundedRect(row, rowRad, rowRad);
+            DrawSelectionFill(p, row, rowRad, s.accentSoft);
         } else {
             /* 悬停亮度（停留行满亮，拖尾行按剩余时长衰减 — 现有版 XjsListHoverAlpha 同口径） */
             const qreal ha = st.win->HoverAlpha(idx);
@@ -635,9 +687,30 @@ void RowsRender(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g
         }
     }
 
-    /* ② 选中描边按连续段合并：相邻选中行各自画圆角描边时，行间 2px 缝里两条 1px 描边
+    /* ② 行内容：先把图标/文字/时间胶囊/容量条/片段带画完；
+       选中描边放到内容之后画，否则窄窗口列被裁时时间胶囊会盖住右侧框线。 */
+    for (int idx = first; idx <= last; ++idx) {
+        const qreal y = L.list.top() + idx * rowH - st.scrollTop;
+        const QRectF row(rowL, y, rowR - rowL, rowH - kRowGap);
+        /* 聚合组行用 -(组号+1) 合成 ID：第一组就是 -1，不能当空行跳过
+           （参照 XjsRowFileId 的组行 fileId 恒 -1；空行由 RowData 的 valid 判定）。 */
+        const RowInfo rd = st.win->RowData(idx);
+        if (!rd.valid) continue;
+        QRectF cellRow = row;
+        cellRow.setBottom(row.bottom() - bandH);
+        DrawRow(p, L, s, g, rd, cellRow, viewMode, listView, idx, *st.win);
+        DrawSnippetBand(p, s, g, rd, row, bandH, viewMode, listView);
+        if (rd.isDrive && st.driveBar > 0)
+            DrawDriveBar(p, s, rd, cellRow, driveBarL, driveBarR, viewMode, listView);
+    }
+
+    /* ③ 选中描边按连续段合并：相邻选中行各自画圆角描边时，行间 2px 缝里两条 1px 描边
        抗锯齿后叠成 4px 粗线（看起来发粗/重叠）。这里每段连续选中行只画一个外框，
-       段内不再画横边；跨视口上下边界的段把框伸出裁剪区，避免在视口首尾冒出假边。 */
+       段内不再画横边；跨视口上下边界的段把框伸出裁剪区，避免在视口首尾冒出假边。
+       描边矩形四边各内缩半像素：1px 笔的中线落整像素边界时 AA 会把线摊成两像素各半；
+       且末列右缘 = rowR = 裁剪区右缘，右半笔宽被 setClipRect 裁掉，竖线只剩横向一半
+       （观感上横线两像素、竖线一像素细很多）。内缩 0.5 后四边各占满 1 像素实色，
+       右边也收在裁剪区内，横竖粗细一致。 */
     p.setBrush(Qt::NoBrush);
     p.setPen(QPen(s.accent, 1.0));
     for (int idx = first; idx <= last;) {
@@ -650,11 +723,13 @@ void RowsRender(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g
         qreal bottom = L.list.top() + runEnd * rowH - st.scrollTop + rowH - kRowGap;
         if (aboveSel) top = clip.top() - rowH;
         if (belowSel) bottom = clip.bottom() + rowH;
-        p.drawRoundedRect(QRectF(rowL, top, rowR - rowL, bottom - top), rowRad, rowRad);
+        const QRectF frame = QRectF(rowL, top, rowR - rowL, bottom - top)
+                                 .adjusted(0.5, 0.5, -0.5, -0.5);
+        p.drawRoundedRect(frame, rowRad, rowRad);
         idx = runEnd + 1;
     }
 
-    /* ③ 左侧竖条 + 行内容 + 剪切罩灰（顺序与原版一致：描边在竖条/内容/罩灰之下）。 */
+    /* ④ 左侧竖条 + 剪切罩灰（画在描边之上：竖条盖住左侧框线，罩灰压暗整个选中行）。 */
     for (int idx = first; idx <= last; ++idx) {
         const qreal y = L.list.top() + idx * rowH - st.scrollTop;
         const QRectF row(rowL, y, rowR - rowL, rowH - kRowGap);
@@ -668,18 +743,8 @@ void RowsRender(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g
                                      rowH - kRowGap - barIns * 2),
                               kRowBarRadius, kRowBarRadius);
         }
-
-        /* 聚合组行用 -(组号+1) 合成 ID：第一组就是 -1，不能当空行跳过
-           （参照 XjsRowFileId 的组行 fileId 恒 -1；空行由 RowData 的 valid 判定）。 */
         const RowInfo rd = st.win->RowData(idx);
-        if (!rd.valid) continue;
-        QRectF cellRow = row;
-        cellRow.setBottom(row.bottom() - bandH);
-        DrawRow(p, L, s, g, rd, cellRow, viewMode, listView, idx, *st.win);
-        DrawSnippetBand(p, s, g, rd, row, bandH, viewMode, listView);
-        if (rd.isDrive && st.driveBar > 0)
-            DrawDriveBar(p, s, rd, cellRow, driveBarL, driveBarR, viewMode, listView);
-        if (st.cutRows && st.cutRows->contains(idx))
+        if (rd.valid && st.cutRows && st.cutRows->contains(idx))
             DrawCutDim(p, s, row, rowRad);
     }
     p.restore();

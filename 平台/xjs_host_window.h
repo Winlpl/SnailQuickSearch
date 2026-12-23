@@ -113,6 +113,15 @@ public:
     void RefreshStatusText() override;
     /* 插件侧窗口身份：只给插件宿主/公开 API 用；宿主内部不要拿它反查窗口 */
     XjsWindowToken PluginToken() const { return m_pluginToken; }
+    /* 插件宿主启动后、show 之前把首帧画进背缓冲：窗口映射时直接贴这一帧，
+       不暴露未绘制的白底/空窗（插件侧栏分组也已在 Startup 里就位）。 */
+    void PrepareFirstFrame();
+    /* 正常启动入口：先预渲染首帧，再在 Windows 上用 DWM cloak 隐藏映射，
+       等首次 paintEvent 把首帧贴进窗口背缓冲后取消隐藏——窗口第一次可见即完整界面。 */
+    void ShowPrewarmed();
+    /* 首帧真正上屏（第 0 帧贴图完成 / 取消 cloak）后回调一次；用于把插件等非首帧必需的加载
+       排到窗口可见之后，避免阻塞窗口出现。 */
+    void SetAfterRevealCallback(std::function<void()> cb);
     AppWindowConfig& Cfg() { return m_session.Cfg(); }
     const AppWindowConfig& Cfg() const { return m_session.Cfg(); }
     const QString& ProfileId() const { return m_session.ProfileId(); }
@@ -357,6 +366,8 @@ private:
        闪烁只标脏 1px 宽那条，父窗口整帧 7ms 不再为相位付费。 */
     QRect CaretRectInWindow() const;         /* 窗口内逻辑像素；不该亮/无插入点时回空 */
     void PaintSearchCaret(QPainter& p);      /* paintEvent 里补画（画布背缓冲永不含光标） */
+    void SnapshotVisibleRows();              /* 渲染完一帧后记录视口行 ID，供同步换血比对 */
+    void ScheduleRevealAfterFirstFrame();    /* 首次真绘制后排队取消 DWM cloak（等背缓冲刷新） */
     void SyncCaretDot();
     void FocusSearch(bool on);
     /* Tab/Shift+Tab = 键盘交给列表（参照 XjsSearchYieldKeys）：
@@ -736,7 +747,11 @@ private:
        光标只画进本窗表面，背缓冲里永远没有它，相位翻转只刷这一条。 */
     QRect m_caretRect;
     bool m_frameValid = false;       /* 背缓冲里有整帧（D-453：局部 update 直接贴回，不整窗重画） */
+    bool m_warmFirstFrame = false;   /* 首帧已在 show 前预渲染进 m_canvas，首次 paint 直接贴图 */
+    bool m_revealAfterFirstFrame = false; /* 首帧映射时已 DWM cloak，首次 paint 落屏后取消隐藏 */
+    std::function<void()> m_afterReveal;  /* 首帧上屏后的单次回调（插件启动等延后工作） */
     QTimer m_idle;          /* 400ms：数据库加载完成后的状态刷新 */
+    bool m_idleStarted = false; /* 首次显示才启动，避免构造期到期在首帧揭幕前抢跑阻塞 */
     QTimer m_sbTrack;       /* 滚动条轨道按住：400ms 首延 → 150ms/步 */
     QTimer m_pvSbTrack;     /* 预览面板滚动条轨道按住：同上语义，独立状态 */
     QTimer m_guideAnim;     /* 30ms：新手引导呼吸环/点击演示（关引导自停） */

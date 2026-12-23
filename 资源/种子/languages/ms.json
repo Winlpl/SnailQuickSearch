@@ -54,6 +54,7 @@
   "状态栏.驱动器不可重命名": "Pemacu dan item sistem tidak boleh dinamakan semula",
   "状态栏.批量重命名未实现": "Penamaan semula pukal ialah ciri plugin versi penuh; tidak dilaksanakan dalam versi demo",
   "状态栏.数据库保存失败": "Gagal menyimpan pangkalan data! Pelancaran seterusnya perlu imbasan semula.",
+  "状态栏.数据库加载失败": "Gagal memuatkan pangkalan data; menggunakan indeks kosong. Bina semula indeks dalam Tetapan > Indeks.",
   "状态栏.扫描中禁止重建": "Imbasan cakera sedang berjalan; tunggu selesai sebelum membina semula indeks.",
   "托盘.恢复窗口": "Pulihkan tetingkap",
   "托盘.退出程序": "Keluar program",

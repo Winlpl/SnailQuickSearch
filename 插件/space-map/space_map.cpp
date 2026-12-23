@@ -558,6 +558,17 @@ static HWND g_hwnd = NULL;
 static float g_dpi = 1.0f;
 #define S(v) ((v) * g_dpi)
 
+/* 双击状态: 记下首击命中的瓦片路径与展开态。首击单击可能已展开/收起并重排瓦片,
+   Qt 在 DblClick 前还会补发一次 MouseButtonPress(第二下按下), 第二下按下不能覆盖首击目标;
+   第二下 DblClick 仍按首击目标放大进入/打开文件, 并把展开态还原到首击前;
+   双击收尾的那次 Release 不能再按单击处理 */
+static std::wstring g_pressTilePath;
+static bool g_pressTileExpanded = false;
+static bool g_ignoreNextUp = false;
+static unsigned long long g_lastNavTick = 0;
+static unsigned long long g_lastUpTick = 0;
+static POINT g_lastUpPt = { 0, 0 };
+
 static std::vector<std::wstring> g_pathStack;    /* [0]=盘符根, 末位=当前视图根 */
 static std::vector<std::wstring> g_forwardStack; /* 鼠标侧键前进栈 */
 static std::map<std::wstring, std::vector<N>> g_cache;           /* 视图根 -> 子项树 (导航返回零查询) */
@@ -812,6 +823,7 @@ static void GoInto(const std::wstring& dirPath) {
 }
 static void BackToParent() {
     if (g_pathStack.size() <= 1) return;
+    g_lastNavTick = GetTickCount64();   /* 根标题条连点两下时, 第二下不再落到返回后的新视图上 */
     g_pinned = PinKey(g_pathStack.back());   /* 正在返回的视图 = 刚放大进入的目录 */
     SaveExpandedSnapshot();
     g_pathStack.pop_back();
@@ -2894,10 +2906,12 @@ static N* TileNodeAt(POINT pt) {
 
 static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     static POINT s_downPt; static int s_downTile = -1; static bool s_dragCand = false;
-    static std::wstring s_titlePath;
     static bool s_pressedUi = 0; static int s_pressedHot = 0;
     switch (msg) {
         case WM_CREATE: {
+            g_pressTilePath.clear(); g_pressTileExpanded = false;
+            g_ignoreNextUp = false; g_lastNavTick = 0;
+            g_lastUpTick = 0; g_lastUpPt = { 0, 0 };
             SetTimer(hwnd, 6, 530, NULL);   /* 输入框光标闪烁 */
             PostMessageW(hwnd, WM_APP + 2, 0, 0);   /* 启动装载 (遮罩先画) */
             return 0;
@@ -2956,16 +2970,6 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == 6) { g_caretOn = !g_caretOn; if (g_focusInput) { RECT r = { (LONG)g_lo.pathInput.X, (LONG)g_lo.pathInput.Y,
                              (LONG)(g_lo.pathInput.X + g_lo.pathInput.Width), (LONG)(g_lo.pathInput.Y + g_lo.pathInput.Height) };
                              InvalidateRect(hwnd, &r, FALSE); } return 0; }
-            if (wp == 4) {   /* 标题条单击收起 (双击放大优先, 源样式 240ms 延迟) */
-                KillTimer(hwnd, 4);
-                if (g_items) if (N* n = FindNode(*g_items, s_titlePath)) {
-                    n->expanded = false;
-                    RebuildTiles();
-                    RefreshSelVisual();
-                    InvalidateRect(hwnd, NULL, FALSE);
-                }
-                return 0;
-            }
             if (wp == 1) {   /* Tooltip 延迟显示 */
                 KillTimer(hwnd, 1);
                 if (s_tipWait && g_tipNode) { g_tipVisible = true; SetTimer(hwnd, 2, 3000, NULL); InvalidateRect(hwnd, NULL, FALSE); }
@@ -3087,6 +3091,20 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             SetFocus(hwnd);
+            /* 真正的新按下(非双击第二下): 记录首击瓦片与展开态 (首击可能重排布局),
+               清掉上一拍待定状态。Qt 在 DblClick 前会补发第二下 MouseButtonPress:
+               时间/位置仍落在系统双击判定内时保留首击目标与导航保护, 不让新布局覆盖 */
+            const unsigned long long nowTick = GetTickCount64();
+            const int dblTol = (int)S(6);
+            const bool secondPress = (!g_pressTilePath.empty() || g_lastNavTick != 0) &&
+                nowTick - g_lastUpTick <= (unsigned long long)QApplication::doubleClickInterval() &&
+                std::abs(pt.x - g_lastUpPt.x) <= dblTol && std::abs(pt.y - g_lastUpPt.y) <= dblTol;
+            if (!secondPress) {
+                g_ignoreNextUp = false;
+                g_lastNavTick = 0;
+                g_pressTilePath.clear();
+                g_pressTileExpanded = false;
+            }
             if (g_menuOpen) {   /* 点外按下即关 (含点在菜单外) */
                 bool inMenu = pt.x >= g_menuRc.X && pt.x < g_menuRc.X + g_menuRc.Width && pt.y >= g_menuRc.Y && pt.y < g_menuRc.Y + g_menuRc.Height;
                 if (!inMenu) { CloseMenu(); return 0; }
@@ -3178,6 +3196,10 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 s_downPt = pt;
                 s_downTile = t;
                 s_dragCand = (t >= 0);
+                if (t >= 0 && !secondPress) {
+                    g_pressTilePath = g_tiles[t].n->path;
+                    g_pressTileExpanded = g_tiles[t].n->expanded;
+                }
                 SetCapture(g_hwnd);
                 return 0;
             }
@@ -3186,7 +3208,13 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_LBUTTONUP: {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            g_lastUpTick = GetTickCount64();
+            g_lastUpPt = pt;
             if (GetCapture() == g_hwnd) ReleaseCapture();
+            if (g_ignoreNextUp) {   /* 这一下是双击的收尾 Release, 动作已由 DblClick 处理 */
+                g_ignoreNextUp = false;
+                return 0;
+            }
             if (g_menuOpen) {   /* 菜单项: 松开才触发 (拖离 = 取消) */
                 int idx = -1;
                 if (pt.x >= g_menuRc.X && pt.x < g_menuRc.X + g_menuRc.Width && pt.y >= g_menuRc.Y && pt.y < g_menuRc.Y + g_menuRc.Height) {
@@ -3297,8 +3325,9 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 bool isDir = n.isDir || n.isDrive;
                 bool canExpand = g_tiles[t].rc.w >= S(52) && g_tiles[t].rc.h >= S(34);
                 if (isDir) {
-                    if (canExpand) ToggleExpand(n);
-                    else {
+                    if (canExpand) {
+                        ToggleExpand(n);
+                    } else {
                         ShowToast(L"双击放大查看");
                         SetStatus(L"双击放大进入 " + n.name);
                         InvalidateRect(hwnd, NULL, FALSE);
@@ -3319,6 +3348,15 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONDBLCLK: {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            g_ignoreNextUp = true;   /* 双击第二下只有 DblClick + Release, 收尾 Release 不再当单击 */
+            s_dragCand = false;
+            s_downTile = -1;
+            if (g_menuOpen) return 0;
+            std::wstring pressPath = g_pressTilePath;
+            bool pressWasExpanded = g_pressTileExpanded;
+            g_pressTilePath.clear();
+            g_pressTileExpanded = false;
+            if (g_lastNavTick && GetTickCount64() - g_lastNavTick < 600) return 0;   /* 首击已返回上级 */
             if (pt.x >= g_lo.pathInput.X && pt.x < g_lo.pathInput.X + g_lo.pathInput.Width &&
                 pt.y >= g_lo.pathInput.Y && pt.y < g_lo.pathInput.Y + g_lo.pathInput.Height) {   /* 双击路径框: 显示当前路径并全选, 方便整段替换/复制 */
                 FocusPathInputForEdit(true);
@@ -3326,19 +3364,24 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (pt.x >= g_lo.stage.X && pt.x < g_lo.stage.X + g_lo.stage.Width &&
                 pt.y >= g_lo.stage.Y && pt.y < g_lo.stage.Y + g_lo.stage.Height && g_booted) {
-                int t = HitTile(pt);
-                if (t < 0) return 0;
-                N& n = *g_tiles[t].n;
                 /* 根标题条双击/单击: 返回上级 */
                 if (g_pathStack.size() > 1 && pt.y < g_lo.stage.Y + S(24)) return 0;
-                if ((n.isDir || n.isDrive) && !g_tiles[t].expanded) {
-                    bool canExpand = g_tiles[t].rc.w >= S(52) && g_tiles[t].rc.h >= S(34);
-                    if (!canExpand) { KillTimer(hwnd, 4); GoInto(n.path); }   /* 小格子双击放大 */
-                } else if ((n.isDir || n.isDrive) && g_tiles[t].expanded && pt.y < g_tiles[t].rc.y + g_tiles[t].titleH) {
-                    KillTimer(hwnd, 4);
-                    GoInto(n.path);   /* 标题条双击放大 */
-                } else if (!n.isDir && !n.isDrive) {
-                    if (g_host && n.cid >= 0) g_host->OpenFile(g_ctx, g_winToken, n.cid, 1);   /* 文件双击: 定位 */
+                /* 以首击命中的瓦片为准: 首击单击已把布局展开/收起, 第二下坐标可能落到子瓦片/空白上 */
+                N* target = NULL;
+                if (g_items && !pressPath.empty()) target = FindNode(*g_items, pressPath);
+                if (!target) {   /* 首击未到插件(窗口激活吞掉首击)或目标失效: 退回当前坐标命中 */
+                    int t = HitTile(pt);
+                    if (t < 0) return 0;
+                    target = g_tiles[t].n;
+                    pressWasExpanded = target->expanded;
+                }
+                bool isDir = target->isDir || target->isDrive;
+                if (isDir) {
+                    /* 还原首击前的展开态再放大进入: 双击不改变返回后的父视图状态 */
+                    target->expanded = pressWasExpanded;
+                    GoInto(target->path);
+                } else if (g_host && target->cid >= 0) {
+                    g_host->OpenFile(g_ctx, g_winToken, target->cid, 1);   /* 文件双击: 定位 */
                 }
                 return 0;
             }
@@ -3475,12 +3518,15 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DESTROY: {
             KillTimer(hwnd, 1); KillTimer(hwnd, 2); KillTimer(hwnd, 3);
-            KillTimer(hwnd, 4); KillTimer(hwnd, 5); KillTimer(hwnd, 6); KillTimer(hwnd, 7);
+            KillTimer(hwnd, 5); KillTimer(hwnd, 6); KillTimer(hwnd, 7);
             /* 浮层瞬态随窗口归零: 隐藏定时器已随窗口销毁, 残留 true 会在下次开窗第一帧原样
                画出且再无定时器清除 — Toast 永驻 (实锤: "双击放大查看" 出现后 2.5s 内关窗,
                定时器 5 到点前 WM_DESTROY 不清 g_toastShow); Tooltip 的节点指针更会随下方
                g_tiles.clear() 悬垂, 复现即崩 */
             TipStateReset();   /* Tooltip 三态 (定时器 1/2 上面已清) */
+            g_pressTilePath.clear(); g_pressTileExpanded = false;
+            g_ignoreNextUp = false; g_lastNavTick = 0;
+            g_lastUpTick = 0; g_lastUpPt = { 0, 0 };
             g_toastShow = false;  g_toastText.clear();
             g_menuOpen = false;   g_menu.clear();  g_menuHover = -1;  g_menuNodePath.clear();
             g_marqueeOn = false;  g_sbDrag = false;

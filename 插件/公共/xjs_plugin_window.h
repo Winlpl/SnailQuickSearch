@@ -1537,6 +1537,11 @@ inline bool ApplyWindowInput(Window* w, const QJsonObject& req, QString* err)
             QApplication::sendEvent(w, &ev);
         }
         if (dbl) {
+            /* 与真实 Qt 双击序列一致: 第二下先补发 MouseButtonPress, 再发 DblClick 与收尾 Release */
+            {
+                QMouseEvent ev(QEvent::MouseButtonPress, local, global, button, button, mods);
+                QApplication::sendEvent(w, &ev);
+            }
             QMouseEvent ev(QEvent::MouseButtonDblClick, local, global, button, button, mods);
             QApplication::sendEvent(w, &ev);
             QMouseEvent up(QEvent::MouseButtonRelease, local, global, button, Qt::NoButton, mods);

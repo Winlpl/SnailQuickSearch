@@ -123,6 +123,9 @@ public:
     /* 搜索：一个结果对象反复复用（现有版每窗一个 result）；mode = 0..4 五档关键字类型 */
     bool EnsureResult(QString* err);
     int  StartQuery(const QString& keyword, int mode = 0);   /* 返回指纹；-1 = 被引擎拒绝 */
+    /* 同 StartQuery，但本次查询临时用 filterName 作选中分类（空词+类型筛选快路径用）：
+       不改 m_filter / 顶部筛选状态，下一次 StartQuery/StartMultiQuery 自动按 m_filter 还原 */
+    int  StartQueryWithFilter(const QString& keyword, int mode, const QString& filterName);
     /* 搜索对象 = 文件内容：把通配/正则词改写成 FileContent SQL（现有版 XjsContentQuery） */
     int  StartContentQuery(const QString& keyword, int mode, bool caseSensitive);
     /* 慢查询进度（PARTIAL / PROGRESS 回调的原子快照；0 = 还没收到） */
@@ -176,6 +179,11 @@ public:
         std::lock_guard<std::mutex> lk(m_cbMu);
         m_changeNotify = std::move(fn);
     }
+    /* 数据库加载收口通知（XJS_EVENT_LOAD_COMPLETE/LOAD_FAILED）：无库（Open 内已建空库）
+       或注册时已收口则同步回调一次，否则异步加载结束后在加载线程调用一次；ok=false 时
+       error 带加载失败原因。回调内不要直接碰 UI，由宿主自行排队回主线程。
+       损坏/读取失败也保证收口回调，不会让等待方永远挂住。 */
+    void SetLoadCompleteNotify(std::function<void(bool ok, const QString& error)> fn);
     /* 多重搜索（胶囊链）：json = `[{"搜索模式":…,"搜索词":…},…]`，引擎链式过滤（AND） */
     int  StartMultiQuery(const QString& stagesJson);    bool QueryDone(int fingerprint) const;
     int  ResultCount() const;
@@ -368,6 +376,8 @@ public:
 
 private:
     bool ApplyFilter();
+    bool ApplyFilterName(const QString& name);   /* 把 name 解析成选中分类写进结果对象 */
+    int  SubmitQuery(const QString& keyword, int mode, const QString& filterName);
     /* 分类/别名词典是“引擎不保存的设置”：有库加载与首启建库都要在 Load/扫描之前下发，
        否则改过 Filter.json 后旧库/空库路径仍按内置默认分类（IDX-001 的根因之一）。 */
     void ApplySavedDictionaries();
@@ -390,6 +400,9 @@ private:
     /* 遍历进度（引擎级回调，不按结果对象）：MFT 逐条 / 目录递归逐条都会到这里 */
     static int EnumProgressCallback(void* userData, ::xjs_engine* engine, const char* driveLetter,
                                     int totalCount, int enumeratedCount);
+    static void LoadFailedCallback(void* userData, ::xjs_engine* engine, int loadState,
+                                   int errorCode, const char* errorText);
+    static void LoadCompleteCallback(void* userData, ::xjs_engine* engine, int fileCount);
     static int FailCallback(void* userData, ::xjs_engine* engine, ::xjs_result* result,
                             int searchFingerprint, const char* errorJson);
     static void DrawIconCallback(void* userData, ::xjs_engine* engine, ::xjs_result* result,
@@ -450,6 +463,11 @@ private:
     std::function<void(int)> m_completeNotify;  /* COMPLETE → 即时收尾（带完成指纹） */
     std::function<void()> m_partialNotify;   /* PARTIAL → 即时刷增量行 */
     std::function<void()> m_changeNotify;    /* CHANGE → 宿主合并刷新列表 */
+    std::mutex m_loadMu;
+    bool m_loadFinished = false;
+    bool m_loadOk = false;
+    QString m_loadError;
+    std::function<void(bool, const QString&)> m_loadNotify;
 };
 
 /* 遍历进度文案（空态/状态栏同源，避免两处读数相位差）：

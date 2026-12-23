@@ -12,8 +12,19 @@
 namespace xjs {
 
 namespace {
-const char* const kUpdateUrl = "https://www.xunjieso.com/api/update.json";
+/* 检查更新直接读官网统一配置 downloads.json(与下载页同源, 发布接口写回), 不再走独立 update.json */
+const char* const kUpdateUrl = "https://www.xunjieso.com/api/downloads.json";
 const char* const kUpdateHome = "https://www.xunjieso.com/";
+/* 平台[].标识 对照: 与官网 downloads.json 的 平台[].标识 一致 */
+#if defined(Q_OS_WIN)
+const char* const kPlatformId = "windows";
+#elif defined(Q_OS_MACOS)
+const char* const kPlatformId = "macos";
+#elif defined(Q_OS_LINUX)
+const char* const kPlatformId = "linux";
+#else
+const char* const kPlatformId = "";
+#endif
 }
 
 UpdateService::UpdateService(QString currentVersion, QObject* parent)
@@ -66,7 +77,19 @@ bool UpdateService::Check() {
         }
         QJsonParseError pe{};
         const QJsonObject o = QJsonDocument::fromJson(body, &pe).object();
-        const QString latest = o.value(QStringLiteral("最新版本")).toString().trimmed();
+        /* 统一配置 downloads.json: 平台[] 里按标识找本平台条目, 取它的 版本/更新说明/更新日志
+           (三端版本号 = 各自编译时刻, 可能不同步发版); 该平台条目缺失时回落顶层字段。 */
+        QJsonObject mine;
+        const QJsonArray plats = o.value(QStringLiteral("平台")).toArray();
+        for (const QJsonValue& v : plats) {
+            const QJsonObject p = v.toObject();
+            if (p.value(QStringLiteral("标识")).toString() == QString::fromLatin1(kPlatformId)) {
+                mine = p;
+                break;
+            }
+        }
+        QString latest = mine.value(QStringLiteral("版本")).toString().trimmed();
+        if (latest.isEmpty()) latest = o.value(QStringLiteral("最新版本")).toString().trimmed();
         if (pe.error != QJsonParseError::NoError || latest.isEmpty()) {
             emit checkFailed();
             return;
@@ -81,14 +104,16 @@ bool UpdateService::Check() {
             emit upToDate();
             return;
         }
-        QString url = o.value(QStringLiteral("下载地址")).toString().trimmed();
+        QString url = o.value(QStringLiteral("下载页地址")).toString().trimmed();
         if (!url.startsWith(QString::fromLatin1(kUpdateHome)))
             url = QString::fromLatin1(kUpdateHome);   /* 缺失/越界 = 官网兜底 */
-        QString notes = o.value(QStringLiteral("更新说明")).toString().trimmed();
+        QString notes = mine.value(QStringLiteral("更新说明")).toString().trimmed();
+        if (notes.isEmpty()) notes = o.value(QStringLiteral("更新说明")).toString().trimmed();
         /* 更新日志[]：官网后台「版本发布」录入的改动条目，接在更新说明后面逐条列出。
            确认卡没有滚动条、按行数长高（每行约 33 个汉字），所以最多列 6 条、单条截到 60 字；
-           完整日志在官网 /changelog，弹窗按钮就是去下载页。清单没有该字段时这里什么都不加，老清单照常工作。 */
-        const QJsonArray log = o.value(QStringLiteral("更新日志")).toArray();
+           完整日志在官网 /changelog，弹窗按钮就是去下载页。平台条目/配置没有该字段时这里什么都不加。 */
+        QJsonArray log = mine.value(QStringLiteral("更新日志")).toArray();
+        if (log.isEmpty()) log = o.value(QStringLiteral("更新日志")).toArray();
         int shown = 0;
         for (const QJsonValue& v : log) {
             if (shown >= 6) break;

@@ -127,6 +127,10 @@ void SidebarRender(QPainter& p, Layout& L, const Skin& s,
                    bool dropArmed = false, int dropGroup = -1, int dropItem = -1,
                    int hoverGroup = -1, int hoverItem = -1, int hoverHead = -1,
                    bool hoverClose = false, bool hoverCta = false, bool hoverThumb = false);
+/* 侧栏命中表唯一入口：按给定滚动偏移重算 L.sideClose / sideHits / sideHeads / thumb。
+   SidebarRender 每帧调用；滚轮/拖 thumb 改了偏移后也先调它，再 UpdateHover 就能立刻用新位置，
+   不必等下一帧重画（否则悬停仍是旧行号，滚动后高亮会留在别一行上）。 */
+void SidebarSyncHits(Layout& L, const QVector<PluginSidebarGroup>& groups, qreal sideScroll);
 /* 侧栏分组拖动落点：按指针在内容流里的位置算目标显示槽（0..N-1，跳过被拖组）。
    与 SidebarRender 的组块高同源；拖到最上=0、最下=N-1，组间/末尾都按组块中点落。 */
 int SidebarGroupDropIndex(const Layout& L, const QVector<PluginSidebarGroup>& groups,

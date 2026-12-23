@@ -211,6 +211,21 @@ void ApplyNativeShadowFrame(QWidget* w) {
 #endif
 }
 
+void SetWindowCloaked(QWidget* w, bool on) {
+#ifdef Q_OS_WIN
+    if (!w) return;
+    const HWND hwnd = reinterpret_cast<HWND>(w->winId());
+    if (!hwnd) return;
+    /* DWMWA_CLOAK=13（Win8+）：让 DWM 暂停合成该窗；窗口仍可正常映射/收曝光/绘制，
+       只是首帧画完前不显示，等首帧落背缓冲后再取消隐藏即可整帧出现。 */
+    const BOOL cloak = on ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 13, &cloak, sizeof(cloak));
+#else
+    Q_UNUSED(w);
+    Q_UNUSED(on);
+#endif
+}
+
 void SetWindowTopmost(QWidget* w, bool on) {
 #ifdef Q_OS_WIN
     /* 置顶只改 z-order：setWindowFlag(Qt::WindowStaysOnTopHint) 会先 hide 再等 show，
