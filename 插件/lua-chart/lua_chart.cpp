@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -265,7 +266,9 @@ lc::Geometry QueryGeometry(XjsWindowToken window) {
     if (lit == o.end() || !lit->second.is<picojson::object>()) return g;
     const auto& L = lit->second.get<picojson::object>();
     double w = 0, h = 0, rh = 0, hw = 0, hh = 0;
-    auto rit = L.find("行区");
+    /* 整块自绘页画布 = 列表整块区域（含右侧/底部滚动条带）：与 PaintList 传入的
+       m_L.list bounds 同尺寸，脚本铺底可盖满整个面板；行内容仍按视口虚拟绘制。 */
+    auto rit = L.find("区域");
     if (rit != L.end() && rit->second.is<picojson::array>()) {
         const auto& a = rit->second.get<picojson::array>();
         if (a.size() >= 4 && a[0].is<double>() && a[1].is<double>() &&
@@ -326,7 +329,10 @@ std::thread g_worker;
 std::mutex g_pubMu;
 std::unordered_map<XjsWindowToken, std::shared_ptr<const lc::ChartData>> g_pub;
 /* 各窗当前自绘页滚动偏移 (UI 线程在 InputCb/OnEvent 更新, PaintCb 读; 同 g_pubMu 保护) */
-std::unordered_map<XjsWindowToken, float> g_curScrollY;
+std::unordered_map<XjsWindowToken, double> g_curScrollY;
+/* 各窗有滚动事件等待 worker 回新帧 (同 g_pubMu 保护): 只在这段等待期把旧快照冻结在原屏幕位置；
+   不处理 scroll 的脚本不会产出新帧，worker 结束后清掉标记并重绘，旧快照立即按宿主平移正常滚动。 */
+std::unordered_map<XjsWindowToken, bool> g_scrollPending;
 
 struct RepaintReq { XjsWindowToken token = 0; };
 
@@ -336,16 +342,46 @@ int UiRepaint(void* p) {
     return 1;
 }
 
+void PostRepaint(XjsWindowToken token) {
+    if (!g_uiPost || !token) return;
+    RepaintReq* req = new RepaintReq{token};
+    const int rc = g_uiPost(g_ctx, &UiRepaint, req, 3000);
+    if (rc <= 0) delete req;   /* 没送达/超时：自释放；送达则 UiRepaint 里释放 */
+}
+
 void Publish(XjsWindowToken token, std::shared_ptr<const lc::ChartData> data) {
     {
         std::lock_guard<std::mutex> lk(g_pubMu);
         g_pub[token] = std::move(data);
     }
-    if (g_uiPost) {
-        RepaintReq* req = new RepaintReq{token};
-        const int rc = g_uiPost(g_ctx, &UiRepaint, req, 3000);
-        if (rc <= 0) delete req;   /* 没送达/超时：自释放；送达则 UiRepaint 里释放 */
+    PostRepaint(token);
+}
+
+/* worker 处理完一条事件后调用: 若该窗队列里已无更新的滚动事件，解除“等待滚动新帧”冻结并重绘。
+   检查队列与清标记在同一把 g_mu 下完成，避免刚入队的滚动事件被误清标记。 */
+void ClearScrollPendingIfIdle(XjsWindowToken token) {
+    if (!token) return;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        bool queued = false;
+        for (const Job& j : g_jobs) {
+            if (j.kind == JobKind::Event && j.token == token &&
+                j.ev.kind == XJS_LIST_INPUT_SCROLL) {
+                queued = true;
+                break;
+            }
+        }
+        if (!queued) {
+            std::lock_guard<std::mutex> plk(g_pubMu);
+            auto it = g_scrollPending.find(token);
+            if (it != g_scrollPending.end()) {
+                g_scrollPending.erase(it);
+                changed = true;
+            }
+        }
     }
+    if (changed) PostRepaint(token);
 }
 
 /* ---------------- 长扫描进度占位 (worker 写, UI 绘制读) ---------------- */
@@ -466,6 +502,7 @@ void ResetAll() {
         std::lock_guard<std::mutex> lk(g_pubMu);
         g_pub.clear();
         g_curScrollY.clear();
+        g_scrollPending.clear();
     }
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -490,8 +527,8 @@ int ConfigTimeoutMs() {
    图表滚动/图表内容高 = 整块自绘页当前滚动偏移与内容总高 (DIP)。 */
 struct ChartWinInfo {
     std::string script;
-    float scrollY = 0;
-    float contentH = 0;
+    double scrollY = 0;
+    double contentH = 0;
 };
 
 ChartWinInfo QueryChartWindow(XjsWindowToken w) {
@@ -509,9 +546,9 @@ ChartWinInfo QueryChartWindow(XjsWindowToken w) {
     auto sit = o.find("图表脚本");
     if (sit != o.end() && sit->second.is<std::string>()) out.script = sit->second.get<std::string>();
     auto yit = o.find("图表滚动");
-    if (yit != o.end() && yit->second.is<double>()) out.scrollY = float(yit->second.get<double>());
+    if (yit != o.end() && yit->second.is<double>()) out.scrollY = yit->second.get<double>();
     auto hit = o.find("图表内容高");
-    if (hit != o.end() && hit->second.is<double>()) out.contentH = float(hit->second.get<double>());
+    if (hit != o.end() && hit->second.is<double>()) out.contentH = hit->second.get<double>();
     return out;
 }
 
@@ -642,14 +679,25 @@ int InputCb(void*, XjsWindowToken window, const XjsListInputEvent* ev) {
     ei.mods = ev->mods;
     ei.scrollY = ev->scrollY;
     ei.contentH = ev->contentH;
+    /* 宿主事件里的 scrollY 是 float，百万行内容高 (数亿 DIP) 会丢精度。滚轮/拖动/翻页/resize
+       发生时直接向宿主窗口状态取 double 精确值并更新每窗缓存；其余指针事件用缓存值。 */
+    bool needQuery = (ev->scope == XJS_PAINT_SCOPE_BLOCK) &&
+                     (ev->kind == XJS_LIST_INPUT_SCROLL || ev->kind == XJS_LIST_INPUT_RESIZE);
+    if (ev->scope == XJS_PAINT_SCOPE_BLOCK && !needQuery) {
+        std::lock_guard<std::mutex> plk(g_pubMu);
+        auto sit = g_curScrollY.find(window);
+        if (sit != g_curScrollY.end()) ei.scrollY = sit->second;
+        else needQuery = true;
+    }
+    if (needQuery) {
+        const ChartWinInfo wi = QueryChartWindow(window);
+        ei.scrollY = wi.scrollY;
+        if (wi.contentH > 0.0) ei.contentH = wi.contentH;
+    }
     ei.index = ev->index;
     ei.checked = ev->checked;
     if (ev->inputIdUtf8) ei.inputId = ev->inputIdUtf8;
     if (ev->valueUtf8) ei.value = ev->valueUtf8;
-    if (ei.scope == XJS_PAINT_SCOPE_BLOCK) {
-        std::lock_guard<std::mutex> lk(g_pubMu);
-        g_curScrollY[window] = ei.scrollY;
-    }
     lc::Geometry resizeGeom;
     if (ei.kind == XJS_LIST_INPUT_RESIZE) {
         resizeGeom = QueryGeometry(window);
@@ -662,6 +710,11 @@ int InputCb(void*, XjsWindowToken window, const XjsListInputEvent* ev) {
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        if (ei.scope == XJS_PAINT_SCOPE_BLOCK) {
+            std::lock_guard<std::mutex> plk(g_pubMu);
+            g_curScrollY[window] = ei.scrollY;
+            if (ei.kind == XJS_LIST_INPUT_SCROLL) g_scrollPending[window] = true;
+        }
         /* 高频事件合并: MOVE / EDIT / CHANGE(控件改值) / SCROLL 只与同窗队尾最近一条同类(同 id)合并；
            不跨 CLICK/SUBMIT/Run 回头改写更早事件（否则 EDIT(a)→SUBMIT(a)→EDIT(ab) 会排成 EDIT(ab)→SUBMIT(a)）。 */
         const bool coalesce = (ei.kind == XJS_LIST_INPUT_MOVE || ei.kind == XJS_LIST_INPUT_EDIT ||
@@ -710,10 +763,13 @@ void WorkerLoop() {
         }
         if (g_stop) break;
         if (job.kind == JobKind::Event) {
-            if (job.cancel && job.cancel->load()) continue;
+            if (job.cancel && job.cancel->load()) { ClearScrollPendingIfIdle(job.token); continue; }
             auto wit = wins.find(job.token);
-            if (wit == wins.end() || !wit->second.vm.L) continue;
-            if (!job.result || !xjs_result_IsEffective(job.result)) continue;   /* 结果已随新搜索/关窗失效 */
+            if (wit == wins.end() || !wit->second.vm.L) { ClearScrollPendingIfIdle(job.token); continue; }
+            if (!job.result || !xjs_result_IsEffective(job.result)) {
+                ClearScrollPendingIfIdle(job.token);
+                continue;   /* 结果已随新搜索/关窗失效 */
+            }
             WinState& ws = wit->second;
             if (job.ev.kind == XJS_LIST_INPUT_RESIZE) {
                 /* 行区尺寸变化自动重排: 复用常驻 VM (不重载脚本、保留全局状态); 有 on_search 重跑统计布局,
@@ -729,18 +785,20 @@ void WorkerLoop() {
                     lc::VmRunEvent(&ws.vm, job.result, ws.geom, timeoutMs, job.cancel.get(), job.ev, data.get());
                 }
                 ClearProgress(job.token);
-                if (job.cancel && job.cancel->load()) continue;
+                if (job.cancel && job.cancel->load()) { ClearScrollPendingIfIdle(job.token); continue; }
                 if (!data->error.empty()) {
                     if (g_host && g_host->Log) {
                         const std::string msg = "lua-chart: resize 重排失败: " + data->error;
                         g_host->Log(g_ctx, 2, msg.c_str());
                     }
+                    ClearScrollPendingIfIdle(job.token);
                     continue;
                 }
                 Publish(job.token, data);
+                ClearScrollPendingIfIdle(job.token);
                 continue;
             }
-            if (!ws.vm.hasOnEvent) continue;
+            if (!ws.vm.hasOnEvent) { ClearScrollPendingIfIdle(job.token); continue; }
             ws.result = job.result;
             ws.vm.token = job.token;
             auto data = std::make_shared<lc::ChartData>();
@@ -749,7 +807,7 @@ void WorkerLoop() {
             ws.geom.scrollY = job.ev.scrollY;
             lc::VmRunEvent(&ws.vm, job.result, ws.geom, timeoutMs, job.cancel.get(), job.ev, data.get());
             ClearProgress(job.token);   /* 长扫描/事件结束: 撤掉进度占位 */
-            if (job.cancel && job.cancel->load()) continue;
+            if (job.cancel && job.cancel->load()) { ClearScrollPendingIfIdle(job.token); continue; }
             if (!data->error.empty()) {
                 if (g_host && g_host->Log) {
                     const std::string msg = "lua-chart: " + data->error;
@@ -772,13 +830,17 @@ void WorkerLoop() {
                     data->rowH = prev->rowH;
                     data->contentH = prev->contentH;
                     data->genScrollY = prev->genScrollY;
+                    data->viewport = prev->viewport;
                     Publish(job.token, data);
                 }
+                ClearScrollPendingIfIdle(job.token);
                 continue;
             }
             /* 只画 draw.header.*（块与行都空）同样是有效整块更新，必须发布 */
             if (!data->block.empty() || !data->rows.empty() || !data->header.empty())
                 Publish(job.token, data);
+            /* 脚本不处理 scroll 时本轮没有新块帧: 解除等待冻结并重绘，旧快照交给宿主按当前 scrollY 平移 */
+            ClearScrollPendingIfIdle(job.token);
             continue;
         }
         /* Run: 已关闭窗口的常驻 VM 释放（由 UI 线程的 windows.enum 对账列表驱动） */
@@ -951,6 +1013,10 @@ void Replay(const std::vector<lc::Cmd>& cmds, const XjsPaintOps* ops, void* pain
             break;
         case lc::CmdKind::ClipPop:
             if (ops->ClipPop) ops->ClipPop(paint);
+            break;
+        case lc::CmdKind::Icon:
+            if (ops->Icon && ops->structSize >= offsetof(XjsPaintOps, Icon) + sizeof(ops->Icon))
+                ops->Icon(paint, c.iconFileId, c.a * sx, c.b * sy + offsetY, c.c * sr);
             break;
         }
     }
@@ -1135,7 +1201,8 @@ int PaintCb(void* user, XjsWindowToken window, void* paint, const XjsPaintOps* o
         }
     }
     std::shared_ptr<const lc::ChartData> data;
-    float curScrollY = 0.0f;
+    double curScrollY = 0.0;
+    bool scrollPending = false;
     {
         std::lock_guard<std::mutex> lk(g_pubMu);
         auto it = g_pub.find(window);
@@ -1143,14 +1210,23 @@ int PaintCb(void* user, XjsWindowToken window, void* paint, const XjsPaintOps* o
         data = it->second;
         auto sit = g_curScrollY.find(window);
         if (sit != g_curScrollY.end()) curScrollY = sit->second;
+        auto pit = g_scrollPending.find(window);
+        scrollPending = pit != g_scrollPending.end();
     }
     if (!data) return 0;
     float bw = 0, bh = 0;
     if (ops->Bounds) ops->Bounds(paint, &bw, &bh);
     if (scope == XJS_PAINT_SCOPE_BLOCK) {
-        /* 声明本窗口内容总高 (0 = 旧缩放模式无滚动条): 宿主据此出滚动条并夹紧滚动偏移 */
-        if (ops->SetContentHeight && ops->structSize >= sizeof(XjsPaintOps))
-            ops->SetContentHeight(paint, data->contentH);
+        const bool viewportMode = data->viewport && data->contentH > 0.0;
+        if (viewportMode && ops->SetViewportHeight &&
+            ops->structSize >= offsetof(XjsPaintOps, SetViewportHeight) + sizeof(ops->SetViewportHeight)) {
+            /* 视口虚拟长页: 内容高 double 交给宿主滚动条, 画布坐标保持视口本地, 不预平移 */
+            ops->SetViewportHeight(paint, data->contentH);
+        } else {
+            /* 声明本窗口内容总高 (0 = 旧缩放模式无滚动条): 宿主据此出滚动条并夹紧滚动偏移 */
+            if (ops->SetContentHeight && ops->structSize >= sizeof(XjsPaintOps))
+                ops->SetContentHeight(paint, float(data->contentH));
+        }
         if (data->block.empty()) {
             if (!data->error.empty()) {
                 DrawErrorCard(ops, paint, data->error);
@@ -1159,12 +1235,14 @@ int PaintCb(void* user, XjsWindowToken window, void* paint, const XjsPaintOps* o
             /* 只画了 draw.header.*（未画块指令）也算有效整块帧，否则宿主回落普通列头导致表头指令不显示 */
             if (data->header.empty()) return 0;
         }
-        /* 整页模式: 新快照还没追上当前滚动偏移时, 把旧快照平移回它生成时的屏幕位置冻结显示,
-           避免宿主已按新 scrollY 平移而旧快照还是旧视口内容导致的背景/页脚跳位; 新快照到了 offset 自然归零。 */
-        float offsetY = 0.0f;
-        if (data->contentH > 0.0f && std::fabs(data->genScrollY - curScrollY) > 0.5f)
-            offsetY = curScrollY - data->genScrollY;
-        Replay(data->block, ops, paint, bw, bh, data->blockW, data->blockH, data->contentH > 0.0f, offsetY);
+        /* 等待 worker 产出新帧期间临时平移旧快照防露白:
+           - 传统整页 (宿主会按 scrollY 平移内容坐标): 补 curScrollY - genScrollY 抵消；
+           - 视口虚拟长页 (宿主不平移, 帧已按生成时 scrollY 画成视口坐标): 直接平移差值模拟滚动。 */
+        double offsetY = 0.0;
+        if (scrollPending && data->contentH > 0.0 && std::fabs(data->genScrollY - curScrollY) > 0.5)
+            offsetY = viewportMode ? (data->genScrollY - curScrollY) : (curScrollY - data->genScrollY);
+        Replay(data->block, ops, paint, bw, bh, data->blockW, data->blockH,
+               data->contentH > 0.0, float(offsetY));
         if (!data->error.empty()) DrawErrorBanner(ops, paint, data->error);
         return 1;
     }
@@ -1190,7 +1268,7 @@ int PaintCb(void* user, XjsWindowToken window, void* paint, const XjsPaintOps* o
 /* ==================== 导出面 ==================== */
 
 static const XjsPluginInfo s_info = {
-    XJS_PLUGIN_ABI_VERSION, sizeof(XjsPluginInfo), "lua-chart", "1.1.0"
+    XJS_PLUGIN_ABI_VERSION, sizeof(XjsPluginInfo), "lua-chart", "1.2.0"
 };
 
 extern "C" XJS_PLUGIN_EXPORT const XjsPluginInfo* XJS_PLUGIN_CALL XjsPlugin_GetInfo(void) {
@@ -1249,6 +1327,7 @@ extern "C" XJS_PLUGIN_EXPORT int XJS_PLUGIN_CALL XjsPlugin_Init(XjsPluginCtx* ct
         std::lock_guard<std::mutex> lk(g_pubMu);
         g_pub.clear();
         g_curScrollY.clear();
+        g_scrollPending.clear();
     }
     g_worker = std::thread(&WorkerLoop);
     lc::SetSearchRunner(&RunSearchFromLua, nullptr);
@@ -1290,6 +1369,7 @@ extern "C" XJS_PLUGIN_EXPORT void XJS_PLUGIN_CALL XjsPlugin_Shutdown(XjsPluginCt
         std::lock_guard<std::mutex> lk(g_pubMu);
         g_pub.clear();
         g_curScrollY.clear();
+        g_scrollPending.clear();
     }
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -1377,6 +1457,7 @@ extern "C" XJS_PLUGIN_EXPORT void XJS_PLUGIN_CALL XjsPlugin_OnEvent(
     {
         std::lock_guard<std::mutex> lk(g_pubMu);
         g_curScrollY[window] = geom.scrollY;
+        g_scrollPending.erase(window);
         for (auto it = g_pub.begin(); it != g_pub.end();) {
             if (std::find(alive.begin(), alive.end(), it->first) == alive.end())
                 it = g_pub.erase(it);
@@ -1388,6 +1469,12 @@ extern "C" XJS_PLUGIN_EXPORT void XJS_PLUGIN_CALL XjsPlugin_OnEvent(
                 sit = g_curScrollY.erase(sit);
             else
                 ++sit;
+        }
+        for (auto pit = g_scrollPending.begin(); pit != g_scrollPending.end();) {
+            if (std::find(alive.begin(), alive.end(), pit->first) == alive.end())
+                pit = g_scrollPending.erase(pit);
+            else
+                ++pit;
         }
     }
 }

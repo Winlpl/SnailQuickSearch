@@ -1,12 +1,19 @@
 -- 统计面板：@图表:统计面板.lua
--- 演示 draw.pie/circle/line/rect/text + draw.content 长页面滚动
-stats = stats or nil
-statsSelBig = statsSelBig or 0
-runs = (runs or 0) + 1
-local COLORS = { "accent", "accent2", "ok", "warn", "err", "hl", "#8b5cf6", "#06b6d4" }
+-- 全量聚合概览（宿主 C++ 原生扫描，不采样）：扩展名占比、评分分布、目录占用 Top、最大文件榜
+st_data = st_data or nil
+st_big = st_big or {}
+st_hover = st_hover or 0
+st_sel = st_sel or -1
+st_hoverExt = st_hoverExt or 0
+st_msg = st_msg or ""
+st_bigY = st_bigY or 0
+st_bigRowH = 30
+st_extHits = st_extHits or {}
 
--- UTF-8 安全截断 (避免长路径把右侧数值挤出画布)
-local function clip(s, maxChars)
+local COLORS = { "accent", "accent2", "ok", "warn", "err", "hl", "#8b5cf6", "#06b6d4", "#64748b" }
+local fit = fmt.clip
+
+local function clipChars(s, maxChars)
   local out, n = {}, 0
   for ch in string.gmatch(s, "[%z\1-\127\194-\244][\128-\191]*") do
     n = n + 1
@@ -18,154 +25,244 @@ end
 
 local function shortDir(p)
   local m = string.match(p, "([^\\/]+)[\\/]*$")
-  return clip(m or p, 18)
+  return clipChars(m or p, 20)
 end
 
 local function render(view, draw)
   local w, h = view.width, view.height
   local sy = view.scrollY or 0
-  local st = stats or { total = 0, files = 0, exts = {}, extTotal = 0, dirs = {}, big = {}, ratings = { 0,0,0,0,0,0,0,0,0,0 } }
-  local contentH = 900
-  draw.content(contentH)
-  draw.rect(0, 0, w, contentH, { color = "bg1" })
+  draw.rect(0, -4000, w, 14000, { color = "bg1" })
+  st_extHits = {}
+  local st = st_data or {
+    total = 0, files = 0, dirs = 0, sum = 0,
+    exts = {}, ratings = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, dirsTop = {},
+  }
+
   local hh = view.headerHeight or 0
   if hh > 0 then
     local hw = view.headerWidth or w
     local hy = math.max(2, math.floor((hh - 18) / 2))
-    draw.header.text(14, hy, "统计面板 · 第 " .. runs .. " 次 · 共 " .. st.total .. " 项 / 文件 " .. st.files .. " 个", { size = "dim", color = "text" })
+    draw.header.text(14, hy,
+      fit("统计面板 · 全量 " .. fmt.num(st.total) .. " 项 · 文件 " .. fmt.num(st.files) ..
+          " 个 · 目录 " .. fmt.num(st.dirs) .. " 个 · 合计 " .. fmt.size(st.sum),
+          math.max(80, hw - 220)),
+      { size = "dim", color = "text" })
     if hw >= 460 then
-      draw.header.text(hw - 14, hy, "滚轮浏览 · 点击最大文件榜触发预览", { size = "dim", color = "textDim", align = "right" })
+      draw.header.text(hw - 14, hy, "悬停高亮 · 点击最大文件预览 · 右键取消",
+                       { size = "dim", color = "textDim", align = "right" })
     end
     draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
   end
-  draw.text(24, 18, "统计面板 · 第 " .. runs .. " 次", { size = "row", color = "text" })
-  draw.text(24, 46, "共 " .. st.total .. " 项，其中文件 " .. st.files .. " 个", { size = "dim", color = "textDim" })
 
-  -- 扩展名占比环形饼图
-  local cx, cy, r = 140, 190, 86
-  if #st.exts > 0 then
+  -- 概览指标卡
+  local cards = {
+    { label = "结果总数", val = fmt.num(st.total), col = "text" },
+    { label = "文件数", val = fmt.num(st.files), col = "accent" },
+    { label = "目录数", val = fmt.num(st.dirs), col = "accent2" },
+    { label = "文件总大小", val = fmt.size(st.sum), col = "warn" },
+  }
+  local nCard = #cards
+  local cardGap = 10
+  local cardW = math.floor((w - 36 - (nCard - 1) * cardGap) / nCard)
+  local y = 14
+  for i, c in ipairs(cards) do
+    local cx = 18 + (i - 1) * (cardW + cardGap)
+    draw.rect(cx, y, cardW, 58, { color = "panel2", radius = 10 })
+    draw.rect(cx + 0.5, y + 0.5, cardW - 1, 57, { color = "border", fill = false, width = 1, radius = 10 })
+    draw.text(cx + 12, y + 9, c.label, { size = "tiny", color = "textDim" })
+    draw.text(cx + 12, y + 27, fit(c.val, cardW - 20), { size = "row", color = c.col })
+  end
+  y = y + 74
+
+  -- 扩展名占比环形饼图 + 图例
+  local exts = st.exts or {}
+  local topExt, otherN, otherSize = {}, 0, 0
+  for i, e in ipairs(exts) do
+    if i <= 8 then topExt[#topExt + 1] = { k = e.k, n = e.n, size = e.size }
+    else otherN = otherN + e.n; otherSize = otherSize + (e.size or 0) end
+  end
+  if otherN > 0 then topExt[#topExt + 1] = { k = "其他", n = otherN, size = otherSize } end
+  local extTotal = 0
+  for _, e in ipairs(topExt) do extTotal = extTotal + e.n end
+  local pieR = 68
+  local pcx, pcy = 18 + pieR + 6, y + pieR + 8
+  if #topExt > 0 then
     local start = -90
-    for i, e in ipairs(st.exts) do
-      local sweep = 360 * e.n / math.max(1, st.extTotal)
-      draw.pie(cx, cy, r, start, sweep, { color = COLORS[(i - 1) % #COLORS + 1], alpha = 0.9 })
+    for i, e in ipairs(topExt) do
+      local sweep = 360 * e.n / math.max(1, extTotal)
+      local col = COLORS[(i - 1) % #COLORS + 1]
+      draw.pie(pcx, pcy, pieR, start, sweep, { color = col, alpha = 0.92 })
       start = start + sweep
     end
   else
-    draw.circle(cx, cy, r, { color = "border" })
+    draw.circle(pcx, pcy, pieR, { color = "border" })
   end
-  draw.circle(cx, cy, r * 0.42, { color = "bg1" })
-  draw.text(cx, cy - 8, tostring(st.files), { size = "dim", color = "text", align = "center" })
-  draw.text(cx, cy + 10, "文件", { size = "tiny", color = "textDim", align = "center" })
-  local ly = 122
-  for i, e in ipairs(st.exts) do
+  draw.circle(pcx, pcy, pieR * 0.46, { color = "bg1" })
+  draw.text(pcx, pcy - 15, fmt.num(st.files), { size = "dim", color = "text", align = "center" })
+  draw.text(pcx, pcy + 6, "文件", { size = "tiny", color = "textDim", align = "center" })
+
+  local legendX = pcx + pieR + 24
+  local legendY = y + 4
+  local legendCols = 1
+  local legendW = math.max(130, w - legendX - 18)
+  if legendW >= 360 then legendCols = 2 end
+  local colW = math.floor(legendW / legendCols)
+  local ly = legendY
+  for i, e in ipairs(topExt) do
     local col = COLORS[(i - 1) % #COLORS + 1]
-    draw.rect(270, ly + 4, 12, 12, { color = col, radius = 3 })
-    draw.text(290, ly + 1, "." .. e.k, { size = "dim", color = "text" })
-    draw.text(360, ly + 1, tostring(e.n) .. "  (" .. string.format("%.1f%%", e.n * 100 / math.max(1, st.extTotal)) .. ")", { size = "dim", color = "textDim" })
-    ly = ly + 24
+    local colIdx = (i - 1) % legendCols
+    local rowIdx = math.floor((i - 1) / legendCols)
+    local lx = legendX + colIdx * colW
+    local yy = legendY + rowIdx * 24
+    local hot = (st_hoverExt == i)
+    st_extHits[#st_extHits + 1] = { x = lx - 4, y = yy - 2, w = colW - 6, h = 22, idx = i }
+    if hot then
+      draw.rect(lx - 4, yy - 2, colW - 6, 22, { color = "accent", alpha = 0.10, radius = 5 })
+    end
+    draw.rect(lx, yy + 4, 11, 11, { color = col, radius = 3 })
+    draw.text(lx + 17, yy + 1, "." .. e.k, { size = "dim", color = "text" })
+    draw.text(lx + colW - 12, yy + 1,
+              fmt.num(e.n) .. " · " .. string.format("%.1f%%", e.n * 100 / math.max(1, extTotal)),
+              { size = "tiny", color = "textDim", align = "right" })
   end
+  if legendCols == 1 then ly = legendY + #topExt * 24 end
+  y = math.max(pcy + pieR + 22, ly + 18)
 
   -- 评分分布柱状图
-  local bx, by, bw, bh = math.max(470, w - 350), 130, 310, 100
-  if bx + bw <= w - 16 then
-    draw.text(bx, by - 22, "评分分布", { size = "dim", color = "textDim" })
-    draw.line(bx, by + bh, bx + bw, by + bh, { color = "border", width = 1 })
-    local maxR = 1
-    for _, n in ipairs(st.ratings) do if n > maxR then maxR = n end end
-    local colW = (bw - 30) / 10
-    for i, n in ipairs(st.ratings) do
-      local x = bx + 10 + (i - 1) * colW
-      local hh = math.max(2, (bh - 18) * n / maxR)
-      draw.rect(x, by + bh - hh, colW - 6, hh, { color = "accent", alpha = 0.85, radius = 3 })
-      draw.text(x + (colW - 6) / 2, by + bh + 4, tostring(i * 10 - 5), { size = "tiny", color = "textDim", align = "center" })
-    end
+  draw.text(18, y, "评分分布", { size = "dim", color = "text" })
+  y = y + 24
+  local bx, bw, bh = 18, math.max(160, w - 36), 88
+  draw.rect(bx, y, bw, bh, { color = "panel", radius = 8 })
+  draw.line(bx + 26, y + bh - 22, bx + bw - 12, y + bh - 22, { color = "border", width = 1 })
+  local ratings = st.ratings or {}
+  local maxR = 1
+  for _, n in ipairs(ratings) do if n > maxR then maxR = n end end
+  local colW = (bw - 44) / 10
+  for i = 1, 10 do
+    local n = ratings[i] or 0
+    local x = bx + 22 + (i - 1) * colW
+    local hgt = math.max(2, (bh - 30) * n / maxR)
+    draw.rect(x, y + bh - 22 - hgt, colW - 6, hgt, { color = "accent", alpha = 0.85, radius = 3 })
+    draw.text(x + (colW - 6) / 2, y + bh - 18, tostring(i * 10 - 5),
+              { size = "tiny", color = "textDim", align = "center" })
   end
+  y = y + bh + 20
 
-  -- 目录占用 Top 横条
-  local y = 300
-  draw.text(24, y, "目录占用 Top " .. #st.dirs, { size = "row", color = "text" })
-  y = y + 30
+  -- 目录占用 Top
+  local dirs = st.dirsTop or {}
+  local topDirs = {}
+  for i = 1, math.min(#dirs, 12) do topDirs[#topDirs + 1] = dirs[i] end
+  draw.text(18, y, "目录占用 Top " .. #topDirs, { size = "dim", color = "text" })
+  y = y + 24
   local maxD = 1
-  for _, d in ipairs(st.dirs) do if d.size > maxD then maxD = d.size end end
-  local barW = math.max(60, w - 420)
-  for i, d in ipairs(st.dirs) do
-    draw.text(24, y + 2, i .. ". " .. d.short, { size = "dim", color = "text" })
-    draw.rect(230, y + 4, math.max(4, barW * d.size / maxD), 14, { color = "accent", alpha = 0.75, radius = 4 })
-    draw.text(240 + barW, y + 2, fmt.size(d.size), { size = "dim", color = "textDim" })
-    y = y + 26
+  for _, d in ipairs(topDirs) do if d.size > maxD then maxD = d.size end end
+  local barX = 210
+  local barW = math.max(60, w - barX - 110)
+  for i, d in ipairs(topDirs) do
+    draw.text(18, y + 1, i .. ". " .. shortDir(d.folder), { size = "tiny", color = "textDim" })
+    draw.rect(barX, y + 5, math.max(3, barW * d.size / maxD), 12, { color = "accent2", alpha = 0.8, radius = 4 })
+    draw.text(barX + barW + 8, y + 1, fmt.size(d.size), { size = "tiny", color = "textDim" })
+    y = y + 22
+  end
+  y = y + 14
+
+  -- 最大文件榜（真实图标 + 悬停 + 选中）
+  draw.text(18, y, "最大文件 Top " .. #st_big, { size = "dim", color = "text" })
+  y = y + 26
+  st_bigY = y
+  if #st_big == 0 then
+    draw.text(18, y, "（没有文件）", { size = "dim", color = "textDim" })
+    y = y + 28
+  else
+    for i, f in ipairs(st_big) do
+      local ry = y + (i - 1) * st_bigRowH
+      local selected = (st_sel == f.id)
+      local hot = (st_hover == i)
+      if selected then
+        draw.rect(10, ry, w - 20, st_bigRowH - 2, { color = "accent", alpha = 0.18, radius = 6 })
+        draw.rect(10.5, ry + 0.5, w - 21, st_bigRowH - 3,
+                  { color = "accent", fill = false, width = 1.2, radius = 6 })
+      elseif hot then
+        draw.rect(10, ry, w - 20, st_bigRowH - 2, { color = "accent", alpha = 0.09, radius = 6 })
+        draw.rect(10.5, ry + 0.5, w - 21, st_bigRowH - 3,
+                  { color = "borderStrong", fill = false, width = 1, radius = 6 })
+      elseif i % 2 == 0 then
+        draw.rect(10, ry, w - 20, st_bigRowH - 2, { color = "panel2", alpha = 0.55, radius = 6 })
+      end
+      draw.icon(f.id, 18, ry + 5, 20)
+      draw.text(44, ry + 6, fmt.clip(i .. ". " .. (f.name or ""), math.max(80, w - 180)),
+                { size = "dim", color = selected and "accent" or "text" })
+      draw.text(w - 22, ry + 6, fmt.size(f.size or 0),
+                { size = "dim", color = "textDim", align = "right" })
+    end
+    y = y + #st_big * st_bigRowH
   end
 
-  -- 最大文件榜
-  y = math.max(y + 14, 480)
-  draw.text(24, y, "最大文件 Top " .. #st.big, { size = "row", color = "text" })
-  y = y + 30
-  for i, f in ipairs(st.big) do
-    if statsSelBig == i then
-      draw.rect(16, y - 2, math.max(120, w - 40), 22, { color = "accent", alpha = 0.16, radius = 4 })
-    end
-    draw.text(24, y, i .. ". " .. f.short, { size = "dim", color = "text" })
-    draw.text(math.max(24, w - 150), y, fmt.size(f.size), { size = "dim", color = "textDim" })
-    y = y + 24
-  end
+  local contentH = math.max(y + 28, 340)
+  draw.content(contentH)
+  -- 背景已提前提供视口底色；顶部空白区域再铺一次，避免未绘区域露旧帧
   draw.rect(0, sy + h - 30, w, 30, { color = "bg1" })
-  draw.text(24, sy + h - 24, "滚轮 / 滚动条查看完整面板", { size = "dim", color = "textDim" })
+  draw.text(18, sy + h - 24, st_msg ~= "" and st_msg or "全量聚合由宿主原生扫描完成 · 滚轮查看完整面板",
+            { size = "dim", color = "textDim" })
 end
 
 function on_search(files, view, draw)
-  local total = files.count()
-  local n = math.min(total, 20000)
-  local counts, exts = {}, {}
-  local dirsMap, dirs = {}, {}
-  local ratings = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
-  local big, bigMin, filesN, extTotal = {}, 0, 0, 0
-  for i = 0, n - 1 do
-    local f = files.get(i)
-    if not f.isdir then
-      filesN = filesN + 1
-      local k = f.ext ~= "" and string.lower(f.ext) or "(无)"
-      if not counts[k] then counts[k] = 0; exts[#exts + 1] = k end
-      counts[k] = counts[k] + 1
-      extTotal = extTotal + 1
-      local r = math.floor((f.rating or 0) / 10) + 1
-      if r < 1 then r = 1 elseif r > 10 then r = 10 end
-      ratings[r] = ratings[r] + 1
-      local dk = (f.folder ~= "" and f.folder) or "(未知)"
-      if not dirsMap[dk] then dirsMap[dk] = 0; dirs[#dirs + 1] = dk end
-      dirsMap[dk] = dirsMap[dk] + f.size
-      if #big < 10 or f.size > bigMin then
-        big[#big + 1] = { id = f.id, name = f.name, size = f.size }
-        table.sort(big, function(a, b) return a.size > b.size end)
-        while #big > 10 do table.remove(big) end
-        bigMin = big[#big].size
-      end
-    end
+  local s = files.summary()
+  st_data = s
+  st_big = {}
+  for _, it in ipairs(s.big or {}) do
+    local f = files.get(it.idx, "name")
+    st_big[#st_big + 1] = { id = it.id, name = f and f.name or "", size = it.size }
   end
-  table.sort(exts, function(a, b) return counts[a] > counts[b] end)
-  local topExt = {}
-  for i = 1, math.min(#exts, 8) do topExt[#topExt + 1] = { k = exts[i], n = counts[exts[i]] } end
-  table.sort(dirs, function(a, b) return dirsMap[a] > dirsMap[b] end)
-  local topDir = {}
-  for i = 1, math.min(#dirs, 8) do topDir[#topDir + 1] = { short = shortDir(dirs[i]), size = dirsMap[dirs[i]] } end
-  for _, f in ipairs(big) do f.short = clip(f.name, 30) end
-  stats = { total = total, files = filesN, exts = topExt, extTotal = extTotal, dirs = topDir, big = big, ratings = ratings }
-  statsSelBig = 0
+  st_hover = 0
+  st_sel = -1
+  st_hoverExt = 0
+  st_msg = "全量统计完成：" .. fmt.num(s.total) .. " 项，文件 " .. fmt.num(s.files) .. " 个"
   render(view, draw)
 end
 
 function on_event(ev, view, draw)
+  if ev.type == "scroll" then render(view, draw); return end
+  if ev.type == "move" then
+    local hov, hovExt = 0, 0
+    for _, r in ipairs(st_extHits) do
+      if ev.x >= r.x and ev.x <= r.x + r.w and ev.y >= r.y and ev.y <= r.y + r.h then hovExt = r.idx; break end
+    end
+    if ev.y >= st_bigY and st_bigY > 0 and #st_big > 0 then
+      local idx = math.floor((ev.y - st_bigY) / st_bigRowH) + 1
+      if idx >= 1 and idx <= #st_big then hov = idx end
+    end
+    if hov ~= st_hover or hovExt ~= st_hoverExt then
+      st_hover, st_hoverExt = hov, hovExt
+      render(view, draw)
+    end
+    return
+  end
+  if ev.type == "leave" then
+    if st_hover ~= 0 or st_hoverExt ~= 0 then
+      st_hover, st_hoverExt = 0, 0
+      render(view, draw)
+    end
+    return
+  end
   if ev.type == "click" then
-    if stats and #stats.big > 0 then
-      local ys = math.max(300 + 30 + #stats.dirs * 26 + 14, 480) + 30
-      if ev.y >= ys then
-        local idx = math.floor((ev.y - ys) / 24) + 1
-        if idx >= 1 and idx <= #stats.big then
-          statsSelBig = idx
-          files.select(stats.big[idx].id)   -- 点击最大文件榜: 像列表行一样选中并触发预览
-        end
+    if ev.y >= st_bigY and st_bigY > 0 and #st_big > 0 then
+      local idx = math.floor((ev.y - st_bigY) / st_bigRowH) + 1
+      if idx >= 1 and idx <= #st_big then
+        st_sel = st_big[idx].id
+        st_msg = "选中：" .. st_big[idx].name .. " · " .. fmt.size(st_big[idx].size)
+        files.select(st_sel)
+      else
+        st_sel = -1
       end
     end
     render(view, draw)
     return
   end
-  if ev.type == "scroll" then render(view, draw); return end
+  if ev.type == "right_click" then
+    st_sel = -1
+    st_msg = "已取消选中"
+    render(view, draw)
+    return
+  end
 end

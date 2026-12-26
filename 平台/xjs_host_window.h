@@ -549,6 +549,8 @@ private:
     /* list.paint 交互事件: 组装 XjsListInputEvent 并转发给已注册插件 (窗口坐标已由调用方换算成画布 DIP) */
     void SendListInput(int kind, int scope, int rowIndex, int rowFileId, const QPointF& canvasPt,
                        int button = 0, int wheelDelta = 0, Qt::KeyboardModifiers mods = {});
+    /* 整块自绘页指针点换算: 普通整页 = 视口点 + 滚动偏移 (内容坐标); 视口虚拟长页 = 视口本地坐标 */
+    QPointF ChartBlockPoint(const QPointF& cp, const QRectF& listRect) const;
     /* 清掉指针进入/按下跟踪; sendLeave=true 时补发 LEAVE (退出图表视图/离开列表区) */
     void ResetListPointerState(bool sendLeave);
     /* 宿主浮层统一层级: 插件面板 < @候选 < 模态 < Toast; list.paint 控件 Sync 后调一次,

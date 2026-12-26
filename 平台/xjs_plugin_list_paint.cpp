@@ -9,6 +9,7 @@
  *   + 重入闸 (SetCallback/Repaint/PaintList) 兜住最危险的路径。
  */
 #include "xjs_plugin_runtime.h"
+#include "xunjieso.h"
 #include "xjs_plugin_window_port.h"
 #include "xjs_plugin_host.h"
 
@@ -47,6 +48,8 @@ struct PaintCtx {
     const XjsPaintOps* ops = nullptr;   /* 供 Input 校验；当前帧输入框暂存表由 window 查 */
     qreal scrollY = 0;                  /* BLOCK 自绘页当前滚动偏移 (DIP; 绘制已由 PaintList 平移，Input 要自己扣) */
     qreal* contentH = nullptr;          /* BLOCK 自绘页内容总高输出 (SetContentHeight 写入; 行模式 nullptr) */
+    bool* viewportLocalOut = nullptr;   /* SetViewportHeight 命中后写 true (供宿主输入坐标保留视口坐标) */
+    bool viewportLocal = false;         /* 本帧脚本声明了视口虚拟长页: 绘点撤回预平移, 坐标恒为视口坐标 */
     int clipDepth = 0;                  /* 脚本 ClipPush/ClipPop 配平计数；残留/多弹由宿主补收 */
 };
 
@@ -246,7 +249,8 @@ void OpInput(void* paint, const char* idUtf8, float x, float y, float w, float h
     s.id = id;
     /* 脚本给的是内容坐标 (自绘页滚动后 y 为内容 y)：换成窗口坐标要减当前滚动量；
        滚出列表视口 (整框不完全可见) 的输入框不叠加，避免浮在表头/侧栏上。 */
-    s.rect = QRectF(c->bounds.topLeft() + QPointF(x, y - c->scrollY), QSizeF(w, h));
+    s.rect = QRectF(c->bounds.topLeft() + QPointF(x, c->viewportLocal ? y : y - c->scrollY),
+                    QSizeF(w, h));
     const QRectF& vb = c->bounds;
     if (s.rect.left() < vb.left() - 0.5 || s.rect.top() < vb.top() - 0.5 ||
         s.rect.right() > vb.right() + 0.5 || s.rect.bottom() > vb.bottom() + 0.5)
@@ -262,6 +266,44 @@ void OpInput(void* paint, const char* idUtf8, float x, float y, float w, float h
 void OpSetContentHeight(void* paint, float h) {
     PaintCtx* c = Ctx(paint);
     if (c && c->contentH) *c->contentH = h > 0.0f ? double(h) : 0.0;
+}
+
+/* 视口虚拟长页: 声明 double 内容总高, 滚动条由宿主管理, 但绘制改回视口坐标
+   (抵消 PaintList 预平移的 -scrollY); 供百万行实时虚表避免 float 大坐标精度丢失。 */
+void OpSetViewportHeight(void* paint, double h) {
+    PaintCtx* c = Ctx(paint);
+    if (!c || !c->p || !c->contentH) return;
+    *c->contentH = h > 0.0 ? h : 0.0;
+    if (c->viewportLocalOut) *c->viewportLocalOut = true;
+    if (!c->viewportLocal) {
+        c->viewportLocal = true;
+        if (c->scrollY != 0.0) c->p->translate(0, c->scrollY);
+    }
+}
+
+/* 系统文件图标: 走引擎异步图标管线 (未就绪先画默认占位图, DRAW_ICON 广播重绘后换真图)。 */
+void OpIcon(void* paint, int fileId, float x, float y, float size) {
+    PaintCtx* c = Ctx(paint);
+    if (!c || !c->p || fileId < 0 || !(size > 0.0f) || !c->window) return;
+    if (!Port() || !Port()->HasWindow(c->window)) return;
+    xjs_result* result = static_cast<xjs_result*>(Port()->ResultHandle(c->window));
+    if (!result) return;
+    const int itemIndex = ::xjs_result_GetFileIdIndex(result, fileId);
+    if (itemIndex < 0) return;
+    QPainter& p = *c->p;
+    const qreal scale = p.worldTransform().m11() > 0.01 ? p.worldTransform().m11() : 1.0;
+    const int wantPx = qMax(1, int(size * scale + 0.5));
+    /* 统一到少量缓存档位，避免各脚本 DIP 不同把引擎图标缓存打散 */
+    const int reqPx = wantPx <= 16 ? 16 : (wantPx <= 32 ? 32 : (wantPx <= 48 ? 48 : 64));
+    int len = 0;
+    const void* data = ::xjs_result_GetFileIco(result, fileId, itemIndex, reqPx, &len, "lua-chart");
+    if (!data || len <= 0) return;
+    const QImage img = QImage::fromData(static_cast<const uchar*>(data), len, "PNG");
+    if (img.isNull()) return;
+    p.save();
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.drawImage(QRectF(x, y, size, size), img);
+    p.restore();
 }
 
 /* 表单控件声明 (select/checkbox/radio/toggle/slider/spin): 与 Input 同一套坐标/收集/视口裁剪 */
@@ -281,7 +323,8 @@ void OpControl(void* paint, int kind, const char* idUtf8, float x, float y, floa
     s.rowFileId = c->rowFileId;
     s.kind = kind;
     s.id = id;
-    s.rect = QRectF(c->bounds.topLeft() + QPointF(x, y - c->scrollY), QSizeF(w, h));
+    s.rect = QRectF(c->bounds.topLeft() + QPointF(x, c->viewportLocal ? y : y - c->scrollY),
+                    QSizeF(w, h));
     const QRectF& vb = c->bounds;
     if (s.rect.left() < vb.left() - 0.5 || s.rect.top() < vb.top() - 0.5 ||
         s.rect.right() > vb.right() + 0.5 || s.rect.bottom() > vb.bottom() + 0.5)
@@ -301,7 +344,9 @@ const XjsPaintOps kOps = {
     &OpScope, &OpBounds, &OpRowIndex, &OpRowFileId,
     &OpInput,
     &OpSetContentHeight,
-    &OpControl
+    &OpControl,
+    &OpSetViewportHeight,
+    &OpIcon
 };
 
 /* ---------------- list.paint QueryApi ---------------- */
@@ -427,7 +472,8 @@ void PluginHost::EndListPaintFrame(XjsWindowToken window) {
 }
 
 int PluginHost::PaintList(XjsWindowToken window, int scope, int rowIndex, int rowFileId,
-                          QPainter& p, const QRectF& bounds, qreal scrollY, qreal* contentH) {
+                          QPainter& p, const QRectF& bounds, qreal scrollY, qreal* contentH,
+                          bool* viewportLocal) {
     if (!IsUiThread() || t_paintDepth > 0 || bounds.width() <= 0 || bounds.height() <= 0)
         return 0;
     PaintCtx ctx;
@@ -439,6 +485,8 @@ int PluginHost::PaintList(XjsWindowToken window, int scope, int rowIndex, int ro
     ctx.window = window;
     ctx.scrollY = scrollY;
     ctx.contentH = contentH;
+    ctx.viewportLocalOut = viewportLocal;
+    if (viewportLocal) *viewportLocal = false;
     int hit = 0;
     ++t_paintDepth;
     p.save();

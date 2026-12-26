@@ -1000,6 +1000,15 @@ typedef struct XjsPaintOps {
                                     float x, float y, float w, float h,
                                     const char* valueUtf8, const char* labelUtf8,
                                     const char* optionsJsonUtf8, int flags);
+    /* 声明视口虚拟长页 (scope=BLOCK, 2026-12-26 表尾追加):
+       h > 0 = 内容总高 (DIP, double, 支持数亿像素/百万行); 宿主据此出滚动条、夹紧并回传滚动偏移,
+       但【不按 scrollY 平移绘制】—— 画布坐标始终是视口坐标 (原点 = 列表区左上), 脚本按
+       view.scrollY / ev.scrollY 自行只画可见区, 避免大偏移 float 精度丢失。
+       BLOCK 指针事件坐标同样保持视口坐标; 不可与 SetContentHeight 同帧混用 (后调用者生效)。 */
+    void (XJS_PLUGIN_CALL *SetViewportHeight)(void* paint, double h);
+    /* 绘制系统文件图标 (2026-12-26 表尾追加): fileId = 引擎文件 ID, (x, y) = 图标左上角 DIP,
+       size = 宽高 DIP。宿主走引擎异步图标管线: 未就绪先出默认占位图标, 真实图标就绪后自动重绘。 */
+    void (XJS_PLUGIN_CALL *Icon)(void* paint, int fileId, float x, float y, float size);
 } XjsPaintOps;
 
 /* XjsPaintOps::Control 的控件类型 (2026-12-24 四批) */

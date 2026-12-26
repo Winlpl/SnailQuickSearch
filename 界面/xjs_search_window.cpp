@@ -1573,8 +1573,11 @@ void XjsSearchWindow::Paint(Canvas& c) {
     bool chartPainted = false;
     if (m_chartView && m_listPaintHook && m_L.list.width() > 0 && m_L.list.height() > 0) {
         qreal contentH = 0;
-        chartPainted = m_listPaintHook(p, 0, -1, -1, m_L.list, m_chartScrollY, &contentH) > 0;
+        bool viewportLocal = false;
+        chartPainted = m_listPaintHook(p, 0, -1, -1, m_L.list, m_chartScrollY, &contentH,
+                                       &viewportLocal) > 0;
         m_chartContentH = contentH > 0 ? contentH : 0;
+        m_chartViewportLocal = chartPainted && viewportLocal;
         const qreal maxScroll = ChartMaxScroll();
         if (m_chartScrollY > maxScroll) m_chartScrollY = maxScroll;
         if (m_chartScrollY < 0) m_chartScrollY = 0;
@@ -1589,7 +1592,7 @@ void XjsSearchWindow::Paint(Canvas& c) {
         /* 整块视图顶部原表头带 (listHead): 宿主不画列头, 插件可用 scope=2 (XJS_PAINT_SCOPE_HEADER)
            在此画标题/摘要/提示; 没画就保持空白底色 */
         if (chartPainted && m_L.listHead.height() > 0)
-            m_listPaintHook(p, 2, -1, -1, m_L.listHead, 0, nullptr);
+            m_listPaintHook(p, 2, -1, -1, m_L.listHead, 0, nullptr, nullptr);
     }
     if (!chartPainted) {
     if (!gridView) {
@@ -1622,7 +1625,7 @@ void XjsSearchWindow::Paint(Canvas& c) {
         if (m_listPaintHook) {
             const ListPaintHook& hook = m_listPaintHook;
             st.onRowPaint = [&hook](QPainter& qp, int rowIdx, int fileId, const QRectF& rowRect) {
-                hook(qp, 1, rowIdx, fileId, rowRect, 0, nullptr);
+                hook(qp, 1, rowIdx, fileId, rowRect, 0, nullptr, nullptr);
             };
         }
         if (gridView) GridRender(p, m_L, s, st);

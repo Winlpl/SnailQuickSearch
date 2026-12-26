@@ -444,7 +444,7 @@ public:
        scrollY = 整块自绘页当前滚动偏移 (DIP; 行模式恒 0); contentH = 整块自绘页声明的内容总高
        (宿主传给插件 ops->SetContentHeight 收集, 插件没声明 = 0 → 按视口缩放无滚动条)。 */
     using ListPaintHook = std::function<int(QPainter&, int, int, int, const QRectF&, qreal scrollY,
-                                             qreal* contentH)>;
+                                             qreal* contentH, bool* viewportLocal)>;
     void SetListPaintHook(ListPaintHook hook) { m_listPaintHook = std::move(hook); }
     bool HasListPaintHook() const { return bool(m_listPaintHook); }
     /* 整块图表视图开关 (每窗瞬态; 宿主 ☰ 菜单切换; 仅 list.paint 插件可用时开启) */
@@ -453,6 +453,7 @@ public:
         if (!on) {
             m_chartScrollY = 0;
             m_chartContentH = 0;
+            m_chartViewportLocal = false;
             m_chartSbHover = false;
             m_chartSbDrag = false;
         }
@@ -462,6 +463,7 @@ public:
        内容坐标 = 视口坐标 + ChartScrollY(); 宿主按 scrollY 平移绘制并叠画右侧滚动条。 */
     qreal ChartScrollY() const { return m_chartScrollY; }
     qreal ChartContentH() const { return m_chartContentH; }
+    bool  ChartViewportLocal() const { return m_chartViewportLocal; }
     qreal ChartMaxScroll() const;
     bool  ChartScrollable() const;
     bool  ChartScrollGeom(ScrollGeom* g) const;
@@ -797,6 +799,7 @@ AppWindowConfig* m_cfg = nullptr;   /* 宿主注入的每窗显示配置（窗�
     bool m_chartView = false;        /* 整块图表视图 (每窗瞬态; 宿主 ☰ 菜单切换) */
     qreal m_chartScrollY = 0;        /* 整块自绘页滚动偏移 (DIP; 只有脚本声明内容高才可滚) */
     qreal m_chartContentH = 0;       /* 整块自绘页内容总高 (DIP; 上一帧插件声明值; 0 = 未声明) */
+    bool  m_chartViewportLocal = false; /* 上一帧插件声明视口虚拟长页 (SetViewportHeight): 输入坐标保持视口坐标 */
     bool m_chartSbHover = false;     /* 自绘页滚动条悬停/拖动态 (只影响 thumb 配色) */
     bool m_chartSbDrag = false;
 

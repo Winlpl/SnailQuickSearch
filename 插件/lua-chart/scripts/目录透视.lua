@@ -1,248 +1,252 @@
 -- 目录透视：@图表:目录透视.lua
--- 按所在目录聚合当前结果：目录占用/文件数排行；点击目录展开最大文件；点击文件触发预览
-dt_raw = dt_raw or {}
-dt_view = dt_view or {}
-dt_rows = dt_rows or {}
-dt_kw = dt_kw or ""
-dt_sortMode = dt_sortMode or "按占用"
-dt_minFiles = dt_minFiles or 0
-dt_expanded = dt_expanded or {}
-dt_hover = dt_hover or 0
-dt_sel = dt_sel or ""
-dt_total = dt_total or 0
-dt_fileCount = dt_fileCount or 0
-dt_sumSize = dt_sumSize or 0
-dt_filteredN = dt_filteredN or 0
-dt_msg = dt_msg or ""
+-- 全量目录占用聚合（宿主原生扫描，不采样）：展示占用最大的 120 个目录并可展开最大文件
+-- 顶部可在 Top 目录中按路径筛选/排序；子文件行带系统图标 + 悬停/选中高亮 + 点击预览
+dx_data = dx_data or nil
+dx_q = dx_q or ""
+dx_sort = dx_sort or "按占用"
+dx_expanded = dx_expanded or {}
+dx_rows = dx_rows or {}
+dx_totalH = dx_totalH or 0
+dx_hover = dx_hover or 0
+dx_sel = dx_sel or -1
+dx_msg = dx_msg or ""
+dx_rendered = dx_rendered or false
 
-local LIST_TOP = 224
-
+local BAR_H = 50
+local ROW_G = 32
+local ROW_F = 30
+local SORTS = { "按占用", "按文件数", "按目录名" }
 local fit = fmt.clip
 
-local function applyFilter()
-  local k = string.lower(dt_kw)
-  local out = {}
-  for _, g in ipairs(dt_raw) do
-    local ok = true
-    if g.count < dt_minFiles then ok = false end
-    if ok and k ~= "" and string.find(string.lower(g.folder), k, 1, true) == nil then ok = false end
-    if ok then out[#out + 1] = g end
+local function shortDir(path, maxChars)
+  -- 保留末级目录主名，前缀以 … 省略
+  local name = string.match(path, "([^\\/]+)[\\/]*$") or path
+  if #name == 0 then name = path end
+  local out, n = {}, 0
+  for ch in string.gmatch(name, "[%z\1-\127\194-\244][\128-\191]*") do
+    n = n + 1
+    if n > maxChars then return "…" .. table.concat(out) end
+    out[#out + 1] = ch
   end
-  if dt_sortMode == "按文件数" then
-    table.sort(out, function(a, b)
+  return name
+end
+
+local function rebuildRows()
+  local groups = dx_data and dx_data.groups or {}
+  local q = string.lower(dx_q or "")
+  local list = {}
+  for _, g in ipairs(groups) do
+    if q == "" or string.find(string.lower(g.folder or ""), q, 1, true) then
+      list[#list + 1] = g
+    end
+  end
+  if dx_sort == "按文件数" then
+    table.sort(list, function(a, b)
       if a.count ~= b.count then return a.count > b.count end
       return a.size > b.size
     end)
-  elseif dt_sortMode == "按路径" then
-    table.sort(out, function(a, b) return string.lower(a.folder) < string.lower(b.folder) end)
+  elseif dx_sort == "按目录名" then
+    table.sort(list, function(a, b) return string.lower(a.folder or "") < string.lower(b.folder or "") end)
   else
-    table.sort(out, function(a, b)
+    table.sort(list, function(a, b)
       if a.size ~= b.size then return a.size > b.size end
       return a.count > b.count
     end)
   end
-  dt_filteredN = #out
-  while #out > 200 do table.remove(out) end
-  dt_view = out
-end
-
-local function buildRows()
   local rows = {}
-  for _, g in ipairs(dt_view) do
-    rows[#rows + 1] = { kind = "group", g = g, h = 30 }
-    if dt_expanded[g.folder] then
-      for ii, it in ipairs(g.top) do
-        rows[#rows + 1] = { kind = "item", g = g, it = it, key = g.folder .. "\n" .. ii, h = 24 }
-      end
-      if g.count > #g.top then
-        rows[#rows + 1] = { kind = "more", g = g, extra = g.count - #g.top, h = 22 }
+  local y = BAR_H + 12
+  for _, g in ipairs(list) do
+    local expanded = dx_expanded[g.folder] == true
+    rows[#rows + 1] = { kind = "g", g = g, y = y, h = ROW_G, open = expanded }
+    y = y + ROW_G
+    if expanded then
+      for _, f in ipairs(g.top or {}) do
+        rows[#rows + 1] = { kind = "f", f = f, g = g, y = y, h = ROW_F }
+        y = y + ROW_F
       end
     end
   end
-  return rows
+  dx_rows = rows
+  dx_totalH = y + 12
+  dx_rendered = true
 end
 
-local function render(view, draw)
-  local w, h = view.width, view.height
-  local sy = view.scrollY or 0
-  local rows = buildRows()
-  local y = LIST_TOP
-  for _, r in ipairs(rows) do
-    r.y = y
-    y = y + r.h
-  end
-  local contentH = math.max(y + 96, 340)
-  dt_rows = rows
-  draw.content(contentH)
-  draw.rect(0, 0, w, contentH, { color = "bg1" })
-  local hh = view.headerHeight or 0
-  if hh > 0 then
-    local hw = view.headerWidth or w
-    local hy = math.max(2, math.floor((hh - 18) / 2))
-    draw.header.text(14, hy, fit("目录透视 · 目录 " .. dt_filteredN .. " 个 · 文件 " .. dt_fileCount .. " 个 · 合计 " .. fmt.size(dt_sumSize), math.max(80, hw - 240)), { size = "dim", color = "text" })
-    if hw >= 460 then
-      draw.header.text(hw - 14, hy, "点目录展开 · 点文件预览", { size = "dim", color = "textDim", align = "right" })
-    end
-    draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
-  end
-  draw.text(24, 18, "目录透视", { size = "row", color = "text" })
-  draw.text(24, 46, "@图表:目录透视.lua · 按目录聚合当前结果；点击目录展开最大文件，点击文件触发预览", { size = "dim", color = "textDim" })
-
-  local inputW = math.max(150, math.min(300, w - 110))
-  draw.text(24, 86, "路径", { size = "dim", color = "textDim" })
-  draw.input{ id = "dt_kw", x = 80, y = 78, w = inputW, h = 30, value = dt_kw, placeholder = "目录路径包含…" }
-  draw.text(24, 126, "排序", { size = "dim", color = "textDim" })
-  draw.select{ id = "dt_sort", x = 80, y = 118, w = 140, h = 30, value = dt_sortMode,
-               options = { "按占用", "按文件数", "按路径" } }
-  local sliderW = math.max(110, math.min(220, w - 200))
-  draw.text(24, 166, "至少", { size = "dim", color = "textDim" })
-  draw.slider{ id = "dt_min", x = 76, y = 162, w = sliderW, h = 24,
-               value = tostring(dt_minFiles), min = 0, max = 50, step = 5 }
-  draw.text(76 + sliderW + 12, 166, dt_minFiles == 0 and "不限" or (tostring(dt_minFiles) .. " 个"), { size = "dim", color = "text" })
-
-  draw.text(24, 194, "目录 " .. dt_filteredN .. " / " .. #dt_raw .. " 个 · 文件 " .. dt_fileCount ..
-            " 个 · 合计 " .. fmt.size(dt_sumSize) .. " · 总结果 " .. dt_total .. " 项", { size = "dim", color = "text" })
-  draw.line(24, 214, w - 24, 214, { color = "border", width = 1 })
-
-  if #rows == 0 then
-    draw.text(24, LIST_TOP + 8, "（没有符合条件的目录）", { size = "dim", color = "textDim" })
-  else
-    local visTop, visBot = sy - 40, sy + h + 40
-    for i, r in ipairs(rows) do
-      if r.y + r.h >= visTop and r.y <= visBot then
-        local ry = r.y
-        local hot = (dt_hover == i)
-        if r.kind == "group" then
-          local g = r.g
-          local expanded = dt_expanded[g.folder] == true
-          if hot or expanded then
-            draw.rect(16, ry, w - 40, r.h - 2, { color = "panel2", radius = 6 })
-          end
-          draw.rect(26, ry + 14, 10, 2, { color = expanded and "accent" or "textDim", radius = 1 })
-          if not expanded then
-            draw.rect(30, ry + 10, 2, 10, { color = "textDim", radius = 1 })
-          end
-          draw.text(44, ry + 6, fit(g.folder ~= "" and g.folder or "(未知目录)", math.max(80, w - 300)), { size = "dim", color = "text" })
-          draw.text(w - 200, ry + 6, g.count .. " 个", { size = "dim", color = "textDim" })
-          draw.text(w - 24, ry + 6, fmt.size(g.size), { size = "dim", color = "accent", align = "right" })
-        elseif r.kind == "item" then
-          local it = r.it
-          if hot then draw.rect(16, ry, w - 40, r.h - 1, { color = "panel2", radius = 4 }) end
-          if dt_sel == r.key then
-            draw.rect(16, ry, w - 40, r.h - 1, { color = "accent", alpha = 0.14, radius = 4 })
-          end
-          draw.text(56, ry + 4, fit(it.name, math.max(80, w - 290)), { size = "dim", color = dt_sel == r.key and "text" or "textDim" })
-          draw.text(w - 190, ry + 4, fmt.size(it.size), { size = "dim", color = "textDim" })
-          draw.text(w - 24, ry + 4, string.sub(fmt.time(it.mtime), 1, 10), { size = "dim", color = "textDim", align = "right" })
-        else
-          draw.text(56, ry + 4, "… 另有 " .. r.extra .. " 个文件未列出（每目录最多列 10 个）", { size = "tiny", color = "textDim" })
-        end
-      end
-    end
-  end
-  draw.rect(0, sy + h - 30, w, 30, { color = "bg1" })
-  draw.text(24, sy + h - 24, dt_msg ~= "" and dt_msg or "点击目录展开/收起 · 点击文件触发预览 · 右键收起全部", { size = "dim", color = "textDim" })
-end
-
-local function rowAt(y)
-  for i, r in ipairs(dt_rows) do
-    if y >= r.y and y < r.y + r.h then return i end
+local function rowAt(cy)
+  local rows = dx_rows
+  local lo, hi = 1, #rows
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    local r = rows[mid]
+    if cy < r.y then hi = mid - 1
+    elseif cy >= r.y + r.h then lo = mid + 1
+    else return mid end
   end
   return 0
 end
 
-function on_search(files, view, draw)
-  dt_total = files.count()
-  local limit = math.min(dt_total, 20000)
-  local map, order = {}, {}
-  local filesN, sum = 0, 0
-  for i = 0, limit - 1 do
-    local f = files.get(i)
-    if not f.isdir then
-      filesN = filesN + 1
-      sum = sum + f.size
-      local folder = f.folder ~= "" and f.folder or "(未知目录)"
-      local g = map[folder]
-      if not g then
-        g = { folder = folder, count = 0, size = 0, top = {} }
-        map[folder] = g
-        order[#order + 1] = g
-      end
-      g.count = g.count + 1
-      g.size = g.size + f.size
-      local top = g.top
-      top[#top + 1] = { id = f.id, name = f.name, size = f.size, mtime = f.mtime }
-      if #top > 40 then
-        table.sort(top, function(a, b) return a.size > b.size end)
-        while #top > 20 do table.remove(top) end
+local function render(view, draw, files)
+  local w, h = view.width, view.height
+  local sy = view.scrollY or 0
+  local contentH = math.max(dx_totalH, h - 4)
+  if contentH > 1e9 then contentH = 1e9 end
+  draw.viewport(contentH)
+  draw.rect(0, 0, w, h, { color = "bg1" })
+
+  local groups = dx_data and dx_data.groups or {}
+  local d = dx_data or { total = 0, files = 0, sum = 0 }
+  local hh = view.headerHeight or 0
+  if hh > 0 then
+    local hw = view.headerWidth or w
+    local hy = math.max(2, math.floor((hh - 18) / 2))
+    draw.header.text(14, hy,
+      fmt.clip("目录透视 · 全量 " .. fmt.num(d.dirs or #groups) .. " 个目录 · 占用 Top " .. #groups ..
+              " · 文件 " .. fmt.num(d.files) .. " 个 · 合计 " .. fmt.size(d.sum or 0),
+              math.max(80, hw - 270)),
+      { size = "dim", color = "text" })
+    if hw >= 460 then
+      draw.header.text(hw - 14, hy, "点击目录展开最大文件 · 点击文件预览",
+                       { size = "dim", color = "textDim", align = "right" })
+    end
+    draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
+  end
+
+  local top = BAR_H + 12
+  if #dx_rows == 0 then
+    draw.text(w / 2, top + 40, (#groups == 0) and "（当前结果没有目录）" or "（没有匹配的目录）",
+              { size = "dim", color = "textDim", align = "center" })
+  else
+    for idx, r in ipairs(dx_rows) do
+      local ry = r.y - sy
+      if ry + r.h < BAR_H or ry > h then
+        -- 不可见
+      elseif r.kind == "g" then
+        local g = r.g
+        local hot = (dx_hover == idx)
+        if hot then
+          draw.rect(8, ry, w - 16, r.h - 2, { color = "accent", alpha = 0.10, radius = 6 })
+          draw.rect(8.5, ry + 0.5, w - 17, r.h - 3,
+                    { color = "borderStrong", fill = false, width = 1, radius = 6 })
+        elseif r.open then
+          draw.rect(8, ry, w - 16, r.h - 2, { color = "panel2", alpha = 0.9, radius = 6 })
+        elseif idx % 2 == 0 then
+          draw.rect(8, ry, w - 16, r.h - 2, { color = "panel2", alpha = 0.45, radius = 6 })
+        end
+        draw.text(16, ry + 7, r.open and "▾" or "▸", { size = "dim", color = "accent2" })
+        draw.text(36, ry + 7, fit(shortDir(g.folder or "", 60), math.max(80, w - 260)),
+                  { size = "dim", color = r.open and "accent2" or "text" })
+        draw.text(w - 150, ry + 7, fmt.num(g.count) .. " 个", { size = "dim", color = "textDim", align = "right" })
+        draw.text(w - 18, ry + 7, fmt.size(g.size or 0), { size = "dim", color = "textDim", align = "right" })
+      else
+        local f = r.f
+        local selected = (dx_sel == f.id)
+        local hot = (dx_hover == idx)
+        if selected then
+          draw.rect(26, ry, w - 34, r.h - 2, { color = "accent", alpha = 0.18, radius = 6 })
+          draw.rect(26.5, ry + 0.5, w - 35, r.h - 3,
+                    { color = "accent", fill = false, width = 1.2, radius = 6 })
+        elseif hot then
+          draw.rect(26, ry, w - 34, r.h - 2, { color = "accent", alpha = 0.09, radius = 6 })
+          draw.rect(26.5, ry + 0.5, w - 35, r.h - 3,
+                    { color = "borderStrong", fill = false, width = 1, radius = 6 })
+        end
+        draw.icon(f.id, 36, ry + 5, 20)
+        local rightW = 0
+        if w >= 520 then
+          draw.text(w - 18, ry + 5, fmt.time(f.mtime or 0),
+                    { size = "dim", color = "textDim", align = "right" })
+          rightW = 134
+        end
+        draw.text(w - 26 - rightW, ry + 5, fmt.size(f.size or 0),
+                  { size = "dim", color = "textDim", align = "right" })
+        draw.text(64, ry + 5, fit(f.name or "", math.max(60, w - 64 - 26 - rightW - 92)),
+                  { size = "dim", color = selected and "accent" or "text" })
       end
     end
   end
-  for _, g in ipairs(order) do
-    table.sort(g.top, function(a, b) return a.size > b.size end)
-    while #g.top > 10 do table.remove(g.top) end
+
+  -- 固定顶部工具条（最后画，盖住滚上来的行）
+  draw.rect(0, 0, w, BAR_H, { color = "panel" })
+  draw.line(0, BAR_H - 0.5, w, BAR_H - 0.5, { color = "border", width = 1 })
+  local sortW = 116
+  local inputW = math.max(130, w - 28 - sortW - 10)
+  draw.input{ id = "dx_q", x = 14, y = 10, w = inputW, h = 30, value = dx_q,
+              placeholder = "在占用 Top " .. #(dx_data and dx_data.groups or {}) .. " 目录中筛选路径" }
+  draw.select{ id = "dx_sort", x = 14 + inputW + 10, y = 10, w = sortW, h = 30,
+               value = dx_sort, options = SORTS }
+  if w >= 560 then
+    draw.text(18, BAR_H + 2, "", { size = "tiny", color = "textDim" })
   end
-  dt_raw = order
-  dt_fileCount = filesN
-  dt_sumSize = sum
-  dt_expanded = {}
-  dt_hover = 0
-  dt_sel = ""
-  dt_msg = "搜索完成：" .. dt_total .. " 项，聚合出 " .. #order .. " 个目录"
-  applyFilter()
-  render(view, draw)
+end
+
+function on_search(files, view, draw)
+  dx_data = files.folders()
+  dx_expanded = {}
+  dx_hover = 0
+  dx_sel = -1
+  dx_q = ""
+  dx_msg = "全量目录聚合完成"
+  rebuildRows()
+  render(view, draw, files)
 end
 
 function on_event(ev, view, draw)
-  if ev.type == "scroll" then render(view, draw); return end
-  if ev.type == "input" and ev.id == "dt_kw" then
-    dt_kw = ev.value
-    dt_hover = 0
-    applyFilter()
-    render(view, draw)
+  if ev.type == "scroll" then
+    if dx_hover ~= 0 then dx_hover = 0 end
+    render(view, draw, files)
     return
   end
-  if ev.type == "change" then
-    if ev.id == "dt_sort" then dt_sortMode = ev.value
-    elseif ev.id == "dt_min" then dt_minFiles = tonumber(ev.value) or dt_minFiles
-    end
-    dt_hover = 0
-    applyFilter()
-    render(view, draw)
+  if ev.type == "input" and ev.id == "dx_q" then
+    dx_q = ev.value or ""
+    dx_hover = 0
+    rebuildRows()
+    render(view, draw, files)
     return
   end
+  if ev.type == "change" and ev.id == "dx_sort" then
+    dx_sort = ev.value or dx_sort
+    dx_hover = 0
+    rebuildRows()
+    render(view, draw, files)
+    return
+  end
+  local cy = (ev.y or 0) + (view.scrollY or 0)
+  local inBar = (ev.y or 0) < BAR_H
   if ev.type == "move" then
-    local i = rowAt(ev.y)
-    if i ~= dt_hover then dt_hover = i; render(view, draw) end
+    local idx = 0
+    if not inBar and cy >= BAR_H + 12 then idx = rowAt(cy) end
+    if idx ~= dx_hover then
+      dx_hover = idx
+      render(view, draw, files)
+    end
     return
   end
   if ev.type == "leave" then
-    if dt_hover ~= 0 then dt_hover = 0; render(view, draw) end
+    if dx_hover ~= 0 then dx_hover = 0; render(view, draw, files) end
     return
   end
   if ev.type == "click" then
-    local i = rowAt(ev.y)
-    if i > 0 then
-      local r = dt_rows[i]
-      if r.kind == "group" then
-        dt_expanded[r.g.folder] = not dt_expanded[r.g.folder]
-        dt_msg = (dt_expanded[r.g.folder] and "展开 " or "收起 ") .. r.g.folder
-      elseif r.kind == "item" then
-        dt_sel = r.key or ""
-        dt_msg = "选中：" .. r.it.name .. " · " .. fmt.size(r.it.size)
-        files.select(r.it.id)   -- 点击文件: 写选中集 + 刷新预览面板
+    if not inBar and cy >= BAR_H + 12 then
+      local idx = rowAt(cy)
+      if idx > 0 then
+        local r = dx_rows[idx]
+        if r.kind == "g" then
+          dx_expanded[r.g.folder] = not dx_expanded[r.g.folder] and true or nil
+          rebuildRows()
+          dx_hover = 0
+        else
+          dx_sel = r.f.id
+          files.select(r.f.id)
+        end
+      else
+        dx_sel = -1
       end
-      dt_hover = i
     end
-    render(view, draw)
+    render(view, draw, files)
     return
   end
   if ev.type == "right_click" then
-    dt_expanded = {}
-    dt_sel = ""
-    dt_hover = 0
-    dt_msg = "已收起全部目录"
-    render(view, draw)
+    dx_sel = -1
+    render(view, draw, files)
     return
   end
 end

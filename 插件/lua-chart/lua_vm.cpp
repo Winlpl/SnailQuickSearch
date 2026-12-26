@@ -34,6 +34,7 @@
 #include <ctime>
 #include <fstream>
 #include <iterator>
+#include <unordered_map>
 #include "xunjieso.h"
 
 namespace lc {
@@ -316,6 +317,27 @@ void DoText(lua_State* L, WinVm* vm, int fid, int base) {
     AddCommand(L, vm, fid, std::move(cmd));
 }
 
+/* draw.icon(fileId, x, y, size) / 行作用柄 d:icon(x, y, size): 系统文件图标 (DIP)。 */
+void DoIconOn(lua_State* L, WinVm* vm, int canvas, int fid, int base) {
+    if (fid < 0) luaL_error(L, "icon 需要有效的文件 ID");
+    Cmd cmd;
+    cmd.kind = CmdKind::Icon;
+    cmd.a = CheckFinite(L, base + 0, "icon x");
+    cmd.b = CheckFinite(L, base + 1, "icon y");
+    cmd.c = CheckFinite(L, base + 2, "icon size");
+    if (cmd.c <= 0 || cmd.c > 256) luaL_error(L, "icon 尺寸必须在 0~256 之间");
+    cmd.iconFileId = fid;
+    AddCommand(L, vm, canvas, std::move(cmd));
+}
+
+int LDrawIcon(lua_State* L) {
+    if (!lua_isnumber(L, 1)) luaL_error(L, "draw.icon(fileId, x, y, size) 需要整数文件 ID");
+    const lua_Integer fid = luaL_checkinteger(L, 1);
+    if (fid < 0 || fid > 0x7FFFFFFF) luaL_error(L, "draw.icon 文件 ID 无效");
+    DoIconOn(L, VmOf(L), -1, int(fid), 2);
+    return 0;
+}
+
 void DoInput(lua_State* L, WinVm* vm, int fid, int base) {
     if (!lua_istable(L, base)) luaL_error(L, "draw.input 需要表参数 { id=, x=, y=, w=, h= }");
     base = lua_absindex(L, base);
@@ -397,7 +419,21 @@ int LDrawContent(lua_State* L) {
     if (!lua_isnumber(L, 1)) luaL_error(L, "draw.content(h) 需要内容总高 (数字, DIP)");
     const lua_Number h = lua_tonumber(L, 1);
     if (!(h >= 0 && h <= 1000000)) luaL_error(L, "draw.content 高度必须在 0~1000000 之间");
-    vm->contentH = float(h);
+    vm->contentH = h;
+    vm->viewport = false;
+    return 0;
+}
+
+/* draw.viewport(h): 声明视口虚拟长页 (DIP, 支持到 1e9)。宿主仍出滚动条, 但绘制坐标恒为
+   视口本地坐标 (原点 = 列表区左上, 不随滚动偏移平移); 脚本配合 view.scrollY 只画可见区,
+   用于百万行/数亿像素的实时虚表, 避免 float 大坐标精度丢失。 */
+int LDrawViewport(lua_State* L) {
+    WinVm* vm = VmOf(L);
+    if (!lua_isnumber(L, 1)) luaL_error(L, "draw.viewport(h) 需要内容总高 (数字, DIP)");
+    const lua_Number h = lua_tonumber(L, 1);
+    if (!(h >= 0 && h <= 1000000000)) luaL_error(L, "draw.viewport 高度必须在 0~1000000000 之间");
+    vm->contentH = h;
+    vm->viewport = h > 0;
     return 0;
 }
 
@@ -580,7 +616,7 @@ int LDrawToggle(lua_State* L) { DoControl(L, VmOf(L), -1, 1, XJS_CONTROL_TOGGLE)
 int LDrawSlider(lua_State* L) { DoControl(L, VmOf(L), -1, 1, XJS_CONTROL_SLIDER); return 0; }
 int LDrawSpin(lua_State* L) { DoControl(L, VmOf(L), -1, 1, XJS_CONTROL_SPIN); return 0; }
 
-/* 行作用柄方法：upvalue 1 = WinVm*，2 = fileId，3 = opcode（0..6）。
+/* 行作用柄方法：upvalue 1 = WinVm*，2 = fileId，3 = opcode（0..7，7 = icon）。
    支持 d:rect(...)（arg1 = 句柄表）与 d.rect(...)（arg1 = 首参）两种调用。 */
 int LRowMethod(lua_State* L) {
     WinVm* vm = VmOf(L);
@@ -592,6 +628,10 @@ int LRowMethod(lua_State* L) {
         const bool self = lua_toboolean(L, -1) != 0;
         lua_pop(L, 1);
         if (self) base = 2;
+    }
+    if (op == 7) {
+        DoIconOn(L, vm, fid, fid, base);
+        return 0;
     }
     DoDrawOp(L, vm, fid, op, base);
     return 0;
@@ -607,7 +647,7 @@ int LDrawRow(lua_State* L) {
     struct Method { const char* name; int op; };
     static const Method kMethods[] = {
         {"rect", 0}, {"line", 1}, {"polyline", 2}, {"circle", 3}, {"pie", 4}, {"text", 5},
-        {"input", 6},
+        {"input", 6}, {"icon", 7},
     };
     for (const Method& m : kMethods) {
         lua_pushlightuserdata(L, vm);
@@ -758,7 +798,16 @@ int LFmtSize(lua_State* L) {
 }
 
 int LFmtTime(lua_State* L) {
-    const long long ms = static_cast<long long>(luaL_checknumber(L, 1));
+    const double dm = luaL_checknumber(L, 1);
+    if (!(dm > 0.0) || dm > 9.0e18) {
+        lua_pushstring(L, "-");
+        return 1;
+    }
+    /* 索引里磁盘卷条目的修改时间可能是微秒 (16 位): 超过公元 3000 年毫秒上界就按微秒折算,
+       否则 localtime_s 会失败留下全零 tm, 再交给 strftime 会触发 CRT invalid_parameter 终止进程。 */
+    double msd = dm;
+    if (msd > 32535215999000.0) msd /= 1000.0;
+    const long long ms = static_cast<long long>(msd + 0.5);
     if (ms <= 0) {
         lua_pushstring(L, "-");
         return 1;
@@ -766,15 +815,45 @@ int LFmtTime(lua_State* L) {
     size_t flen = 0;
     const char* fmtStr = luaL_optlstring(L, 2, "%Y-%m-%d %H:%M", &flen);
     if (flen > 63) luaL_error(L, "fmt.time 格式串过长 (上限 63 字节)");
-    std::string f(fmtStr, flen);
-    const std::time_t sec = std::time_t(ms / 1000);
+    /* UCRT 的 strftime 遇到不认识的 % 转换符 (或非法多字节) 会直接走 invalid_parameter 终止进程;
+       这里先做白名单校验, 不合法的格式回退默认格式, 保证任何脚本输入都不会把宿主带崩。 */
+    static const char kAllowed[] = "aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%";
+    bool fmtOk = (flen > 0);
+    if (fmtOk) {
+        for (size_t i = 0; i < flen; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(fmtStr[i]);
+            if (ch >= 0x80 || (ch < 0x20 && ch != '\t')) { fmtOk = false; break; }
+            if (ch != '%') continue;
+            if (i + 1 >= flen) { fmtOk = false; break; }
+            const unsigned char sp = static_cast<unsigned char>(fmtStr[++i]);
+            if (sp == '%') continue;
+            if (sp == 0 || std::strchr(kAllowed, static_cast<int>(sp)) == nullptr) { fmtOk = false; break; }
+        }
+    }
+    const char* useFmt = fmtOk ? fmtStr : "%Y-%m-%d %H:%M";
+    const size_t useLen = fmtOk ? flen : std::strlen(useFmt);
+    std::string f(useFmt, useLen);
+    const std::time_t sec = static_cast<std::time_t>(ms / 1000);
     std::tm tmv{};
 #ifdef _WIN32
-    localtime_s(&tmv, &sec);
+    if (localtime_s(&tmv, &sec) != 0) {
+        lua_pushstring(L, "-");
+        return 1;
+    }
 #else
-    localtime_r(&sec, &tmv);
+    if (localtime_r(&sec, &tmv) == nullptr) {
+        lua_pushstring(L, "-");
+        return 1;
+    }
 #endif
+    if (tmv.tm_mon < 0 || tmv.tm_mon > 11 || tmv.tm_mday < 1 || tmv.tm_mday > 31 ||
+        tmv.tm_hour < 0 || tmv.tm_hour > 23 || tmv.tm_min < 0 || tmv.tm_min > 59 ||
+        tmv.tm_sec < 0 || tmv.tm_sec > 60) {
+        lua_pushstring(L, "-");
+        return 1;
+    }
     char buf[256];
+    buf[0] = '\0';
     const size_t n = std::strftime(buf, sizeof(buf), f.c_str(), &tmv);
     lua_pushlstring(L, buf, n);
     return 1;
@@ -1177,6 +1256,309 @@ int LFilesBatch(lua_State* L) {
     return 1;
 }
 
+/* ---------------- 原生全量聚合: files.summary() / files.folders() ----------------
+   6 百万行在 Lua 里逐行建表会超时/爆内存；这里在 C++ 侧按 65536 行并行取列后单线程聚合，
+   结果一次性灌回 Lua 表。全量扫描，不采样。 */
+struct AggItem {
+    int id = -1;
+    int idx = -1;               /* 0 基结果行号 (Lua 可再 files.get(idx, "name") 取名称) */
+    long long size = 0;
+};
+
+void KeepAggTop(std::vector<AggItem>& v, const AggItem& it, size_t cap) {
+    if (v.size() < cap) {
+        v.push_back(it);
+        if (v.size() == cap)
+            std::sort(v.begin(), v.end(), [](const AggItem& a, const AggItem& b) { return a.size > b.size; });
+    } else if (!v.empty() && it.size > v.back().size) {
+        v.back() = it;
+        size_t k = v.size() - 1;
+        while (k > 0 && v[k].size > v[k - 1].size) {
+            std::swap(v[k], v[k - 1]);
+            --k;
+        }
+    }
+}
+
+void KeepAggTopFixed(AggItem* arr, unsigned char& n, const AggItem& it, unsigned char cap) {
+    if (n < cap) {
+        arr[n++] = it;
+        if (n == cap)
+            std::sort(arr, arr + n, [](const AggItem& a, const AggItem& b) { return a.size > b.size; });
+    } else if (n > 0 && it.size > arr[cap - 1].size) {
+        arr[cap - 1] = it;
+        for (unsigned char k = cap - 1; k > 0 && arr[k].size > arr[k - 1].size; --k)
+            std::swap(arr[k], arr[k - 1]);
+    }
+}
+
+void PushAggItems(lua_State* L, const std::vector<AggItem>& v) {
+    lua_createtable(L, int(v.size()), 0);
+    for (size_t i = 0; i < v.size(); ++i) {
+        lua_createtable(L, 0, 3);
+        lua_pushinteger(L, static_cast<lua_Integer>(v[i].id)); lua_setfield(L, -2, "id");
+        lua_pushinteger(L, static_cast<lua_Integer>(v[i].idx)); lua_setfield(L, -2, "idx");
+        lua_pushinteger(L, static_cast<lua_Integer>(v[i].size)); lua_setfield(L, -2, "size");
+        lua_rawseti(L, -2, lua_Integer(i + 1));
+    }
+}
+
+/* 取 [start, start+n) 的行到 out；大段走引擎并行回调，失败回退串行。返回实际行数。 */
+bool FetchAggRows(WinVm* vm, int start, int n, bool wantSize, bool wantExt, bool wantRating,
+                  bool wantFolder, bool wantId, std::vector<ParallelBatchRow>& out) {
+    out.assign(static_cast<size_t>(n), ParallelBatchRow{});
+    if (n >= 2048) {
+        ParallelBatchCtx ctx;
+        ctx.rows = &out;
+        ctx.start = start;
+        ctx.wantId = wantId;
+        ctx.wantIsDir = true;
+        ctx.wantSize = wantSize;
+        ctx.wantRating = wantRating;
+        ctx.wantExt = wantExt;
+        ctx.wantFolder = wantFolder;
+        const int called = xjs_result_ParallelForEach(vm->eng, vm->result, 0, &ParallelBatchRowCb, &ctx,
+                                                      start, n);
+        if (called == n) return true;
+    }
+    std::vector<int> ids(static_cast<size_t>(n));
+    const int got = xjs_result_CopyFileIdsByRange(vm->result, start, ids.data(), n);
+    if (got <= 0) {
+        out.clear();
+        return false;
+    }
+    out.resize(static_cast<size_t>(got));
+    for (int j = 0; j < got; ++j) {
+        const int fid = ids[size_t(j)];
+        ParallelBatchRow& r = out[size_t(j)];
+        if (wantId) r.id = fid;
+        r.isdir = xjs_db_IsDir(vm->eng, fid) ? 1 : 0;
+        if (wantSize) r.size = static_cast<long long>(xjs_db_GetFileSize(vm->eng, fid));
+        if (wantRating) r.rating = static_cast<long long>(xjs_db_GetRating(vm->eng, fid));
+        if (wantExt) { const char* s = xjs_db_GetFileExt(vm->eng, fid); r.ext = s ? s : ""; }
+        if (wantFolder) { const char* s = xjs_db_GetParentDirectory(vm->eng, fid); r.folder = s ? s : ""; }
+    }
+    return true;
+}
+
+/* files.summary(): 全量聚合扩展名、评分分布、8 档大小分桶(带每桶最大 10 个)、
+   目录占用 Top 20、最大文件 Top 10。返回 { total, files, dirs, sum, exts, ratings, sizes, dirsTop, big }。 */
+int LFilesSummary(lua_State* L) {
+    WinVm* vm = VmOf(L);
+    if (!vm->result || !vm->eng) luaL_error(L, "files.summary 只能在 on_search / on_event 内调用（且引擎可用）");
+    const int total = vm->count;
+    vm->progressLabel = "正在全量统计当前结果…";
+
+    struct ExtStat { long long n = 0, size = 0; };
+    struct Bucket { long long n = 0, size = 0; std::vector<AggItem> top; };
+    static const char* const kBucketNames[8] = {
+        "<10KB", "10-100K", "0.1-1MB", "1-10MB", "10-100M", "0.1-1GB", "1-10GB", ">10GB"
+    };
+    const long long kH[7] = { 10LL * 1024, 100LL * 1024, 1024LL * 1024, 10LL * 1024 * 1024,
+                              100LL * 1024 * 1024, 1024LL * 1024 * 1024, 10LL * 1024 * 1024 * 1024 };
+
+    long long filesN = 0, sum = 0;
+    long long ratings[10] = {};
+    std::unordered_map<std::string, ExtStat> extMap;
+    std::unordered_map<std::string, ExtStat> dirMap;
+    Bucket buckets[8];
+    std::vector<AggItem> big;
+
+    const int CHUNK = 65536;
+    std::vector<ParallelBatchRow> rows;
+    int done = 0;
+    while (done < total) {
+        int n = total - done;
+        if (n > CHUNK) n = CHUNK;
+        if (!FetchAggRows(vm, done, n, true, true, true, true, true, rows)) break;
+        const int got = int(rows.size());
+        if (got <= 0) break;
+        for (int j = 0; j < got; ++j) {
+            const ParallelBatchRow& r = rows[size_t(j)];
+            if (r.isdir) continue;
+            const long long size = r.size;
+            ++filesN;
+            sum += size;
+            std::string ext = r.ext;
+            for (char& ch : ext) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            if (ext.empty()) ext = "(无扩展名)";
+            ExtStat& es = extMap[ext];
+            ++es.n;
+            es.size += size;
+
+            int bin = int(r.rating / 10) + 1;
+            if (bin < 1) bin = 1; else if (bin > 10) bin = 10;
+            ++ratings[bin - 1];
+
+            std::string dir = r.folder.empty() ? "(未知目录)" : r.folder;
+            ExtStat& ds = dirMap[dir];
+            ++ds.n;
+            ds.size += size;
+
+            int bi = 7;
+            for (int k = 0; k < 7; ++k) {
+                if (size < kH[k]) { bi = k; break; }
+            }
+            ++buckets[bi].n;
+            buckets[bi].size += size;
+            KeepAggTop(buckets[bi].top, AggItem{int(r.id), done + j, size}, 10);
+            KeepAggTop(big, AggItem{int(r.id), done + j, size}, 10);
+        }
+        done += got;
+        if (done > vm->progressDone) vm->progressDone = done;
+        TickProgress(vm);
+        CheckRunLimits(L, vm);
+    }
+
+    lua_createtable(L, 0, 9);
+    const int root = lua_absindex(L, -1);
+    lua_pushinteger(L, total); lua_setfield(L, root, "total");
+    lua_pushinteger(L, static_cast<lua_Integer>(filesN)); lua_setfield(L, root, "files");
+    lua_pushinteger(L, static_cast<lua_Integer>(dirMap.size())); lua_setfield(L, root, "dirs");
+    lua_pushinteger(L, static_cast<lua_Integer>(sum)); lua_setfield(L, root, "sum");
+
+    std::vector<std::pair<std::string, ExtStat>> exts(extMap.begin(), extMap.end());
+    std::sort(exts.begin(), exts.end(), [](const auto& a, const auto& b) {
+        if (a.second.n != b.second.n) return a.second.n > b.second.n;
+        return a.first < b.first;
+    });
+    lua_createtable(L, int(exts.size()), 0);
+    for (size_t i = 0; i < exts.size(); ++i) {
+        lua_createtable(L, 0, 3);
+        lua_pushlstring(L, exts[i].first.data(), exts[i].first.size()); lua_setfield(L, -2, "k");
+        lua_pushinteger(L, static_cast<lua_Integer>(exts[i].second.n)); lua_setfield(L, -2, "n");
+        lua_pushinteger(L, static_cast<lua_Integer>(exts[i].second.size)); lua_setfield(L, -2, "size");
+        lua_rawseti(L, -2, lua_Integer(i + 1));
+    }
+    lua_setfield(L, root, "exts");
+
+    lua_createtable(L, 10, 0);
+    for (int i = 0; i < 10; ++i) {
+        lua_pushinteger(L, static_cast<lua_Integer>(ratings[i]));
+        lua_rawseti(L, -2, i + 1);
+    }
+    lua_setfield(L, root, "ratings");
+
+    lua_createtable(L, 8, 0);
+    for (int i = 0; i < 8; ++i) {
+        lua_createtable(L, 0, 4);
+        lua_pushstring(L, kBucketNames[i]); lua_setfield(L, -2, "name");
+        lua_pushinteger(L, static_cast<lua_Integer>(buckets[i].n)); lua_setfield(L, -2, "n");
+        lua_pushinteger(L, static_cast<lua_Integer>(buckets[i].size)); lua_setfield(L, -2, "size");
+        PushAggItems(L, buckets[i].top); lua_setfield(L, -2, "top");
+        lua_rawseti(L, -2, i + 1);
+    }
+    lua_setfield(L, root, "sizes");
+
+    std::vector<std::pair<std::string, ExtStat>> dirs(dirMap.begin(), dirMap.end());
+    std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) {
+        if (a.second.size != b.second.size) return a.second.size > b.second.size;
+        return a.first < b.first;
+    });
+    const int topDir = int(dirs.size()) < 20 ? int(dirs.size()) : 20;
+    lua_createtable(L, topDir, 0);
+    for (int i = 0; i < topDir; ++i) {
+        lua_createtable(L, 0, 3);
+        lua_pushlstring(L, dirs[i].first.data(), dirs[i].first.size()); lua_setfield(L, -2, "folder");
+        lua_pushinteger(L, static_cast<lua_Integer>(dirs[i].second.n)); lua_setfield(L, -2, "count");
+        lua_pushinteger(L, static_cast<lua_Integer>(dirs[i].second.size)); lua_setfield(L, -2, "size");
+        lua_rawseti(L, -2, i + 1);
+    }
+    lua_setfield(L, root, "dirsTop");
+
+    PushAggItems(L, big); lua_setfield(L, root, "big");
+    return 1;
+}
+
+/* files.folders(): 全量按目录聚合，返回占用最大的 120 个目录（全量目录数另回 dirs），
+   每组带占用最大的 10 个文件；固定数组存 Top，避免几十万目录各分配 vector。 */
+int LFilesFolders(lua_State* L) {
+    WinVm* vm = VmOf(L);
+    if (!vm->result || !vm->eng) luaL_error(L, "files.folders 只能在 on_search / on_event 内调用（且引擎可用）");
+    const int total = vm->count;
+    vm->progressLabel = "正在全量聚合目录占用…";
+
+    struct FolderAcc {
+        long long count = 0, size = 0;
+        AggItem top[10];
+        unsigned char topN = 0;
+    };
+    std::unordered_map<std::string, FolderAcc> map;
+    const int CHUNK = 65536;
+    std::vector<ParallelBatchRow> rows;
+    long long filesN = 0, sum = 0;
+    int done = 0;
+    while (done < total) {
+        int n = total - done;
+        if (n > CHUNK) n = CHUNK;
+        if (!FetchAggRows(vm, done, n, true, false, false, true, true, rows)) break;
+        const int got = int(rows.size());
+        if (got <= 0) break;
+        for (int j = 0; j < got; ++j) {
+            const ParallelBatchRow& r = rows[size_t(j)];
+            if (r.isdir) continue;
+            const long long size = r.size;
+            ++filesN;
+            sum += size;
+            std::string dir = r.folder.empty() ? "(未知目录)" : r.folder;
+            FolderAcc& g = map[dir];
+            ++g.count;
+            g.size += size;
+            KeepAggTopFixed(g.top, g.topN, AggItem{int(r.id), done + j, size}, 10);
+        }
+        done += got;
+        if (done > vm->progressDone) vm->progressDone = done;
+        TickProgress(vm);
+        CheckRunLimits(L, vm);
+    }
+
+    std::vector<std::pair<const std::string*, const FolderAcc*>> order;
+    order.reserve(map.size());
+    for (const auto& kv : map) order.emplace_back(&kv.first, &kv.second);
+    const size_t kShown = 120;
+    const size_t take = order.size() < kShown ? order.size() : kShown;
+    auto bySize = [](const auto& a, const auto& b) {
+        if (a.second->size != b.second->size) return a.second->size > b.second->size;
+        return *a.first < *b.first;
+    };
+    if (take > 0) {
+        std::partial_sort(order.begin(), order.begin() + take, order.end(), bySize);
+    }
+
+    lua_createtable(L, 0, 6);
+    const int root = lua_absindex(L, -1);
+    lua_pushinteger(L, total); lua_setfield(L, root, "total");
+    lua_pushinteger(L, static_cast<lua_Integer>(filesN)); lua_setfield(L, root, "files");
+    lua_pushinteger(L, static_cast<lua_Integer>(sum)); lua_setfield(L, root, "sum");
+    lua_pushinteger(L, static_cast<lua_Integer>(map.size())); lua_setfield(L, root, "dirs");
+    lua_pushinteger(L, static_cast<lua_Integer>(take)); lua_setfield(L, root, "shown");
+    lua_createtable(L, int(take), 0);
+    for (size_t i = 0; i < take; ++i) {
+        if ((i & 15) == 0) CheckRunLimits(L, vm);
+        const FolderAcc& g = *order[i].second;
+        lua_createtable(L, 0, 4);
+        lua_pushlstring(L, order[i].first->data(), order[i].first->size()); lua_setfield(L, -2, "folder");
+        lua_pushinteger(L, static_cast<lua_Integer>(g.count)); lua_setfield(L, -2, "count");
+        lua_pushinteger(L, static_cast<lua_Integer>(g.size)); lua_setfield(L, -2, "size");
+        lua_createtable(L, int(g.topN), 0);
+        for (unsigned char k = 0; k < g.topN; ++k) {
+            const AggItem& it = g.top[k];
+            const char* nm = xjs_db_GetName(vm->eng, it.id);
+            lua_createtable(L, 0, 4);
+            lua_pushinteger(L, static_cast<lua_Integer>(it.id)); lua_setfield(L, -2, "id");
+            lua_pushstring(L, nm ? nm : ""); lua_setfield(L, -2, "name");
+            lua_pushinteger(L, static_cast<lua_Integer>(it.size)); lua_setfield(L, -2, "size");
+            lua_pushinteger(L, static_cast<lua_Integer>(xjs_db_GetModifyTime(vm->eng, it.id)));
+            lua_setfield(L, -2, "mtime");
+            lua_rawseti(L, -2, lua_Integer(k + 1));
+        }
+        lua_setfield(L, -2, "top");
+        lua_rawseti(L, -2, lua_Integer(i + 1));
+    }
+    lua_setfield(L, root, "groups");
+    return 1;
+}
+
 /* ---------------- VM 生命周期 ---------------- */
 
 void RegisterBindings(lua_State* L, WinVm* vm) {
@@ -1187,6 +1569,8 @@ void RegisterBindings(lua_State* L, WinVm* vm) {
     SetTableFn(L, vm, filesIdx, "each", &LFilesEach);
     SetTableFn(L, vm, filesIdx, "select", &LFilesSelect);
     SetTableFn(L, vm, filesIdx, "batch", &LFilesBatch);
+    SetTableFn(L, vm, filesIdx, "summary", &LFilesSummary);
+    SetTableFn(L, vm, filesIdx, "folders", &LFilesFolders);
     SetTableFn(L, vm, filesIdx, "progress", &LFilesProgress);
     lua_setglobal(L, "files");
 
@@ -1221,6 +1605,7 @@ void RegisterBindings(lua_State* L, WinVm* vm) {
     SetTableFn(L, vm, drawIdx, "circle", &LDrawCircle);
     SetTableFn(L, vm, drawIdx, "pie", &LDrawPie);
     SetTableFn(L, vm, drawIdx, "text", &LDrawText);
+    SetTableFn(L, vm, drawIdx, "icon", &LDrawIcon);
     SetTableFn(L, vm, drawIdx, "input", &LDrawInput);
     SetTableFn(L, vm, drawIdx, "select", &LDrawSelect);
     SetTableFn(L, vm, drawIdx, "checkbox", &LDrawCheckbox);
@@ -1229,6 +1614,7 @@ void RegisterBindings(lua_State* L, WinVm* vm) {
     SetTableFn(L, vm, drawIdx, "slider", &LDrawSlider);
     SetTableFn(L, vm, drawIdx, "spin", &LDrawSpin);
     SetTableFn(L, vm, drawIdx, "content", &LDrawContent);
+    SetTableFn(L, vm, drawIdx, "viewport", &LDrawViewport);
     SetTableFn(L, vm, drawIdx, "clip", &LDrawClip);
     SetTableFn(L, vm, drawIdx, "unclip", &LDrawUnclip);
     SetTableFn(L, vm, drawIdx, "row", &LDrawRow);
@@ -1283,6 +1669,7 @@ void PrepareRun(WinVm* vm, xjs_result* result, const Geometry& geom, int timeout
     out->rowH = geom.rowH;
     out->genScrollY = geom.scrollY;
     out->contentH = vm->contentH;
+    out->viewport = vm->viewport;
     out->block.clear();
     out->header.clear();
     out->rows.clear();
@@ -1310,6 +1697,7 @@ void FinishRun(WinVm* vm, ChartData* out) {
             for (int i = 0; i < vm->clipDepth; ++i) out->block.push_back(pop);
         }
         out->contentH = vm->contentH;
+        out->viewport = vm->viewport;
     }
     vm->clipDepth = 0;
     vm->block = nullptr;
@@ -1331,6 +1719,7 @@ void CaptureError(lua_State* L, ChartData* out) {
     out->header.clear();
     out->rows.clear();
     out->contentH = 0;
+    out->viewport = false;
 }
 
 const char* InputKindName(int kind) {

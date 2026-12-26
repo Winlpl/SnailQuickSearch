@@ -1,65 +1,113 @@
--- 示例：按扩展名统计当前结果，画横向条形图；每个文件在行内画大小条
--- 本脚本每窗口常驻一份 Lua 状态机：顶层只执行一次，全局变量跨搜索保留
-runs = (runs or 0) + 1   -- 第几次统计（演示全局状态保存）
+-- 示例：@图表:示例.lua
+-- 最小实时虚表示例：按引擎结果索引现取可见行，系统图标 + 悬停高亮 + 选中态 + 点击预览
+demo_total = demo_total or 0
+demo_hover = demo_hover or 0
+demo_sel = demo_sel or -1
 
-function on_search(files, view, draw)
-  -- 1) 统计：只扫前 2 万行（空搜索全库几百万行时自动截断，需要全量就调大 limit / 超时）
-  local n = files.count()
-  local limit = math.min(n, 20000)
-  local total = 0
-  local counts, hits = {}, {}
-  local items = {}
-  local maxSize = 0
-  for i = 0, limit - 1 do
-    local f = files.get(i, "id,ext,size,isdir")   -- 只取所需字段，比全字段读取更快
-    if not f.isdir then
-      total = total + 1
-      local k = f.ext ~= "" and string.lower(f.ext) or "(无扩展名)"
-      if not counts[k] then counts[k] = 0; hits[#hits + 1] = k end
-      counts[k] = counts[k] + 1
-      if f.size > 0 then
-        items[#items + 1] = { id = f.id, size = f.size }
-        if f.size > maxSize then maxSize = f.size end
-      end
-    end
-  end
+local ROW_H = 34
 
-  -- 2) 整块图表：Top 10 横向条形图（坐标单位 DIP，原点 = 列表区左上角）
-  table.sort(hits, function(a, b) return counts[a] > counts[b] end)
-  local top = math.min(#hits, 10)
-  local maxv = top > 0 and counts[hits[1]] or 1
+local function render(view, draw, files)
   local w, h = view.width, view.height
+  local sy = view.scrollY or 0
+  local contentH = math.min(1e9, 8 + math.max(demo_total, 1) * ROW_H + 16)
+  draw.viewport(contentH)
+  draw.rect(0, 0, w, h, { color = "bg1" })
+
   local hh = view.headerHeight or 0
   if hh > 0 then
     local hw = view.headerWidth or w
     local hy = math.max(2, math.floor((hh - 18) / 2))
-    draw.header.text(14, hy, "示例图表 · 按扩展名 Top " .. top .. " · 第 " .. runs .. " 次", { size = "dim", color = "text" })
+    draw.header.text(14, hy, "示例 · 共 " .. fmt.num(demo_total) .. " 项 · 按可见行实时读取",
+                     { size = "dim", color = "text" })
     if hw >= 460 then
-      draw.header.text(hw - 14, hy, "行内细条 = 文件大小占比", { size = "dim", color = "textDim", align = "right" })
+      draw.header.text(hw - 14, hy, "悬停高亮 · 点击行选中并预览",
+                       { size = "dim", color = "textDim", align = "right" })
     end
     draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
   end
-  local rh = math.min(32, math.max(18, (h - 48) / math.max(top, 1)))
-  draw.text(12, 10,
-            "第 " .. runs .. " 次统计 · 扫描 " .. limit .. " / " .. n .. " · 文件 " .. total,
-            { size = "row", color = "text" })
-  for i = 1, top do
-    local k = hits[i]
-    local y = 38 + (i - 1) * rh
-    local bw = math.max(2, (w - 190) * counts[k] / maxv)
-    draw.rect(130, y + 4, bw, math.max(6, rh - 12), { color = "accent", radius = 4 })
-    draw.text(12, y + math.floor(rh / 2) - 8, k, { size = "dim", color = "textDim" })
-    draw.text(136 + bw, y + math.floor(rh / 2) - 8, tostring(counts[k]),
-              { size = "dim", color = "text" })
+
+  if demo_total <= 0 then
+    draw.text(w / 2, h / 2, "（没有结果）", { size = "dim", color = "textDim", align = "center" })
+    return
   end
 
-  -- 3) 行内嵌图：文件大小相对最大值的细条（画在每行底部）
-  if maxSize > 0 then
-    local rw, rh2 = view.rowWidth, view.rowHeight
-    for _, it in ipairs(items) do
-      local r = draw.row(it.id)
-      local bw = math.max(2, (rw - 16) * it.size / maxSize)
-      r:rect(8, rh2 - 7, bw, 3, { color = "accent", alpha = 0.65, radius = 1.5 })
+  local timeW = (w >= 560) and 138 or 0
+  local sizeW = 88
+  local nameX = 50
+  local nameW = math.max(60, w - nameX - sizeW - timeW - 36)
+  local sizeX = w - 14 - timeW - 10
+  local timeX = w - 14
+
+  local first = math.max(1, math.floor((sy - 8) / ROW_H) + 1)
+  local last = math.min(demo_total, math.ceil((sy + h - 8) / ROW_H) + 1)
+  for i = first, last do
+    local f = files.get(i - 1, "id,name,ext,size,mtime,isdir")
+    if not f then break end
+    local ry = 8 + (i - 1) * ROW_H - sy
+    local selected = (demo_sel == f.id)
+    local hot = (demo_hover == i)
+    if selected then
+      draw.rect(8, ry, w - 16, ROW_H - 3, { color = "accent", alpha = 0.18, radius = 7 })
+      draw.rect(8.5, ry + 0.5, w - 17, ROW_H - 4,
+                { color = "accent", fill = false, width = 1.2, radius = 7 })
+    elseif hot then
+      draw.rect(8, ry, w - 16, ROW_H - 3, { color = "accent", alpha = 0.09, radius = 7 })
+      draw.rect(8.5, ry + 0.5, w - 17, ROW_H - 4,
+                { color = "borderStrong", fill = false, width = 1, radius = 7 })
+    elseif i % 2 == 0 then
+      draw.rect(8, ry, w - 16, ROW_H - 3, { color = "panel2", alpha = 0.55, radius = 7 })
     end
+    draw.icon(f.id, 16, ry + 6, 22)
+    draw.text(nameX, ry + 8, fmt.clip(f.name or "", math.max(40, nameW)),
+              { size = "dim", color = selected and "accent" or "text" })
+    draw.text(sizeX, ry + 8, fmt.size(f.size or 0),
+              { size = "dim", color = "textDim", align = "right" })
+    if timeW > 0 then
+      draw.text(timeX, ry + 8, fmt.time(f.mtime or 0),
+                { size = "dim", color = "textDim", align = "right" })
+    end
+  end
+end
+
+function on_search(files, view, draw)
+  demo_total = files.count()
+  demo_hover = 0
+  render(view, draw, files)
+end
+
+function on_event(ev, view, draw)
+  if ev.type == "scroll" then
+    if demo_hover ~= 0 then demo_hover = 0 end
+    render(view, draw, files)
+    return
+  end
+  local cy = (ev.y or 0) + (view.scrollY or 0)
+  local idx = 0
+  if cy >= 8 then
+    idx = math.floor((cy - 8) / ROW_H) + 1
+    if idx > demo_total then idx = 0 end
+  end
+  if ev.type == "move" then
+    if idx ~= demo_hover then demo_hover = idx; render(view, draw, files) end
+    return
+  end
+  if ev.type == "leave" then
+    if demo_hover ~= 0 then demo_hover = 0; render(view, draw, files) end
+    return
+  end
+  if ev.type == "click" then
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f then demo_sel = f.id; files.select(f.id) end
+    else
+      demo_sel = -1
+    end
+    render(view, draw, files)
+    return
+  end
+  if ev.type == "right_click" then
+    demo_sel = -1
+    render(view, draw, files)
+    return
   end
 end

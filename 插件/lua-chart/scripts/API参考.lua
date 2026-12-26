@@ -1,5 +1,5 @@
 -- API 参考手册：@图表:API参考.lua
--- 插件内置 Lua API 交互速查页（与 1.1.0 版本绑定一致；点上方分类按钮切换主题，滚轮翻页）
+-- 插件内置 Lua API 交互速查页（与 1.2.0 版本绑定一致；点上方分类按钮切换主题，滚轮翻页）
 
 api_cat = api_cat or "入门与视图"
 api_hover = api_hover or 0
@@ -15,10 +15,10 @@ local DOCS = {
     { "直接在顶层写 Lua（不定义 on_search）", "一次性脚本：每轮搜索自动重跑顶层，顶层可直接 draw.rect(...) 画图", "ok" },
     { "@图表:文件名.lua", "搜索框输入胶囊回车进入整块自绘页；文件放在 plugins/lua-chart/data/scripts/" },
     { "view 表字段（单位 DIP）", "" },
-    { "view.width / view.height", "列表行区视口宽高（窗口缩放自动重排）" },
+    { "view.width / view.height", "整块自绘画布宽高（列表整块区域，含右侧/底部滚动条带；窗口缩放自动重排）" },
     { "view.rowWidth / view.rowHeight", "单行画布的宽与高（用于 draw.row）" },
     { "view.headerWidth / view.headerHeight", "顶部原列头表头带尺寸（draw.header.* 用）" },
-    { "view.scrollY", "整块自绘页当前滚动偏移（内容坐标 y 已包含滚动偏移）" },
+    { "view.scrollY", "整块自绘页当前滚动偏移（double）；普通整页内容坐标 y 已含偏移，draw.viewport 下自行配合视口坐标画可见区" },
     { "draw.header.* 顶部表头带", "" },
     { "draw.header.rect / line / polyline / circle / pie / text", "画在原列表列头位置，1:1 DIP；只绘制不收鼠标事件（圆角/右对齐均支持）" },
     { "安全与限制", "" },
@@ -36,6 +36,9 @@ local DOCS = {
     { "b = files.batch(start[, count=16384[, fields=\"id,isdir,size\"]])", "返回 { n, start, total, <字段>=1基数组 }；单批 1~65536 行，行数 >=2048 走引擎多线程并行取数", "ok" },
     { "files.batch 示例", "for s=0,files.count()-1,16384 do local b=files.batch(s,16384,\"size,isdir,mtime\"); if b.n==0 then break end; ... end" },
     { "files.progress(label)", "自定义长扫描顶部进度卡标题；任意脚本跑超约 120ms 会自动弹进度占位" },
+    { "原生全量聚合（1.2 新增，不采样）", "" },
+    { "s = files.summary()", "C++ 原生全量扫描当前结果集：返回 total/files/dirs/sum、exts={{k,n,size}}、ratings[10]、sizes 八档 {{name,n,size,top={{id,idx,size}}}}、dirsTop、big=Top10；idx 为 0 起行号，用 files.get(idx,\"name\") 取名称", "ok" },
+    { "g = files.folders()", "C++ 原生全量按目录聚合：返回 dirs(全量目录数)、shown(实际返回 120 组)、groups={{folder,count,size,top={{id,name,size,mtime}}}}，每组只带占用最大 Top10 文件，避免 Lua 爆内存", "ok" },
     { "选中并预览文件", "" },
     { "files.select(fileId[, op])", "像鼠标点选列表行一样选中并刷新预览面板；op 默认 \"替换\"" },
     { "files.select({id1, id2, ...}, \"追加\")", "支持一次传 ID 数组批量选中；op 支持 \"替换\"/\"追加\"/\"移除\"（或 replace/add/remove）", "ok" },
@@ -48,13 +51,16 @@ local DOCS = {
     { "draw.circle(cx, cy, r, style)", "圆；style.fill=false 画空心圆" },
     { "draw.pie(cx, cy, r, startDeg, sweepDeg, style)", "扇形；角度制逆时针（叠背景色小圆可画环形图）" },
     { "draw.text(x, y, text, style)", "文字；style.size=\"tiny|dim|row\"，style.align=\"left|center|right\"（x 为对齐锚点，y 为行顶）" },
+    { "draw.icon(fileId, x, y, size)", "绘制该文件的真实系统图标（引擎取图标缓存，PNG 解码平滑缩放）；size 自动归一到 16/32/48/64 档，异步加载完成后自动刷新", "ok" },
     { "局部裁剪（1.1 新增）", "" },
     { "draw.clip(x, y, w, h) ... draw.unclip()", "把后续绘制限制在矩形内（嵌套最多 32 层；漏写 unclip 本轮结束自动补齐）", "ok" },
     { "长页面滚动", "" },
     { "draw.content(contentHeight)", "声明内容总高 >0 开启整页 1:1 坐标 + 滚动条；声明后 on_event 重画省略它会自动沿用上值，传 0 切回缩放", "ok" },
+    { "draw.viewport(contentHeight)", "视口虚拟长页（百万行实时虚表）：宿主出滚动条但不平移坐标，脚本按 view.scrollY 只画视口内可见行（坐标 = 视口本地）；内容高支持到 10 亿 DIP，坐标保持小数值避免 float 精度丢失", "ok" },
+    { "实时虚表示例", "on_search 里只记 total=files.count()；render 里 local sy=view.scrollY，只对可见索引调用 files.get(i, \"id,name,folder,size,mtime,isdir,ext\")，点行再 files.select(f.id)", "ok" },
     { "style 表通用字段", "" },
     { "color / alpha / width / radius / fill", "color 支持语义色(accent, accent2, text, textDim, textFaint, panel, panel2, border, borderStrong, ok, err, warn, hl, driveTrack, bg1, bg2, accentSoft, zebra) 或 \"#RRGGBB\"/\"#AARRGGBB\"" },
-    { "行内嵌图 draw.row(fileId)", "r = draw.row(f.id); r:rect(...) / r:text(...) 等画在该行矩形内（行级不支持控件与 clip）" },
+    { "行内嵌图 draw.row(fileId)", "r = draw.row(f.id); r:rect(...) / r:text(...) / r:icon(x,y,size) 画在该行矩形内（行级不支持控件与 clip；r:icon 使用该行绑定的 fileId）" },
   },
   ["表单控件"] = {
     { "输入框（宿主真实输入控件，带 IME）", "" },
@@ -117,7 +123,7 @@ local function render(view, draw)
   if hh > 0 then
     local hw = view.headerWidth or w
     local hy = math.max(2, math.floor((hh - 18) / 2))
-    draw.header.text(14, hy, "Lua 图表插件 · API 速查手册（1.1.0）", { size = "dim", color = "text" })
+    draw.header.text(14, hy, "Lua 图表插件 · API 速查手册（1.2.0）", { size = "dim", color = "text" })
     if hw >= 460 then
       draw.header.text(hw - 14, hy, "顶部按钮切换分类 · 滚轮向下翻阅", { size = "dim", color = "textDim", align = "right" })
     end

@@ -164,7 +164,8 @@ public:
        返回非 0 = 至少一个插件画了内容。仅 UI 线程、仅在宿主列表绘制帧内调用。 */
     bool HasListPaint() const;
     int PaintList(XjsWindowToken window, int scope, int rowIndex, int rowFileId,
-                  QPainter& p, const QRectF& bounds, qreal scrollY = 0, qreal* contentH = nullptr);
+                  QPainter& p, const QRectF& bounds, qreal scrollY = 0, qreal* contentH = nullptr,
+                  bool* viewportLocal = nullptr);
     /* list.paint 交互/输入框 (2026-12-24 追加):
        HasListInput = 有启用插件注册了交互回调; DispatchListInput 把一条输入事件转发给全部注册插件;
        Begin/EndListPaintFrame 包住一帧 m_win.Paint: ops->Input 先暂存, 帧末一次性同步到宿主输入浮层。 */

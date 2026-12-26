@@ -627,9 +627,10 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
     m_pluginToken = WindowTokenRegistry::Instance().Add(this);
     /* 插件列表绘制桥 (list.paint): UI 层不依赖插件宿主, 经这个窄口把绘制帧交给插件回调 */
     m_win.SetListPaintHook([this](QPainter& p, int scope, int rowIndex, int rowFileId,
-                                  const QRectF& bounds, qreal scrollY, qreal* contentH) -> int {
+                                  const QRectF& bounds, qreal scrollY, qreal* contentH,
+                                  bool* viewportLocal) -> int {
         return PluginHost::Instance().PaintList(m_pluginToken, scope, rowIndex, rowFileId, p, bounds,
-                                                scrollY, contentH);
+                                                scrollY, contentH, viewportLocal);
     });
     /* list.paint 输入框浮层: 插件声明 -> 宿主叠真实 QLineEdit; 编辑/回车/失焦经 Sink 回插件 */
     m_listInputs = std::make_unique<XjsListInputOverlay>(this);
@@ -762,6 +763,7 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
         std::lock_guard<std::mutex> lk(cbGate->mu);
         if (!cbGate->alive) return 0;
         if (fp != m_run.Fingerprint()) return 0;                                 // ① 旧搜索残留
+        if (info && strcmp(info, "lua-chart") == 0) return 1;                    // Lua 图表只对可见行取图标
         if (info && strstr(info, "preview"))                                     // 预览卡小图：只取当前预览文件
             return fileId == m_win.PreviewFileId() ? 1 : 0;
         if (iconSize != int(dims::kIconPx[m_win.ViewMode()] * m_win.UiZoom() + 0.5)) return 0; // ② 尺寸档（含页面缩放）
@@ -5408,8 +5410,8 @@ void XjsHostWindow::mousePressEvent(QMouseEvent* ev) {
                 const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT
                               : ev->button() == Qt::MiddleButton ? XJS_LIST_BUTTON_MIDDLE
                                                                  : XJS_LIST_BUTTON_LEFT;
-                /* 自绘页指针事件用内容坐标: 视口 y + 当前滚动偏移 (无滚动时等同画布坐标) */
-                const QPointF cpt(cp.x() - lr.left(), cp.y() - lr.top() + m_win.ChartScrollY());
+                /* 自绘页指针事件坐标: 视口点 (+ 滚动偏移, 仅传统内容坐标整页; 视口虚拟长页保持本地坐标) */
+                const QPointF cpt = ChartBlockPoint(cp, lr);
                 SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_DOWN : XJS_LIST_INPUT_DOWN,
                               XJS_PAINT_SCOPE_BLOCK, -1, -1, cpt, btn, 0, ev->modifiers());
                 m_listPressedInList = true;
@@ -6286,8 +6288,8 @@ void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
         const QRectF lr = m_win.CurrentLayout().list;
         if (lr.contains(cp)) {
             UpdateChartScrollbarHover(cp);
-            /* 自绘页指针事件统一用内容坐标 (视口 y + 滚动偏移) */
-            const QPointF cpt(cp.x() - lr.left(), cp.y() - lr.top() + m_win.ChartScrollY());
+            /* 自绘页指针事件：传统整页给内容坐标，视口虚拟长页给视口本地坐标 */
+            const QPointF cpt = ChartBlockPoint(cp, lr);
             if (!m_listPointerInList) {
                 m_listPointerInList = true;
                 SendListInput(XJS_LIST_INPUT_ENTER, XJS_PAINT_SCOPE_BLOCK, -1, -1,
@@ -6443,7 +6445,7 @@ void XjsHostWindow::mouseReleaseEvent(QMouseEvent* ev) {
                 const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT
                               : ev->button() == Qt::MiddleButton ? XJS_LIST_BUTTON_MIDDLE
                                                                  : XJS_LIST_BUTTON_LEFT;
-                const QPointF cpt(cp.x() - lr.left(), cp.y() - lr.top() + m_win.ChartScrollY());
+                const QPointF cpt = ChartBlockPoint(cp, lr);
                 SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_UP : XJS_LIST_INPUT_UP,
                               XJS_PAINT_SCOPE_BLOCK, -1, -1, cpt, btn, 0, ev->modifiers());
                 if (m_listPressedInList && !m_listPressRowMode && m_listPressButton == btn)
@@ -6864,7 +6866,7 @@ void XjsHostWindow::mouseDoubleClickEvent(QMouseEvent* ev) {
         const QRectF lr = m_win.CurrentLayout().list;
         if (lr.contains(cp)) {
             if (ChartListActive()) {
-                const QPointF cpt(cp.x() - lr.left(), cp.y() - lr.top() + m_win.ChartScrollY());
+                const QPointF cpt = ChartBlockPoint(cp, lr);
                 SendListInput(XJS_LIST_INPUT_DBLCLICK, XJS_PAINT_SCOPE_BLOCK, -1, -1,
                               cpt, 0, 0, ev->modifiers());
                 ev->accept();
@@ -7007,7 +7009,7 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
         const QPointF cp = ContentPos(ev->position());
         const QRectF lr = m_win.CurrentLayout().list;
         if (lr.contains(cp)) {
-            const QPointF cpt(cp.x() - lr.left(), cp.y() - lr.top() + m_win.ChartScrollY());
+            const QPointF cpt = ChartBlockPoint(cp, lr);
             if (m_win.ChartScrollable()) {
                 const int ay = ev->angleDelta().y();
                 const int pd = ev->pixelDelta().y();
@@ -12278,6 +12280,12 @@ void XjsHostWindow::SetPluginBlockMode(bool on) {
 }
 
 bool XjsHostWindow::PluginBlockMode() const { return m_win.ChartView(); }
+
+QPointF XjsHostWindow::ChartBlockPoint(const QPointF& cp, const QRectF& listRect) const {
+    const QPointF local(cp.x() - listRect.left(), cp.y() - listRect.top());
+    if (m_win.ChartViewportLocal()) return local;
+    return QPointF(local.x(), local.y() + m_win.ChartScrollY());
+}
 
 void XjsHostWindow::SendListInput(int kind, int scope, int rowIndex, int rowFileId,
                                   const QPointF& canvasPt, int button, int wheelDelta,

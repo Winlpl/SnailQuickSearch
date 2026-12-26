@@ -27,7 +27,7 @@ struct xjs_engine;
 
 namespace lc {
 
-enum class CmdKind : uint8_t { Rect, Line, Polyline, Circle, Pie, Text, Input, Control, ClipPush, ClipPop };
+enum class CmdKind : uint8_t { Rect, Line, Polyline, Circle, Pie, Text, Input, Control, ClipPush, ClipPop, Icon };
 
 /* 颜色：语义色 (宿主皮肤槽位) 或字面 0xAARRGGBB（换肤时语义色随皮肤刷新，不重跑脚本） */
 struct CmdColor {
@@ -58,6 +58,7 @@ struct Cmd {
     std::string label;                               /* Control: 文本标签 */
     std::string options;                             /* Control: 选项 JSON */
     int ctrl = 0;                                    /* Control: XJS_CONTROL_* */
+    int iconFileId = -1;                             /* Icon: 引擎文件 ID */
     int flags = 0;                                   /* Input/Control: bit0 只读 / bit1 无边框 / bit2 禁用 / bit3 可输入 / bit4 横排 */
     CmdStyle style;
 };
@@ -66,8 +67,9 @@ struct Cmd {
 struct ChartData {
     float blockW = 0, blockH = 0;   /* 生成时整块画布 DIP 尺寸（未声明内容高时回放按当前 Bounds 等比缩放） */
     float rowW = 0, rowH = 0;       /* 生成时行画布 DIP 尺寸 */
-    float contentH = 0;             /* draw.content(h) 声明的内容总高 DIP（>0 = 整页模式: 不缩放, 超视口由宿主出滚动条） */
-    float genScrollY = 0;           /* 生成快照时的 geom.scrollY（UI 用它把旧快照临时对齐到当前滚动位置防跳位） */
+    double contentH = 0;            /* draw.content/draw.viewport 声明的内容总高 DIP（>0 = 整页模式: 不缩放, 超视口由宿主出滚动条） */
+    double genScrollY = 0;          /* 生成快照时的 geom.scrollY（UI 用它把旧快照临时对齐到当前滚动位置防跳位） */
+    bool viewport = false;          /* 视口虚拟长页 (draw.viewport): 宿主不预平移, 指令坐标已按视口本地绘制 */
     std::vector<Cmd> block;
     std::vector<Cmd> header;                          /* draw.header.* 顶部表头带指令 (坐标 1:1 DIP) */
     std::unordered_map<int, std::vector<Cmd>> rows;   /* fileId → 行指令 */
@@ -78,7 +80,7 @@ struct Geometry {
     float viewW = 0, viewH = 0;     /* 整块画布 (列表行区) */
     float rowW = 0, rowH = 0;       /* 行画布 */
     float headW = 0, headH = 0;     /* 顶部表头带 (整块图表视图下供 draw.header); 宽同列表宽 */
-    float scrollY = 0;              /* 整块自绘页当前滚动偏移 (DIP; 对应 Lua view.scrollY) */
+    double scrollY = 0;             /* 整块自绘页当前滚动偏移 (DIP; 对应 Lua view.scrollY; double 支持百万行内容) */
 };
 
 /* 每窗口常驻 Lua 状态机（只归 worker 线程所有） */
@@ -101,7 +103,8 @@ struct WinVm {
     std::unordered_map<int, std::vector<Cmd>>* rows = nullptr;
     int cmdTotal = 0;
     int clipDepth = 0;              /* 本轮 draw.clip 未配对 draw.unclip 的层数（结束自动补齐防污染宿主画布） */
-    float contentH = 0;             /* draw.content(h) 声明的内容总高 (持久保留: 未重新声明沿用上值, 传 0 切回缩放) */
+    double contentH = 0;            /* draw.content/draw.viewport 声明的内容总高 (持久保留: 未重新声明沿用上值, 传 0 切回缩放) */
+    bool viewport = false;          /* 是否视口虚拟长页 (draw.viewport 设置, draw.content 清除) */
     std::chrono::steady_clock::time_point deadline;
     const std::atomic<bool>* cancel = nullptr;
     /* 原生批量扫描 (files.batch) 进度上报: 本轮起始时刻 + 上次上报时刻 + 已扫最大行数 + 标题 */
@@ -128,8 +131,8 @@ struct EventInput {
     int button = 0;
     int wheelDelta = 0;
     int mods = 0;
-    float scrollY = 0;              /* BLOCK 自绘页当前滚动偏移 (SCROLL 事件 = 滚动后新偏移) */
-    float contentH = 0;             /* BLOCK 自绘页内容总高 */
+    double scrollY = 0;             /* BLOCK 自绘页当前滚动偏移 (SCROLL 事件 = 滚动后新偏移) */
+    double contentH = 0;            /* BLOCK 自绘页内容总高 */
     int index = -1;                 /* CHANGE: select/radio 选项下标 */
     int checked = -1;               /* CHANGE: checkbox/toggle/radio 是否选中 (0/1) */
     std::string inputId;

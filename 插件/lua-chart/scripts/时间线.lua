@@ -20,6 +20,7 @@ tl_matchedSize = tl_matchedSize or 0
 tl_timeValid = tl_timeValid or 0
 tl_noTime = tl_noTime or 0
 tl_selRow = tl_selRow or 0
+tl_hoverRow = tl_hoverRow or 0
 tl_msg = tl_msg or ""
 tl_geom = tl_geom or nil
 
@@ -218,7 +219,7 @@ local function render(view, draw)
     { label = "评分", id = "tl_rating", w = 78, value = tl_rating, options = RATING_OPTS },
     { label = "属性", id = "tl_attr", w = 78, value = tl_attr, options = ATTR_OPTS },
   }
-  local fx, fy = 24, 78
+  local fx, fy = 24, 18
   local CTRL_H, ROW_STEP, GAP = 30, 36, 12
   local filterBottom = fy + CTRL_H
   for _, it in ipairs(items) do
@@ -240,7 +241,8 @@ local function render(view, draw)
   local left, right, top, bottom, listTop = geom.left, geom.right, geom.top, geom.bottom, geom.listTop
 
   local rowsN = sel and #sel.top or 0
-  local contentH = listTop + math.max(rowsN, 1) * 24 + 64
+  local LIST_ROW_H = 28
+  local contentH = listTop + math.max(rowsN, 1) * LIST_ROW_H + 64
   draw.content(contentH)
   draw.rect(0, 0, w, contentH, { color = "bg1" })
 
@@ -257,10 +259,6 @@ local function render(view, draw)
     end
     draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
   end
-
-  draw.text(24, 18, "时间线 · 第 " .. tl_runs .. " 次统计", { size = "row", color = "text" })
-  draw.text(24, 46, "@图表:时间线.lua · 全量按" .. tl_field .. "统计（" .. tl_scanned .. " / " .. tl_total ..
-            " 项，匹配 " .. tl_matched .. " 项）", { size = "dim", color = "textDim" })
 
   local chartH = bottom - top
   local maxv = 0
@@ -348,18 +346,28 @@ local function render(view, draw)
   if sel then
     draw.text(24, listTop - 28,
               "选中 " .. sel.label .. " · " .. sel.n .. " 个文件 · 合计 " .. fmt.size(sel.size) ..
-              " · 该时段最大前 " .. #sel.top .. " 个",
+              " · 该时段最大文件 Top " .. #sel.top,
               { size = "dim", color = "text" })
-    local namePx = math.max(80, w - 190)
+    local namePx = math.max(80, w - 200)
     for i, f in ipairs(sel.top) do
-      local ry = listTop + (i - 1) * 24
-      if tl_selRow == i then
-        draw.rect(16, ry, w - 40, 22, { color = "accent", alpha = 0.16, radius = 4 })
+      local ry = listTop + (i - 1) * LIST_ROW_H
+      local isSel = (tl_selRow == i)
+      local isHov = (tl_hoverRow == i)
+      if isSel then
+        draw.rect(12, ry, w - 32, LIST_ROW_H - 2, { color = "accent", alpha = 0.18, radius = 6 })
+        draw.rect(12.5, ry + 0.5, w - 33, LIST_ROW_H - 3,
+                  { color = "accent", fill = false, width = 1.2, radius = 6 })
+      elseif isHov then
+        draw.rect(12, ry, w - 32, LIST_ROW_H - 2, { color = "accent", alpha = 0.09, radius = 6 })
+        draw.rect(12.5, ry + 0.5, w - 33, LIST_ROW_H - 3,
+                  { color = "borderStrong", fill = false, width = 1, radius = 6 })
       elseif i % 2 == 0 then
-        draw.rect(16, ry, w - 40, 22, { color = "panel2", radius = 4 })
+        draw.rect(12, ry, w - 32, LIST_ROW_H - 2, { color = "panel2", alpha = 0.55, radius = 6 })
       end
-      draw.text(24, ry + 3, string.format("%2d. %s", i, fit(f.name or "", namePx)), { size = "dim", color = "text" })
-      draw.text(w - 24, ry + 3, fmt.size(f.size), { size = "dim", color = "textDim", align = "right" })
+      draw.icon(f.id, 20, ry + 4, 20)
+      draw.text(48, ry + 5, string.format("%2d. %s", i, fit(f.name or "", namePx)),
+                { size = "dim", color = isSel and "accent" or "text" })
+      draw.text(w - 24, ry + 5, fmt.size(f.size), { size = "dim", color = "textDim", align = "right" })
     end
   else
     draw.text(24, listTop, "点击上方任意时段，查看该时段的最大文件列表", { size = "dim", color = "textDim" })
@@ -411,7 +419,7 @@ local function runStats(view, draw)
 
   local matched, matchedSize, timeValid, noTime = 0, 0, 0, 0
   local TZ_OFF = fmt.timeOffset()   -- 本地时区偏移毫秒（替代写死 UTC+8 的 28800000，跨时区正确）
-  local CHUNK = 16384
+  local CHUNK = 65536
   local done = 0
   while done < total do
     local b = files.batch(done, CHUNK, fields)
@@ -517,11 +525,17 @@ end
 
 function on_search(files, view, draw)
   tl_selRow = 0
+  tl_hoverRow = 0
+  tl_hover = ""
   runStats(view, draw)
 end
 
 function on_event(ev, view, draw)
-  if ev.type == "scroll" then render(view, draw); return end
+  if ev.type == "scroll" then
+    if tl_hover ~= "" or tl_hoverRow ~= 0 then tl_hover = ""; tl_hoverRow = 0 end
+    render(view, draw)
+    return
+  end
   if ev.type == "change" then
     if ev.id == "tl_metric" then
       tl_metric = ev.value
@@ -560,14 +574,26 @@ function on_event(ev, view, draw)
       local idx = nearestBucket(view, ev.x, geom)
       if idx > 0 then hov = tl_buckets[idx].key end
     end
-    if hov ~= tl_hover then
-      tl_hover = hov
+    local hovRow = 0
+    if tl_sel ~= "" and ev.y >= geom.listTop - 4 then
+      local idx = math.floor((ev.y - geom.listTop) / 28) + 1
+      for _, f in ipairs(tl_buckets) do
+        if f.key == tl_sel then
+          if idx >= 1 and idx <= #f.top then hovRow = idx end
+          break
+        end
+      end
+    end
+    if hov ~= tl_hover or hovRow ~= tl_hoverRow then
+      tl_hover, tl_hoverRow = hov, hovRow
       render(view, draw)
     end
     return
   end
   if ev.type == "leave" then
-    if tl_hover ~= "" then tl_hover = ""; render(view, draw) end
+    if tl_hover ~= "" or tl_hoverRow ~= 0 then
+      tl_hover = ""; tl_hoverRow = 0; render(view, draw)
+    end
     return
   end
   if ev.type == "click" then
@@ -590,9 +616,10 @@ function on_event(ev, view, draw)
     if tl_sel ~= "" and ev.y >= geom.listTop then
       for _, f in ipairs(tl_buckets) do
         if f.key == tl_sel then
-          local idx = math.floor((ev.y - geom.listTop) / 24) + 1
+          local idx = math.floor((ev.y - geom.listTop) / 28) + 1
           if idx >= 1 and idx <= #f.top then
             tl_selRow = idx
+            tl_hoverRow = idx
             local it = f.top[idx]
             tl_msg = "选中 " .. (it.name or "") .. " · " .. fmt.size(it.size)
             if it.id then files.select(it.id) end
@@ -608,6 +635,7 @@ function on_event(ev, view, draw)
     tl_sel = ""
     tl_hover = ""
     tl_selRow = 0
+    tl_hoverRow = 0
     tl_msg = "已取消时段筛选"
     render(view, draw)
     return
