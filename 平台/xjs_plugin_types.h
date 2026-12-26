@@ -89,6 +89,12 @@ struct PluginEntry {
     void (XJS_PLUGIN_CALL *fnOnDrop)(XjsPluginCtx*, const char*, XjsWindowToken,
                                      const char*, const char*) = nullptr;
     int (XJS_PLUGIN_CALL *fnOnOpenRequest)(XjsPluginCtx*, XjsWindowToken, const char*) = nullptr;
+    /* list.paint 绘制回调：插件 Init 经 SetCallback 注册；禁用/卸载时清空（防悬垂函数指针）。 */
+    XjsListPaintCb fnListPaint = nullptr;
+    void* listPaintUser = nullptr;
+    /* list.paint.input 交互事件回调（同上，禁用/卸载清空） */
+    XjsListInputCb fnListInput = nullptr;
+    void* listInputUser = nullptr;
 
     QJsonObject ConfigCopy() {
         QMutexLocker lock(&cfgMutex);

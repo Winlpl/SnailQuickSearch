@@ -52,6 +52,10 @@ public:
     Engine& Eng() const;
     void OpenAt(int cat, bool reuse = false, bool scrollScope = false);   /* scrollScope=滚到“搜索范围”卡（空态 CTA 用） */
     SettingsHostPort* Owner() const { return m_host; }
+    /* 所属窗口当前皮肤色板（设置窗按 owner 取色，不读全局镜像） */
+    const Skin& UiSkin() const;
+    /* 所属窗口皮肤/语言被外部改动后同步本窗显示（不清滚动、不换页） */
+    void RefreshFromOwner();
     void RebindOwner(SettingsHostPort* host);   /* 单例设置窗换绑发起窗口，重读该窗设置 */
     void SetPageZoom(qreal zoom);             /* 所属搜索窗页面缩放变化：内容空间同步换档 */
     qreal WLog() const { return m_zoom > 0 ? width() / m_zoom : width(); }

@@ -1,6 +1,6 @@
 /*
  * ai_session.cpp — 会话层: 会话池 / 发送入口 / 流泵 (UI 抽取增量 → Web 增量同步) /
- * 消息窗口。会话状态全在 AiSess (一窗一份); 界面归 WebView2 前端 (ai_web.cpp)。
+ * 消息窗口。会话状态全在 AiSess (一窗一份); 界面归原生 Qt 面板 (ai_panel_qt.cpp)。
  */
 #include "ai_assistant.h"
 #include "ai_panel_qt.h"
@@ -82,7 +82,7 @@ void SessOpen(AiSess* s, XjsWindowToken tok, long long serial, int w, int h, flo
     s->w = w;
     s->h = h;
     s->scale = scale > 0 ? scale : 1.0f;
-    if (!s->web) {
+    {
         static bool s_dataLoaded = false;   /* cfg/历史进程级一份, 多窗共享 */
         if (!s_dataLoaded) {
             s_dataLoaded = true;
@@ -98,11 +98,7 @@ void SessOpen(AiSess* s, XjsWindowToken tok, long long serial, int w, int h, flo
     /* 新面板的网络态：有完整接口配置就是“就绪”，不要等第一次发送才从 0 改 1；
        0 在面板语义里是“未配置接口”，会让每扇新窗都误报未配置。 */
     s->netStatus = (!g_cfg.apiKey.empty() && !g_cfg.baseUrl.empty()) ? 1 : 0;
-#ifdef AI_QT_PANEL
     QtPanelCreate(s);
-#else
-    WebSessionCreate(s);   /* 子窗口 + WebView2 控制器 (异步; ready 后 JS 拉 boot) */
-#endif
 }
 
 void SessClose(AiSess* s) {
@@ -118,11 +114,7 @@ void SessClose(AiSess* s) {
     s->ckpt.clear();         /* 检查点同款: 旧会话摘要不得灌进重开后的新对话 (new/load/delturn 已清, 唯独漏了关面板) */
     s->ckptCovered = 0;
     s->curId = 0;
-#ifdef AI_QT_PANEL
     QtPanelDestroy(s);
-#else
-    WebSessionDestroy(s);
-#endif
 }
 
 /* 会话级样本去重缓存 ← 聊天记录重建 (2026-09-27 用户口径"打开会话要重新从聊天记录中恢复"):

@@ -32,7 +32,8 @@ enum TagDim {
     TD_PATH = 12, TD_EXT = 13, TD_SQL = 14, TD_CONTAIN = 15, TD_STAT = 16,
     TD_GROUP = 17, TD_DEPTH = 18, TD_DOCCOUNT = 19,
     TD_CMODE = 20,  /* 搜索模式胶囊：value=模式名，modeSources/modeActive=同名多来源（live 解析模板） */
-    TD_PLUGIN = 21  /* 插件清单「托管标签」胶囊：pluginId/tagId 寻址，值翻译走 OnTagRequest */
+    TD_PLUGIN = 21, /* 插件清单「托管标签」胶囊：pluginId/tagId 寻址，值翻译走 OnTagRequest */
+    TD_CHART = 22   /* 自绘页指令胶囊：value=脚本名；不参与查询，由宿主同步整块图表视图 (list.paint 插件读) */
 };
 
 /* 匹配目标（参照 XjsDimTarget；只对文件名/路径两档开放）：

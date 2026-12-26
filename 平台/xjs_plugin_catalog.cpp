@@ -6,6 +6,7 @@
  */
 #include "xjs_plugin_runtime.h"
 
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -16,6 +17,7 @@
 
 #include "xjs_app.h"
 #include "xjs_i18n.h"
+#include "xjs_path.h"
 #include "xunjieso.h"
 
 namespace xjs {
@@ -337,6 +339,19 @@ QVector<HostedTagOption> PluginHost::TagCandidates(const QString& pluginId,
     }
     return tag->options;
 }
+
+QStringList PluginHost::PluginScriptNames(const QString& pluginId) const {
+    for (const auto& e : Runtime().Entries()) {
+        if (e->id != pluginId) continue;
+        if (!e->enabled || !e->loaded || !e->manifestOk) return {};
+        const QDir dir(XjsPathJoin(e->dataDir, QStringLiteral("scripts")));
+        if (!dir.exists()) return {};
+        return dir.entryList(QStringList{QStringLiteral("*.lua")}, QDir::Files,
+                             QDir::Name | QDir::IgnoreCase);
+    }
+    return {};
+}
+
 QVector<PluginIconInfo> PluginHost::CategoryIcons() const {
     QVector<PluginIconInfo> out;
     for (const auto& e : Runtime().Entries()) {

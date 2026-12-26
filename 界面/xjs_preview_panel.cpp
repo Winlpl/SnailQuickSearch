@@ -220,9 +220,18 @@ void PreviewPanelView::ApplyResult(XjsSearchWindow& w, PreviewLoadResult&& res, 
         const Layout& L = w.CurrentLayout();
         const qreal bodyW = L.preview.width() - dims::kPreviewResizerW;
         const qreal contentW = qMax<qreal>(40, bodyW - 30);
-        d.mdHeight = BuildMarkdown(d.lines, contentW, d.mdLines, d.mdBgs);
+        d.mdHeight = BuildMarkdown(d.lines, contentW, d.mdLines, d.mdBgs, w.SkinColors());
     }
     m_data = std::move(d);
+    ++m_ver;
+}
+
+void PreviewPanelView::RebuildMarkdown(XjsSearchWindow& w) {
+    if (!m_data.isMd || m_data.lines.isEmpty()) return;
+    const Layout& L = w.CurrentLayout();
+    const qreal bodyW = L.preview.width() - dims::kPreviewResizerW;
+    const qreal contentW = qMax<qreal>(40, bodyW - 30);
+    m_data.mdHeight = BuildMarkdown(m_data.lines, contentW, m_data.mdLines, m_data.mdBgs, w.SkinColors());
     ++m_ver;
 }
 

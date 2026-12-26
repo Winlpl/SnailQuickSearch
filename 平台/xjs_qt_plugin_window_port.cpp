@@ -194,6 +194,9 @@ QJsonObject QtPluginWindowPort::StateJson(XjsWindowToken token) {
     o.insert(QStringLiteral("置顶"), h->Cfg().topmost);
     o.insert(QStringLiteral("搜索模式"), ModeName(win.Mode()));
     o.insert(QStringLiteral("搜索词"), win.Text());
+    o.insert(QStringLiteral("图表脚本"), h->ChartCapsuleScript());
+    o.insert(QStringLiteral("图表滚动"), win.ChartScrollY());
+    o.insert(QStringLiteral("图表内容高"), win.ChartContentH());
     o.insert(QStringLiteral("一句话错误"), win.Tags().aiError);
     o.insert(QStringLiteral("一句话错误种类"), win.Tags().aiKind);
     o.insert(QStringLiteral("结果数"), win.RowCount());
@@ -305,7 +308,6 @@ int QtPluginWindowPort::ApplySettings(XjsWindowToken token, const QJsonObject& m
     }
 
     XjsSearchWindow& win = w->Window();
-    bool skinChanged = false;
     bool modeChanged = false;
     for (auto it = m.begin(); it != m.end(); ++it) {
         const QString k = it.key();
@@ -317,14 +319,9 @@ int QtPluginWindowPort::ApplySettings(XjsWindowToken token, const QJsonObject& m
             /* 走宿主缩放单一入口：重排内容、通知 @ 浮层/设置窗并即时落盘；只改 Cfg 不回执。 */
             w->ApplyUiZoom(qBound(5, it.value().toInt() / 10, 20));
         } else if (k == QStringLiteral("皮肤")) {
-            const QString skin = it.value().toString();
-            const QString path = FindSkinFile(skin);
-            QString skinErr;
-            if (path.isEmpty() || !LoadSkin(path, &App::Get().skin, &skinErr))
+            /* 走宿主换肤单一入口：只改本窗皮肤与档案，不碰其它窗/全局镜像。 */
+            if (!w->ApplySkinByName(it.value().toString()))
                 return XJS_PLUGIN_ERR_ARG;
-            w->Cfg().skinName = skin;
-            App::Get().skinName = skin;   /* 全局镜像立即认领；本窗档案尾段 PersistConfig 落盘 */
-            skinChanged = true;
         } else if (k == QStringLiteral("预览")) {
             w->Cfg().preview = it.value().toBool();
             win.SetPreviewVisible(it.value().toBool());
@@ -377,15 +374,9 @@ int QtPluginWindowPort::ApplySettings(XjsWindowToken token, const QJsonObject& m
         } else if (k == QStringLiteral("时间显示方式")) {
             w->Cfg().timeStyle = it.value().toInt();
         } else if (k == QStringLiteral("语言")) {
-            const QString lang = it.value().toString();
-            const QString path = FindLanguageFile(EffectiveLanguageCode(lang));
-            QString langErr;
-            if (!LanguageFileReadable(path) || !LoadLanguage(path, &langErr))
+            /* 走宿主换语言单一入口：只改本窗语言与档案，不碰其它窗/全局默认表。 */
+            if (!w->ApplyLanguageByName(it.value().toString()))
                 return XJS_PLUGIN_ERR_ARG;
-            w->Cfg().language = lang;
-            App::Get().winCfg.language = lang;   /* 与设置页同口径：全局镜像认领，主窗/新窗立即读新表 */
-            RefreshNativeMenuBar();              /* 原生菜单 + 动态侧栏文案随语言重建 */
-            w->RefreshStatusText();               /* 状态栏缓存文字按新语言重算 */
         } else if (k == QStringLiteral("搜索模式")) {
             const int modeIndex = ModeIndex(it.value().toString());
             w->Cfg().searchMode = modeIndex;
@@ -397,7 +388,6 @@ int QtPluginWindowPort::ApplySettings(XjsWindowToken token, const QJsonObject& m
     /* 与设置页/模式菜单同口径：模式不是只换标签，当前查询要按新解释器重跑，
        否则接口回 ok 而列表仍是上一模式的结果（假成功）。 */
     if (modeChanged) w->RequeryNow();
-    if (skinChanged) PluginHost::Instance().NotifySkinChanged();
     w->update();
     return XJS_PLUGIN_OK;
 }
@@ -430,7 +420,7 @@ QJsonObject QtPluginWindowPort::LayoutJson(XjsWindowToken token) {
     const qreal subPx = rowH > 0.5 ? (h->Window().ScrollTop() * dpr) - firstRow * rowH : 0;
     QJsonObject list;
     list.insert(QStringLiteral("区域"), r(L.list));
-    list.insert(QStringLiteral("表头"), r(grid ? QRectF() : L.listHead));
+    list.insert(QStringLiteral("表头"), r((grid && !h->Window().ChartView()) ? QRectF() : L.listHead));
     list.insert(QStringLiteral("行区"), r(clip));
     list.insert(QStringLiteral("行高"), rowH);
     list.insert(QStringLiteral("首行"), firstRow);
@@ -642,8 +632,10 @@ int QtPluginWindowPort::UiProbe(XjsWindowToken token, const QJsonObject& req, QS
 }
 
 QJsonObject QtPluginWindowPort::SkinJson(XjsWindowToken mainToken) {
-    XjsHostWindow* main = MainHost(mainToken);
-    const Skin& s = App::Get().skin;
+    /* 按令牌取对应窗口的皮肤；令牌 0/失效回落主窗。 */
+    XjsHostWindow* main = Host(mainToken);
+    if (!main) main = MainHost(0);
+    const Skin& s = main ? main->SkinColors() : App::Get().skin;
     QJsonObject o;
     o.insert(QStringLiteral("dpi"), main ? main->logicalDpiX() : 96);
     o.insert(QStringLiteral("zoom"), main ? main->Cfg().uiZoom / 10.0 : 1.0);
@@ -757,6 +749,23 @@ void QtPluginWindowPort::CommitInlineTags(XjsWindowToken token) {
 
 void QtPluginWindowPort::RefreshSearch(XjsWindowToken token) {
     if (XjsHostWindow* w = Host(token)) w->PluginRefreshSearch();
+}
+
+void QtPluginWindowPort::SyncListInputs(XjsWindowToken token,
+                                        const QVector<PluginListInputSpec>& specs) {
+    if (XjsHostWindow* h = Host(token)) h->SchedulePluginListInputs(specs);
+}
+
+bool QtPluginWindowPort::SetListBlockMode(XjsWindowToken token, bool on) {
+    XjsHostWindow* h = Host(token);
+    if (!h) return false;
+    h->SetPluginBlockMode(on);
+    return true;
+}
+
+int QtPluginWindowPort::GetListBlockMode(XjsWindowToken token) const {
+    XjsHostWindow* h = Host(token);
+    return h ? (h->PluginBlockMode() ? 1 : 0) : -1;
 }
 
 void QtPluginWindowPort::UpdateWindow(XjsWindowToken token) {

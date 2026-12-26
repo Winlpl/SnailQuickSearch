@@ -439,13 +439,29 @@ void XjsSettingsWindow::SyncTransientOwner() {
 #endif
 }
 
+const Skin& XjsSettingsWindow::UiSkin() const {
+    return m_host ? m_host->SkinColors() : App::Get().skin;
+}
+
+void XjsSettingsWindow::RefreshFromOwner() {
+    if (!m_host) { update(); return; }
+    skin = m_host->Cfg().skinName;
+    language = m_host->Cfg().language;
+    setProperty("xjsLanguage", language);
+    mdWidth = 0;
+    licenseMdWidth = 0;   /* 说明/许可 Markdown 配色按新皮肤重排 */
+    SyncCaptionTheme();
+    BuildPage();
+    update();
+}
+
 void XjsSettingsWindow::SyncCaptionTheme() {
 #ifdef Q_OS_WIN
     /* 参照 XjsSyncCaptionTheme：按当前皮肤 bg1 亮度决定 DWM 标题栏深浅（20 主 / 19 兜底）。
-     * 只从 App::Get().skin 派生，不再存第二份“标题栏是否深色”的状态。 */
+     * 只从所属窗口皮肤派生，不再存第二份“标题栏是否深色”的状态。 */
     HWND hwnd = reinterpret_cast<HWND>(winId());
     if (!hwnd) return;
-    const QColor c = App::Get().skin.bg1;
+    const QColor c = UiSkin().bg1;
     const bool dark = (0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()) < 127.5;
     BOOL v = dark ? TRUE : FALSE;
     if (FAILED(DwmSetWindowAttribute(hwnd, 20, &v, sizeof(v)))
@@ -832,6 +848,8 @@ SettingsPageContext XjsSettingsWindow::PageContext() {
 }
 
 void XjsSettingsWindow::BuildPage() {
+    /* 设置窗文案按 owner 窗口语言构建（每窗语言独立）。 */
+    const LangScope ls(m_host ? m_host->Cfg().language : App::Get().winCfg.language);
     m_cards.clear();
     m_hits.clear();
     m_pageFocus = 0;
@@ -994,7 +1012,7 @@ void XjsSettingsWindow::LoadTablePage() {
 }
 
 void XjsSettingsWindow::RenderTable(QPainter& p, qreal cx0, qreal cx1) {
-    const Skin& s = App::Get().skin;
+    const Skin& s = UiSkin();
     const QFont fHead = App::Get().UiFont(11, QFont::DemiBold);
     const QFont fCell = App::Get().UiFont(12, QFont::Normal);
     const QFont fInfo = App::Get().UiFont(12, QFont::DemiBold);
@@ -1784,10 +1802,9 @@ void XjsSettingsWindow::LoadGuide() {
 
 /* 一张 md 卡片的绘制：代码块底 / 表格网格 / 行内文字（RenderGuide 与关于页开源许可共用）。
    调用方负责 save/clip/restore；ox/oy = 内容区左上。 */
-static void PaintMarkdownBlock(QPainter& p, const QVector<MdLine>& lines,
+static void PaintMarkdownBlock(QPainter& p, const Skin& s, const QVector<MdLine>& lines,
                                const QVector<MdBlockBg>& bgs, qreal ox, qreal oy, qreal width,
                                qreal clipBottom) {
-    const Skin& s = App::Get().skin;
     for (const MdBlockBg& bg : bgs) {
         if (bg.code) {
             const QRectF r(ox, oy + bg.y, width, bg.h);
@@ -1844,12 +1861,12 @@ void XjsSettingsWindow::EnsureLicenseMarkdown(qreal width) {
     if (licenseSrc.isEmpty()) licenseSrc = LoadMarkdownDoc(QStringLiteral("THIRD-PARTY-NOTICES.md"));
     if (width > 40 && (!qFuzzyCompare(licenseMdWidth, width) || licenseMdLines.isEmpty())) {
         licenseMdWidth = width;
-        licenseMdH = BuildMarkdown(licenseSrc, width, licenseMdLines, licenseMdBgs);
+        licenseMdH = BuildMarkdown(licenseSrc, width, licenseMdLines, licenseMdBgs, UiSkin());
     }
 }
 
 void XjsSettingsWindow::RenderGuide(QPainter& p, qreal cx0, qreal cx1) {
-    const Skin& s = App::Get().skin;
+    const Skin& s = UiSkin();
     const QFont fTab = App::Get().UiFont(12, QFont::Normal);
     struct Def { const char* key; };
     static const Def kDefs[6] = {
@@ -1877,7 +1894,7 @@ void XjsSettingsWindow::RenderGuide(QPainter& p, qreal cx0, qreal cx1) {
     const qreal innerW = cx1 - cx0 - 36;
     if (innerW > 40 && (!qFuzzyCompare(mdWidth, innerW) || mdLines.isEmpty())) {
         mdWidth = innerW;
-        mdH = BuildMarkdown(guideSrc, innerW, mdLines, mdBgs);
+        mdH = BuildMarkdown(guideSrc, innerW, mdLines, mdBgs, UiSkin());
     }
     const QRectF card(cx0, cardY, cx1 - cx0, qMax<qreal>(mdH + 36, 80));
     p.setPen(QPen(s.border, 1));
@@ -1887,7 +1904,7 @@ void XjsSettingsWindow::RenderGuide(QPainter& p, qreal cx0, qreal cx1) {
     p.save();
     p.setClipRect(card.adjusted(1, 1, -1, -1));
     const qreal ox = card.left() + 18, oy = card.top() + 18;
-    PaintMarkdownBlock(p, mdLines, mdBgs, ox, oy, innerW, card.bottom());
+    PaintMarkdownBlock(p, s, mdLines, mdBgs, ox, oy, innerW, card.bottom());
     p.restore();
 
     m_contentH = 60 + card.height() + 16;
@@ -1915,57 +1932,12 @@ void XjsSettingsWindow::LoadState() {
         const QString key = QString::fromUtf8(k);
         if (o.contains(key)) v = o.value(key).toString();
     };
-    b("预览", preview); i("预览宽度", previewWidth); i("视图模式", viewMode);
-    b("显示侧栏", showSidebar); b("显示状态栏", showStatus); b("显示筛选框", showFilter); b("窗口置顶", topmost);
+    /* 每窗字段（预览/视图/侧栏/皮肤/语言/搜索匹配/搜索范围等）只从所属窗口档案读，
+       不再从 qt_settings.json 顶层读取，避免旧顶层残留或别的窗口写出的值串入本窗。 */
     /* 磁盘变化四个键：缺省值与 GeneralSettingsDraft 同口径（总开关开、拔盘清索引开、
        U 盘自动遍历开、固定盘自动遍历关） */
     b("磁盘变化监视", driveWatch); b("拔盘清理索引", driveRemoveIndex);
     b("U盘自动遍历", driveScanUsb); b("固定盘自动遍历", driveScanFixed);
-    if (o.contains(QStringLiteral("筛选框位置"))) i("筛选框位置", filterMode);
-    else filterMode = showFilter ? 1 : 0;
-    filterMode = qBound(0, filterMode, 2);
-    showFilter = filterMode != 0;
-    i("控制按钮", ctrlStyle);
-    ctrlStyle = qBound(0, ctrlStyle, 3);
-    b("极简控制菜单", minimalCtrl); b("显示置顶", showPin);
-    b("原生右键菜单", nativeCtxMenu);
-    b("任务栏图标", taskbarIcon); b("搜索拖拽窗口", searchDragWindow);
-    b("失焦暗化", dimInactive);
-    i("时间显示方式", timeStyle); b("悬停高亮", rowHover); b("悬停残影", rowHoverFade); i("驱动器进度条", driveBar);
-    i("默认选中", defaultSel);
-    i("同音别字容错", homophone); b("区分大小写", caseSensitive); b("简繁互搜", simpTrad);
-    b("支持全拼", fullPinyin); b("支持首拼", initialPinyin); b("匹配全角", fullWidth);
-    b("搜索词为空时显示所有文件", emptyShowsAll); b("拼音完整匹配", pinyinExact);
-    b("支持星号", star); b("支持问号", question); b("英文混合缩写", englishAbbr);
-    if (o.contains(QStringLiteral("搜索范围路径"))) {
-        scopePaths.clear();
-        const QJsonArray a = o.value(QStringLiteral("搜索范围路径")).toArray();
-        for (const QJsonValue& v : a) scopePaths.push_back(v.toString());
-    }
-    if (o.contains(QStringLiteral("搜索范围递归"))) {
-        scopeRec.clear();
-        const QJsonArray a = o.value(QStringLiteral("搜索范围递归")).toArray();
-        for (const QJsonValue& v : a) scopeRec.push_back(v.toBool());
-    }
-    b("搜索范围启用", scopeOn);
-    /* 设置页按“本窗档案”显示搜索范围；档案没设置过才用进程级默认（与 URL scope= 同一事实源）。 */
-    if (m_host) {
-        const AppWindowConfig& c = m_host->Cfg();
-        if (c.scopeDefined) {
-            scopeOn = c.scopeOn;
-            scopePaths.clear();
-            scopeRec.clear();
-            for (const QJsonValue& v : c.scope) {
-                const QJsonObject e = v.toObject();
-                const QString p = e.value(QStringLiteral("路径")).toString();
-                if (p.isEmpty()) continue;
-                scopePaths.push_back(p);
-                scopeRec.push_back(e.value(QStringLiteral("递归子目录")).toBool(true));
-            }
-        }
-    }
-    b("打开后隐藏", openHide); b("异步打开", asyncOpen); b("打开提权", elevation); i("打开评分", openScore);
-    i("失焦行为", focusAction); i("出现位置", appearPos);
     i("读取上限MB", readLimitMB);
     auto readRules = [&](const char* key, QVector<ReadRule>& out) {
         out.clear();
@@ -2042,10 +2014,7 @@ void XjsSettingsWindow::LoadState() {
     }
 #endif
 
-    s("快捷键", hotkey); s("皮肤", skin);
-    s("语言", language);
-    i("快捷键修饰键", hotkeyMod); i("快捷键虚拟键", hotkeyVk);
-    if (o.contains(QStringLiteral("快捷键修饰键"))) hotkey = HotkeyText(hotkeyMod, hotkeyVk);
+    /* 快捷键/皮肤/语言同样是每窗字段，只从所属窗口档案读（见下）。 */
     if (s_settingsSystemPort) s_settingsSystemPort->SetDoubleCtrlTarget(m_generalPage.Draft().doubleCtrlTarget);
 
     /* 每窗字段以所属窗口为准；进程级开关（开机自启/单实例/URL/读取限制）才看落盘文件 */
@@ -2074,7 +2043,25 @@ void XjsSettingsWindow::LoadState() {
         hotkeyWarn = c.hotkeyVk > 0 && m_host && m_host->HotkeyManaged() &&
                      !m_host->HotkeyActive();
         skin = c.skinName; language = c.language; uiZoom = qBound(5, c.uiZoom, 20);
+        /* 搜索范围是每窗字段：档案没设过就是未启用，不继承任何顶层/别的窗口范围。 */
+        if (c.scopeDefined) {
+            scopeOn = c.scopeOn;
+            scopePaths.clear();
+            scopeRec.clear();
+            for (const QJsonValue& v : c.scope) {
+                const QJsonObject e = v.toObject();
+                const QString sp = e.value(QStringLiteral("路径")).toString();
+                if (sp.isEmpty()) continue;
+                scopePaths.push_back(sp);
+                scopeRec.push_back(e.value(QStringLiteral("递归子目录")).toBool(true));
+            }
+        } else {
+            scopeOn = false;
+            scopePaths.clear();
+            scopeRec.clear();
+        }
     }
+    setProperty("xjsLanguage", language);   /* 本窗弹层菜单按 owner 语言解析 */
     scopeDirty = false;   /* 载入态不算用户编辑 */
 }
 
@@ -2082,55 +2069,9 @@ void XjsSettingsWindow::SaveState() {
     /* 读旧对象再覆盖已知键：qt_settings 里还有宿主写的 "自定义搜索模式"，
        整份重建会把用户刚建的模式抹掉（设置窗只拥有自己那批键） */
     QJsonObject o = App::Get().config.ReadAll();
-    o.insert("预览", preview); o.insert("预览宽度", previewWidth); o.insert("视图模式", viewMode);
-    o.insert("显示侧栏", showSidebar); o.insert("显示状态栏", showStatus); o.insert("显示筛选框", showFilter);
-    o.insert("筛选框位置", filterMode);
-    o.insert("窗口置顶", topmost); o.insert("控制按钮", ctrlStyle);
-    o.insert("极简控制菜单", minimalCtrl);
-    o.insert("原生右键菜单", nativeCtxMenu);
-    o.insert("显示置顶", showPin);
-    o.insert("任务栏图标", taskbarIcon); o.insert("时间显示方式", timeStyle); o.insert("悬停高亮", rowHover);
-    o.insert("搜索拖拽窗口", searchDragWindow);
-    o.insert("失焦暗化", dimInactive);
-    o.insert("悬停残影", rowHoverFade); o.insert("驱动器进度条", driveBar); o.insert("默认选中", defaultSel);
-    o.insert("同音别字容错", homophone);
-    o.insert("区分大小写", caseSensitive); o.insert("简繁互搜", simpTrad); o.insert("支持全拼", fullPinyin);
-    o.insert("支持首拼", initialPinyin); o.insert("匹配全角", fullWidth); o.insert("打开后隐藏", openHide);
-    o.insert("搜索词为空时显示所有文件", emptyShowsAll); o.insert("拼音完整匹配", pinyinExact);
-    o.insert("支持星号", star); o.insert("支持问号", question); o.insert("英文混合缩写", englishAbbr);
-    /* 顶层 scope 键只在用户真正改过时写；否则打开设置页看一眼就把继承范围
-       覆盖成全局事实源，新窗口会继续继承这份冻住的值。 */
-    if (scopeDirty) {
-        o.insert("搜索范围启用", scopeOn);
-        {
-            QJsonArray a;
-            for (const QString& p : scopePaths) a.push_back(p);
-            o.insert("搜索范围路径", a);
-        }
-        {
-            QJsonArray a;
-            for (bool r : scopeRec) a.push_back(r);
-            o.insert("搜索范围递归", a);
-        }
-    }
-    /* 设置页的搜索范围也是每窗档案；只有用户改过才写 scopeDefined，
-       避免打开设置页看一眼就把继承来的进程级范围固化到本窗。 */
-    if (m_host && scopeDirty) {
-        AppWindowConfig& c = m_host->Cfg();
-        c.scopeDefined = true;
-        c.scopeOn = scopeOn && !scopePaths.isEmpty();
-        QJsonArray a;
-        for (int i = 0; i < scopePaths.size(); ++i) {
-            if (scopePaths[i].isEmpty()) continue;
-            a.push_back(QJsonObject{{QStringLiteral("路径"), scopePaths[i]},
-                                    {QStringLiteral("递归子目录"),
-                                     i < scopeRec.size() ? scopeRec[i] : true}});
-        }
-        c.scope = a;
-    }
-    scopeDirty = false;
-    o.insert("异步打开", asyncOpen); o.insert("打开提权", elevation); o.insert("打开评分", openScore); o.insert("失焦行为", focusAction);
-    o.insert("出现位置", appearPos);
+    /* 每窗字段（预览/视图/侧栏/皮肤/语言/搜索匹配/搜索范围等）只写所属窗口档案
+       （ApplyState → PersistConfig 落 qt_windows.json 对应条目），不再写入 qt_settings.json
+       顶层，避免一个窗口的设置串到别的窗口或成为新窗口的继承源。 */
     o.insert("磁盘变化监视", driveWatch);
     o.insert("拔盘清理索引", driveRemoveIndex);
     o.insert("U盘自动遍历", driveScanUsb);
@@ -2158,10 +2099,6 @@ void XjsSettingsWindow::SaveState() {
     o.insert(QStringLiteral("规则平台"), QStringLiteral("linux"));
 #endif
     m_readStored = true;
-    o.insert("快捷键", hotkey);
-    o.insert("皮肤", skin);
-    o.insert("语言", language);
-    o.insert("快捷键修饰键", hotkeyMod); o.insert("快捷键虚拟键", hotkeyVk);
     /* 性能统计开关（引擎不保存，配置顶层三布尔是事实源；启动 Load 之前回放） */
     o.insert("统计载入保存", Eng().PerfSwitch(Engine::PerfArea::LoadSave));
     o.insert("统计磁盘遍历", Eng().PerfSwitch(Engine::PerfArea::Scan));
@@ -2219,8 +2156,35 @@ void XjsSettingsWindow::ApplyState() {
     cfg.skinName = skin;
     cfg.language = language;
     cfg.uiZoom = uiZoom;
-    /* 新窗口以最后一次设置值为种子；已存在窗口各自持有自己的副本 */
-    App::Get().winCfg = cfg;
+    /* 搜索匹配 11 项：先写本窗档案再下发本窗引擎（落盘与引擎用同一份，不留双源）。 */
+    cfg.match.caseSensitive = caseSensitive;
+    cfg.match.fullPinyin = fullPinyin;
+    cfg.match.initialPinyin = initialPinyin;
+    cfg.match.pinyinExact = pinyinExact;
+    cfg.match.star = star;
+    cfg.match.question = question;
+    cfg.match.fullWidth = fullWidth;
+    cfg.match.simpTrad = simpTrad;
+    cfg.match.englishAbbr = englishAbbr;
+    cfg.match.homophone = homophone;
+    cfg.match.emptyShowsAll = emptyShowsAll;
+    /* 搜索范围：只有用户改过才写 scopeDefined，避免打开设置页看一眼就把
+       未设置的档案固化成显式范围。 */
+    if (scopeDirty) {
+        cfg.scopeDefined = true;
+        cfg.scopeOn = scopeOn && !scopePaths.isEmpty();
+        QJsonArray a;
+        for (int i = 0; i < scopePaths.size(); ++i) {
+            if (scopePaths[i].isEmpty()) continue;
+            a.push_back(QJsonObject{{QStringLiteral("路径"), scopePaths[i]},
+                                    {QStringLiteral("递归子目录"),
+                                     i < scopeRec.size() ? scopeRec[i] : true}});
+        }
+        cfg.scope = a;
+        scopeDirty = false;
+    }
+    /* 不再把本窗配置写回 App::winCfg：那是进程级种子/镜像，写进去会让一个窗口的
+       设置成为别的窗口或新窗口的默认值，破坏每窗独立。 */
     w.SetPreviewVisible(preview);
     w.SetViewMode(viewMode);
     w.SetShowSidebar(showSidebar);
@@ -2239,58 +2203,18 @@ void XjsSettingsWindow::ApplyState() {
     m_host->RepaintOwner();
 }
 
-/* 匹配开关真正下发（键名与 xjs_result_SetSearchSettings 一致） */
+/* 匹配开关真正下发：字段已由 ApplyState 写入本窗档案，这里只把同一份配置下发本窗引擎并重搜 */
 void XjsSettingsWindow::ApplySearchSettings() {
-    if (m_host) {
-        SearchMatchConfig& m = m_host->Cfg().match;
-        m.caseSensitive = caseSensitive;
-        m.fullPinyin = fullPinyin;
-        m.initialPinyin = initialPinyin;
-        m.pinyinExact = pinyinExact;
-        m.star = star;
-        m.question = question;
-        m.fullWidth = fullWidth;
-        m.simpTrad = simpTrad;
-        m.englishAbbr = englishAbbr;
-        m.homophone = homophone;
-        m.emptyShowsAll = emptyShowsAll;
-    }
-    QJsonObject o;
-    o.insert("区分大小写", caseSensitive);
-    o.insert("支持全拼", fullPinyin);
-    o.insert("支持首拼", initialPinyin);
-    o.insert("拼音完整匹配", pinyinExact);
-    o.insert("支持星号", star);
-    o.insert("支持问号", question);
-    o.insert("匹配全角", fullWidth);
-    o.insert("简繁互搜", simpTrad);
-    o.insert("英文混合缩写", englishAbbr);
-    o.insert("同音别字容错", homophone);
-    o.insert("搜索词为空时显示所有文件", emptyShowsAll);
-    Eng().SetSearchSettings(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
-    if (m_host) m_host->RequeryNow();
+    if (!m_host) return;
+    m_host->Eng().ApplyMatchConfig(m_host->Cfg().match);
+    m_host->RequeryNow();
 }
 
-/* 搜索范围 → SearchFilterConfig JSON（空/未启用 = 不限定） */
+/* 搜索范围下发：范围已由 ApplyState 写入本窗档案，这里按同一份配置下发本窗引擎并重搜 */
 void XjsSettingsWindow::ApplyScope() {
-    QJsonArray arr;
-    if (scopeOn) {
-        for (int i = 0; i < scopePaths.size(); ++i) {
-            if (scopePaths[i].isEmpty()) continue;
-            QJsonObject p;
-            p.insert("路径", scopePaths[i]);
-            p.insert("递归子目录", i < scopeRec.size() ? scopeRec[i] : true);
-            arr.push_back(p);
-        }
-    }
-    QString json;
-    if (!arr.isEmpty()) {
-        QJsonObject root;
-        root.insert("搜索范围", arr);
-        json = QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
-    }
-    Eng().SetScopeFilter(json);
-    if (m_host) m_host->RequeryNow();
+    if (!m_host) return;
+    m_host->Eng().SetScopeFilter(m_host->Cfg());
+    m_host->RequeryNow();
 }
 
 /* ---------------- 交互 ---------------- */
@@ -2389,24 +2313,18 @@ void XjsSettingsWindow::ApplySkin(int idx) {
     if (idx < 0 || idx >= skinOptions.size()) return;
     const QString name = skinOptions.at(idx);
     if (name == skin) return;
-    const QString p = FindSkinFile(name);
-    QString err;
-    if (p.isEmpty() || !LoadSkin(p, &App::Get().skin, &err)) return;   /* 解析失败 = 皮肤不动 */
+    /* 走宿主换肤单一入口：只改 owner 窗口的皮肤与档案；设置窗自身随后按新皮肤重绘。 */
+    if (!m_host || !m_host->ApplySkinByName(name)) return;   /* 解析失败 = 皮肤不动 */
     skin = name;
-    App::Get().skinName = skin;   /* 全局镜像立即认领；owner 字段同步写，激活时不再回翻旧皮 */
-    if (m_host) {
-        m_host->Cfg().skinName = skin;
-        m_host->PersistConfig();   /* 每窗 skin 落档（即时落盘） */
-        m_host->RepaintOwner();
-        m_host->NotifyPluginSkinChanged();   /* 插件自建窗跟随，与 MCP port 同一事件口径 */
-    }
-    SyncCaptionTheme();   /* 换肤后标题栏深浅立即跟随（参照换肤纪元重建处再同步） */
-    SaveState();
+    mdWidth = 0;
+    licenseMdWidth = 0;   /* 说明/许可 Markdown 配色按新皮肤重排 */
+    SyncCaptionTheme();   /* 换肤后标题栏深浅立即跟随 */
     BuildPage();
     update();
 }
 
 void XjsSettingsWindow::OnAction(int action) {
+    const LangScope ls(m_host ? m_host->Cfg().language : App::Get().winCfg.language);
     const int choice = m_choice;
     m_choice = -1;
     SettingsPageContext context = PageContext();
@@ -2715,19 +2633,14 @@ void XjsSettingsWindow::OnAction(int action) {
         const QString prev = language;
         language = languageOptions.value(choice >= 0 ? qBound(0, choice, languageOptions.size() - 1)
                                                      : (idx + 1) % languageOptions.size());
-        const QString p = FindLanguageFile(EffectiveLanguageCode(language));
-        QString err;
-        if (!p.isEmpty() && LoadLanguage(p, &err)) {
-            if (m_host) {
-                m_host->Cfg().language = language;
-                m_host->PersistConfig();   /* 参照 XjsApplyUiLang：切换即落盘，不等关设置窗 */
-            }
-            App::Get().winCfg.language = language;
+        /* 走宿主换语言单一入口：只改 owner 窗口语言与档案，不覆盖全局/别窗。 */
+        if (m_host && m_host->ApplyLanguageByName(language)) {
+            setProperty("xjsLanguage", language);
+            const LangScope langScope(language);
             SyncOwnerTitle();
-            if (m_host) m_host->RepaintOwner();
+            m_host->RepaintOwner();
             BuildPage();
-            RefreshNativeMenuBar();   /* macOS 原生菜单 + 动态侧栏文案随语言重建 */
-            if (m_host) m_host->RefreshStatusText();   /* 状态栏「共 N 项」等缓存文字按新语言重算 */
+            m_host->RefreshStatusText();   /* 状态栏「共 N 项」等缓存文字按新语言重算 */
         } else {
             language = prev;   /* 包缺失/解析失败不落半截状态 */
         }
@@ -4810,7 +4723,7 @@ void XjsSettingsWindow::DevAskKey(int key, bool shift) {
 
 void XjsSettingsWindow::AskRender(QPainter& p) {
     /* 模态钟罩、卡片、三个命中矩形都由确认卡自己算；设置窗只把页尺寸递进去。 */
-    m_confirm.Paint(p, WLog(), HLog());
+    m_confirm.Paint(p, WLog(), HLog(), UiSkin());
 }
 
 bool XjsSettingsWindow::AskClick(const QPointF& pt) {
@@ -4924,7 +4837,7 @@ void XjsSettingsWindow::RebuildClose() {
 
 void XjsSettingsWindow::RebuildRender(QPainter& p) {
     if (!m_rbOpen) return;
-    const Skin& s = App::Get().skin;
+    const Skin& s = UiSkin();
     const RebuildLay l = RebuildLayout();
     p.fillRect(PageRect(), QColor(15, 18, 26, 140));
     p.setPen(QPen(s.border, 1));
@@ -5154,7 +5067,7 @@ void XjsSettingsWindow::RebuildConfirm() {
 }
 
 void XjsSettingsWindow::RuleRenderRename(QPainter& p) {
-    const Skin& s = App::Get().skin;
+    const Skin& s = UiSkin();
     p.fillRect(PageRect(), QColor(15, 18, 26, 125));
     const qreal W = WLog(), H = HLog();
     const qreal cw = qMin<qreal>(380, W - 40);
@@ -5246,7 +5159,7 @@ bool XjsSettingsWindow::RuleClickRename(const QPointF& pt) {
 void XjsSettingsWindow::RuleRender(QPainter& p) {
     if (!m_ruleOpen) return;
     if (m_ruleKind == 9 || m_ruleKind == 10) { RuleRenderRename(p); return; }
-    const Skin& s = App::Get().skin;
+    const Skin& s = UiSkin();
     p.fillRect(PageRect(), QColor(15, 18, 26, 125));
     const qreal W = WLog(), H = HLog();
     const qreal cw = qMin<qreal>(420, W - 40);
@@ -5339,6 +5252,11 @@ void XjsSettingsWindow::changeEvent(QEvent* ev) {
             m_hoverTagDel = false;
             unsetCursor();
         }
+        else if (m_host) {
+            /* 设置窗成为前台窗：全局皮肤镜像切到 owner 皮肤，供本窗弹出的菜单取色。 */
+            App::Get().skin = m_host->SkinColors();
+            App::Get().skinName = m_host->Cfg().skinName;
+        }
         update();
     }
     QWidget::changeEvent(ev);
@@ -5352,7 +5270,9 @@ void XjsSettingsWindow::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::TextAntialiasing, true);
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
     if (!qFuzzyCompare(m_zoom, 1.0)) p.scale(m_zoom, m_zoom);
-    const Skin& s = App::Get().skin;
+    /* 设置窗文案按 owner 窗口语言解析（每窗语言独立）。 */
+    const LangScope ls(m_host ? m_host->Cfg().language : App::Get().winCfg.language);
+    const Skin& s = UiSkin();
     const qreal w = WLog(), h = HLog();
     QLinearGradient bg(0, 0, 0, h);
     bg.setColorAt(0, SkinBgTop(s));
@@ -6267,7 +6187,7 @@ void XjsSettingsWindow::PaintMarkdownRow(SettingsRowPaint& c) {
     EnsureLicenseMarkdown(rr.width());
     p.save();
     p.setClipRect(rr);
-    PaintMarkdownBlock(p, licenseMdLines, licenseMdBgs,
+    PaintMarkdownBlock(p, UiSkin(), licenseMdLines, licenseMdBgs,
                        rr.left(), rr.top() + 4, rr.width(), rr.bottom());
     p.restore();
     Hit hb;
@@ -6700,7 +6620,7 @@ void XjsSettingsWindow::BuildWindowAppearancePages() {
             const QString sp = FindSkinFile(n);
             Skin pal;
             if (!sp.isEmpty() && LoadSkin(sp, &pal, nullptr)) m_skinPals.push_back(pal);
-            else m_skinPals.push_back(App::Get().skin);
+            else m_skinPals.push_back(UiSkin());
         }
         Card sk; sk.title = Tr(QStringLiteral("设置.外观.主题皮肤"));
         if (!skinOptions.isEmpty()) {

@@ -203,8 +203,11 @@ int HostGetSkinJson(XjsPluginCtx*, char* buf, int cap) {
 }
 
 /* 指定窗口的皮肤：v4 表尾项，与 Panel* 同口径（取用前插件先校验 host->size）。 */
-int HostGetSkinJsonOf(XjsPluginCtx* ctx, XjsWindowToken, char* buf, int cap) {
-    return HostGetSkinJson(ctx, buf, cap);
+int HostGetSkinJsonOf(XjsPluginCtx*, XjsWindowToken window, char* buf, int cap) {
+    if (!IsUiThread()) return kUiThreadError;
+    if (!Port()) return XJS_PLUGIN_ERR_STATE;
+    if (!window) window = Runtime().MainToken();
+    return BufOut(buf, cap, JsonBytes(Port()->SkinJson(window)));
 }
 
 int ApiUiInput(XjsPluginCtx*, XjsWindowToken window, const char* title, const char* desc,

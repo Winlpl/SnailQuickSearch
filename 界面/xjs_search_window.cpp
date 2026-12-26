@@ -3,6 +3,7 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QFontMetricsF>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -106,6 +107,7 @@ void XjsSearchWindow::SetCtrlStyle(int cfgStyle) {
 }
 
 XjsSearchWindow::XjsSearchWindow(const QString& title) : m_frame(title) {
+    m_skin = App::Get().skin;
     ApplyConfig(App::Get().winCfg);
 }
 
@@ -161,6 +163,248 @@ void XjsSearchWindow::SyncTagFields() {
     if (changed) RecomputeLayout();
 }
 
+/* 规范化面包屑目录串：Windows 斜杠归一 + 去尾反斜杠（盘根 X:\ 保留 3 字符）；POSIX 去尾斜杠保留根 "/" */
+static QString NormScopeDir(QString p) {
+    p = p.trimmed();
+#ifdef Q_OS_WIN
+    p.replace(QLatin1Char('/'), QLatin1Char('\\'));
+    while (p.size() > 3 && p.endsWith(QLatin1Char('\\'))) p.chop(1);
+#else
+    while (p.size() > 1 && p.endsWith(QLatin1Char('/'))) p.chop(1);
+#endif
+    return p;
+}
+
+/* 纯文本是否为可直接当目录范围的绝对路径（不含通配符/多目录竖线/引号） */
+static bool LooksLikeScopePath(const QString& raw) {
+    const QString t = raw.trimmed();
+    if (t.isEmpty()) return false;
+    if (t.contains(QLatin1Char('|')) || t.contains(QLatin1Char('*')) || t.contains(QLatin1Char('?')) ||
+        t.contains(QLatin1Char('"')) || t.contains(QLatin1Char('<')))
+        return false;
+#ifdef Q_OS_WIN
+    if (t.size() >= 3 && t.at(1) == QLatin1Char(':') &&
+        (t.at(2) == QLatin1Char('\\') || t.at(2) == QLatin1Char('/')) &&
+        ((t.at(0) >= QLatin1Char('A') && t.at(0) <= QLatin1Char('Z')) ||
+         (t.at(0) >= QLatin1Char('a') && t.at(0) <= QLatin1Char('z'))))
+        return true;
+    if (t.startsWith(QStringLiteral("\\\\"))) {
+        const int s1 = t.indexOf(QLatin1Char('\\'), 2);
+        const int s2 = s1 > 2 ? t.indexOf(QLatin1Char('\\'), s1 + 1) : -1;
+        return s1 > 2 && s2 > s1 + 1 && s2 + 1 < t.size();
+    }
+    return false;
+#else
+    return t.size() >= 2 && t.startsWith(QLatin1Char('/'));
+#endif
+}
+
+QString XjsSearchWindow::CurrentScopePath() const {
+    for (const InputTag& t : m_tags.items) {
+        if (t.dim != TD_PATH) continue;
+        const QString v = t.value.trimmed();
+        if (v.isEmpty() || v.contains(QLatin1Char('|'))) continue;   /* 多目录并集不画单一面包屑 */
+        if (LooksLikeScopePath(v)) return NormScopeDir(v);
+    }
+    const QString normTail = XjsNormalizeAbsPath(m_textEdit.text);
+    if (!normTail.isEmpty() && !normTail.contains(QLatin1Char('*')) && !normTail.contains(QLatin1Char('?')))
+        return NormScopeDir(normTail);
+    return QString();
+}
+
+QString XjsSearchWindow::UnindexedScopeDir(QString* excludedRoot) const {
+    if (excludedRoot) excludedRoot->clear();
+    QString dir = CurrentScopePath();
+    if (dir.isEmpty() || Eng().Loading() || Eng().Scanning()) return QString();
+    QString key = dir;
+#ifdef Q_OS_WIN
+    key.replace(QLatin1Char('/'), QLatin1Char('\\'));
+#endif
+    while (key.size() > 3 && key.endsWith(QLatin1Char('\\'))) key.chop(1);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (key == m_unindexedCacheKey && nowMs - m_unindexedCacheMs < 1000) {
+        if (excludedRoot) *excludedRoot = m_unindexedCacheExcl;
+        return m_unindexedCacheRet;
+    }
+    QString ret, excl;
+    const QFileInfo fi(key);
+    if (fi.exists() && fi.isDir() && Eng().FileIdByPath(key) < 0) {
+        ret = key;
+        const Qt::CaseSensitivity cs = XjsPathCaseSensitivity();
+        for (QString ex : Eng().ExcludedDirs()) {
+#ifdef Q_OS_WIN
+            ex.replace(QLatin1Char('/'), QLatin1Char('\\'));
+#endif
+            while (ex.size() > 3 && ex.endsWith(QLatin1Char('\\'))) ex.chop(1);
+            if (ex.isEmpty()) continue;
+            QString prefBack = ex;
+            if (!prefBack.endsWith(QLatin1Char('\\'))) prefBack += QLatin1Char('\\');
+            QString prefSlash = ex;
+            if (!prefSlash.endsWith(QLatin1Char('/'))) prefSlash += QLatin1Char('/');
+            if (key.compare(ex, cs) == 0 || key.startsWith(prefBack, cs) ||
+                key.startsWith(prefSlash, cs)) {
+                excl = ex;
+                break;
+            }
+        }
+    }
+    m_unindexedCacheKey = key;
+    m_unindexedCacheRet = ret;
+    m_unindexedCacheExcl = excl;
+    m_unindexedCacheMs = nowMs;
+    if (excludedRoot) *excludedRoot = excl;
+    return ret;
+}
+
+int XjsSearchWindow::PathBarHitAt(const QPointF& pt) const {
+    if (!ShowSearchBreadcrumb() || m_L.editRect.width() <= 1) return -3;
+    for (int i = 0; i < m_bcItems.size(); ++i) {
+        /* 垂直方向外扩容差: 点在文字上下沿也算在段上 (相邻段水平间隔 15px 不会串) */
+        if (m_bcItems.at(i).rect.adjusted(-1, -4, 1, 4).contains(pt))
+            return m_bcItems.at(i).ellipsis ? -2 : i;
+    }
+    return -1;
+}
+
+/* 面包屑几何与命中缓存：与绘制共用同一份 m_bcItems，RecomputeLayout 后立即有效（不依赖背缓冲重绘） */
+void XjsSearchWindow::BuildSearchBreadcrumbLayout() {
+    m_bcItems.clear();
+    m_bcHiddenLabels.clear();
+    m_bcHiddenPaths.clear();
+    const QRectF bar = m_L.editRect;
+    if (!ShowSearchBreadcrumb() || bar.height() <= 0 || bar.width() <= 8) return;
+    const QString scope = CurrentScopePath();
+    if (scope.isEmpty()) return;
+
+    QVector<QPair<QString, QString>> all;
+    const QString rest = scope;
+    int pos = 0;
+#ifdef Q_OS_WIN
+    const QChar sepCh = QLatin1Char('\\');
+    if (rest.size() >= 2 && rest.at(1) == QLatin1Char(':')) {
+        const QString root = rest.left(2);
+        /* 盘根路径真实形态必须是 `C:\`；少了尾 '\' 会被路径归一化判成非绝对路径，
+           点击根段后面包屑与目录范围都会丢。 */
+        all.append({root, root + QStringLiteral("\\")});
+        pos = 2;
+        while (pos < rest.size() && rest.at(pos) == sepCh) ++pos;
+    } else {
+        all.append({scope, scope});
+        pos = rest.size();
+    }
+#else
+    const QChar sepCh = QLatin1Char('/');
+    if (rest.startsWith(sepCh)) {
+        all.append({QStringLiteral("/"), QStringLiteral("/")});
+        pos = 1;
+    }
+#endif
+    while (pos < rest.size()) {
+        int next = pos;
+        while (next < rest.size() && rest.at(next) != sepCh) ++next;
+        const QString part = rest.mid(pos, next - pos);
+        pos = next + 1;
+        if (part.isEmpty()) continue;
+        const QString prevPath = all.isEmpty() ? QString() : all.last().second;
+        QString fullPath = prevPath;
+        if (!fullPath.endsWith(sepCh)) fullPath += sepCh;
+        fullPath += part;
+        all.append({part, NormScopeDir(fullPath)});
+    }
+    const int n = all.size();
+    if (n <= 0) return;
+
+    const qreal fontPx = dims::kFontRow;
+    const qreal sepW = 15, chipH = 22;
+    const qreal chipY = bar.top() + (bar.height() - chipH) / 2.0;
+    const qreal ellW = MeasureText(QStringLiteral("..."), fontPx, QFont::Bold) + 12;
+    const qreal availW = bar.width() - 4;
+
+    QVector<qreal> segW(n, 0);
+    for (int i = 0; i < n; ++i) {
+        const qreal natural = MeasureText(all[i].first, fontPx);
+        segW[i] = qMin(qreal(240), natural) + 12;
+    }
+    auto foldW = [&](int keepFrom) {
+        qreal w = segW[0] + sepW + ellW;
+        if (keepFrom < n) w += sepW;
+        for (int j = keepFrom; j < n; ++j) { if (j > keepFrom) w += sepW; w += segW[j]; }
+        return w;
+    };
+    bool collapsed = false;
+    int keepFrom = n;
+    if (n > 1) {
+        qreal fullW = (n - 1) * sepW;
+        for (int i = 0; i < n; ++i) fullW += segW[i];
+        if (fullW > availW) {
+            collapsed = true;
+            keepFrom = n - 1;
+            while (keepFrom > 1 && foldW(keepFrom - 1) <= availW) --keepFrom;
+        }
+    }
+
+    qreal fx = bar.left() + 2;
+    auto pushSeg = [&](int idx) {
+        m_bcItems.push_back({QRectF(fx, chipY, segW[idx], chipH), all[idx].first, all[idx].second, false});
+        fx += segW[idx];
+    };
+    pushSeg(0);
+    int nextIdx = 1;
+    if (collapsed) {
+        fx += sepW;
+        m_bcItems.push_back({QRectF(fx, chipY, ellW, chipH), QStringLiteral("..."), QString(), true});
+        fx += ellW;
+        for (int j = 1; j < keepFrom; ++j) {
+            m_bcHiddenLabels.push_back(all[j].first);
+            m_bcHiddenPaths.push_back(all[j].second);
+        }
+        nextIdx = keepFrom;
+    }
+    for (int j = nextIdx; j < n; ++j) { fx += sepW; pushSeg(j); }
+}
+
+/* 搜索框内路径面包屑：替代未聚焦时的纯路径文字，画在 editRect 文本区（点段跳转，点空白聚焦编辑） */
+void XjsSearchWindow::PaintSearchBreadcrumb(QPainter& p) {
+    BuildSearchBreadcrumbLayout();
+    const QRectF& bar = m_L.editRect;
+    const Skin& s = m_skin;
+    p.save();
+    p.fillRect(QRectF(bar.left(), bar.top(), bar.width(), bar.height()), SearchBoxBg(s, false));
+    if (m_bcItems.isEmpty()) { p.restore(); return; }
+
+    QFont f = p.font();
+    f.setPixelSize(dims::kFontRow);
+    p.setFont(f);
+    QFontMetricsF fm(f);
+
+    p.setClipRect(bar);
+    /* 相邻项之间的间隙中点统一画 chevron 分隔箭头 */
+    p.setPen(QPen(s.textFaint, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    for (int i = 1; i < m_bcItems.size(); ++i) {
+        const qreal cx = (m_bcItems.at(i - 1).rect.right() + m_bcItems.at(i).rect.left()) * 0.5;
+        const qreal cy = bar.top() + bar.height() * 0.5;
+        p.drawPolyline(QPolygonF{ QPointF(cx - 2.0, cy - 3.5),
+                                  QPointF(cx + 2.0, cy),
+                                  QPointF(cx - 2.0, cy + 3.5) });
+    }
+    for (int i = 0; i < m_bcItems.size(); ++i) {
+        const BcItem& it = m_bcItems.at(i);
+        const bool isCur = (!it.ellipsis && i == m_bcItems.size() - 1);
+        const bool isHot = it.ellipsis ? (m_pathBarHover == -2) : (i == m_pathBarHover);
+        if (isHot || isCur || it.ellipsis) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(isHot ? s.rowHover : (isCur ? s.accentSoft : s.panel));
+            p.drawRoundedRect(it.rect, 4, 4);
+        }
+        p.setPen(isHot ? s.accent : (isCur ? s.text : (it.ellipsis ? s.text : s.textDim)));
+        const QString elided = it.ellipsis ? it.label
+                                           : fm.elidedText(it.label, Qt::ElideMiddle, it.rect.width() - 8);
+        p.drawText(it.rect, Qt::AlignCenter | Qt::AlignVCenter, elided);
+    }
+    p.restore();
+}
+
 void XjsSearchWindow::RecomputeLayout() {
     m_in.filterScroll = m_scroll.FilterScroll();
     m_in.showClear = !m_textEdit.text.isEmpty() || !m_tags.items.isEmpty();
@@ -173,6 +417,7 @@ void XjsSearchWindow::RecomputeLayout() {
     m_tags.Arrange(m_L, m_textEdit.text);
     ClampScroll();
     ClampHScroll();
+    BuildSearchBreadcrumbLayout();
     EnsureEditCaretVisible();   /* 文字/布局变化后光标跟视（编辑器滚动是状态，参照 EnsureCaretVisible 调用位次） */
 }
 
@@ -440,6 +685,45 @@ bool XjsSearchWindow::FilterScrollGeom(ScrollGeom* g) const {
     return true;
 }
 
+/* ---- 整块自绘页 (list.paint BLOCK) 滚动: 轨道复用列表右侧 vtrack, thumb 样式与列表滚动条同源 ---- */
+qreal XjsSearchWindow::ChartMaxScroll() const {
+    return qMax<qreal>(0, m_chartContentH - m_L.list.height());
+}
+
+bool XjsSearchWindow::ChartScrollable() const {
+    return m_chartView && m_chartContentH > m_L.list.height() + 0.5;
+}
+
+bool XjsSearchWindow::ChartScrollGeom(ScrollGeom* g) const {
+    if (!g || !ChartScrollable()) return false;
+    const qreal trackH = m_L.vtrack.height();
+    if (trackH <= 0) return false;
+    const qreal content = m_chartContentH;
+    const qreal view = m_L.list.height();
+    const qreal maxScroll = qMax<qreal>(0, content - view);
+    const qreal thumbH = qMax<qreal>(dims::kScrollThumbMin, view / content * trackH);
+    const qreal thumbY = m_L.vtrack.top() +
+        (maxScroll > 0 ? (m_chartScrollY / maxScroll) * (trackH - thumbH) : 0);
+    const qreal thumbX = m_L.vtrack.left() + (m_L.vtrack.width() - dims::kScrollThumbW) / 2.0;
+    g->track = m_L.vtrack;
+    g->thumb = QRectF(thumbX, thumbY, dims::kScrollThumbW, thumbH);
+    g->maxScroll = maxScroll;
+    return true;
+}
+
+void XjsSearchWindow::SetChartScrollY(qreal y) {
+    const qreal v = qBound<qreal>(0, y, ChartMaxScroll());
+    if (v == m_chartScrollY) return;
+    m_chartScrollY = v;
+}
+
+bool XjsSearchWindow::SetChartScrollbarActive(bool hover, bool drag) {
+    if (m_chartSbHover == hover && m_chartSbDrag == drag) return false;
+    m_chartSbHover = hover;
+    m_chartSbDrag = drag;
+    return true;
+}
+
 void XjsSearchWindow::SetFilterScroll(qreal px) {
     const qreal v = qBound<qreal>(0, px, m_L.filterScrollMax);
     if (qAbs(v - m_scroll.FilterScroll()) < 0.5) return;
@@ -493,6 +777,36 @@ void XjsSearchWindow::SetScroll(int px) {
 
 void XjsSearchWindow::ScrollBy(int dy) {
     SetScroll(m_scroll.ScrollTop() + dy);
+}
+
+QRectF XjsSearchWindow::RowRectForIndex(int idx) const {
+    if (idx < 0 || idx >= RowCount()) return {};
+    if (m_in.viewMode >= 3) {
+        const int vm = qBound(3, m_in.viewMode, 4);
+        const qreal itemW = dims::kGridItemW[vm];
+        const qreal itemH = dims::kRowH[vm];
+        const int cols = GridCols();
+        const int r = idx / cols, c = idx % cols;
+        const qreal x = m_L.list.left() + 12 + c * itemW;
+        const qreal y = m_L.list.top() - m_scroll.ScrollTop() + r * itemH;
+        return QRectF(x, y, itemW, itemH);
+    }
+    const QRectF clip = RowClipRect();
+    const ColumnGeom g = ColumnsGeometry(m_L, Columns(), VScrollVisible(), PreviewVisible(), m_scroll.HScroll());
+    qreal rowL = clip.left(), rowR = clip.right();
+    if (g.n > 0) {
+        rowL = qMax(clip.left(), g.xs[0] - dims::kCellPadX);
+        rowR = qMin(clip.right(), g.xs[g.n - 1] + g.ws[g.n - 1] + dims::kCellPadX);
+    }
+    const qreal rowH = RowHeight();
+    const qreal y = m_L.list.top() + idx * rowH - m_scroll.ScrollTop();
+    return QRectF(rowL, y, qMax<qreal>(0, rowR - rowL), qMax<qreal>(0, rowH - dims::kRowGap));
+}
+
+int XjsSearchWindow::RowFileIdAt(int idx) const {
+    if (idx < 0 || idx >= RowCount()) return -1;
+    const RowInfo rd = RowData(idx);
+    return rd.valid ? rd.fileId : -1;
 }
 
 int XjsSearchWindow::RowAtPoint(const QPointF& pt) const {
@@ -1232,8 +1546,9 @@ bool XjsSearchWindow::EditValueError() const {
 
 void XjsSearchWindow::Paint(Canvas& c) {
     if (m_frame.WidthDip() <= 0 || m_frame.HeightDip() <= 0) return;
+    const LangScope ls(Cfg().language);   /* 本帧所有 Tr 按本窗档案语言解析，不受其它窗切换语言影响 */
     QPainter& p = c.P();
-    const Skin& s = App::Get().skin;
+    const Skin& s = m_skin;
 
     ChromeRenderBackground(p, m_L, s);
     ClampSidebarScroll();
@@ -1246,11 +1561,37 @@ void XjsSearchWindow::Paint(Canvas& c) {
     if (m_L.side.width() > 1 && (m_sidebar.ResizerHover() || m_sidebar.Resizing()))
         p.fillRect(QRectF(m_L.side.right() - 3, m_L.side.top(), 3, m_L.side.height()), s.accent);
     ChromeRenderTitlebar(p, m_L, s, TitlebarNow(), &m_tags);
+    if (ShowSearchBreadcrumb()) PaintSearchBreadcrumb(p);
 
     const int vm = qBound(0, m_in.viewMode, 4);
     const bool gridView = vm >= 3;
     const bool vscroll = VScrollVisible();
     const ColumnGeom geom = ColumnsGeometry(m_L, Columns(), vscroll, PreviewVisible(), m_scroll.HScroll());
+    /* 插件整块图表视图 (list.paint, scope=BLOCK): 有插件画了内容就整块替代表头/行/空态;
+       插件没画 (=0) 回落正常列表, 禁用/卸载插件时不会卡在空白页。
+       自绘页滚动: 插件经 SetContentHeight 声明内容高 → 超过视口出右侧滚动条, 按 m_chartScrollY 平移绘制。 */
+    bool chartPainted = false;
+    if (m_chartView && m_listPaintHook && m_L.list.width() > 0 && m_L.list.height() > 0) {
+        qreal contentH = 0;
+        chartPainted = m_listPaintHook(p, 0, -1, -1, m_L.list, m_chartScrollY, &contentH) > 0;
+        m_chartContentH = contentH > 0 ? contentH : 0;
+        const qreal maxScroll = ChartMaxScroll();
+        if (m_chartScrollY > maxScroll) m_chartScrollY = maxScroll;
+        if (m_chartScrollY < 0) m_chartScrollY = 0;
+        if (chartPainted) {
+            ScrollGeom cg;
+            if (ChartScrollGeom(&cg)) {
+                p.setPen(Qt::NoPen);
+                p.setBrush((m_chartSbDrag || m_chartSbHover) ? s.textFaint : s.borderStrong);
+                p.drawRoundedRect(cg.thumb, 4, 4);
+            }
+        }
+        /* 整块视图顶部原表头带 (listHead): 宿主不画列头, 插件可用 scope=2 (XJS_PAINT_SCOPE_HEADER)
+           在此画标题/摘要/提示; 没画就保持空白底色 */
+        if (chartPainted && m_L.listHead.height() > 0)
+            m_listPaintHook(p, 2, -1, -1, m_L.listHead, 0, nullptr);
+    }
+    if (!chartPainted) {
     if (!gridView) {
         ColumnVisual cv;
         const ColumnHeaderGesture::Visual cg = m_colHeader.PaintState();
@@ -1278,6 +1619,12 @@ void XjsSearchWindow::Paint(Canvas& c) {
         st.driveBar = qBound(0, Cfg().driveBar, 2);
         st.vscrollVisible = vscroll;
         st.contentSearch = ContentSearch();
+        if (m_listPaintHook) {
+            const ListPaintHook& hook = m_listPaintHook;
+            st.onRowPaint = [&hook](QPainter& qp, int rowIdx, int fileId, const QRectF& rowRect) {
+                hook(qp, 1, rowIdx, fileId, rowRect, 0, nullptr);
+            };
+        }
         if (gridView) GridRender(p, m_L, s, st);
         else RowsRender(p, m_L, s, geom, st);
         ScrollbarsRender(p, *this);
@@ -1358,14 +1705,37 @@ void XjsSearchWindow::Paint(Canvas& c) {
                       ? QStringLiteral("列表.空态输入语句")
                       : QStringLiteral("列表.空态输入关键词");
         }
+        /* 目录在磁盘上真实存在但未纳入引擎索引库: 明确告诉用户不是“没这个文件”，给一键纳入索引按钮 */
+        QString exclRoot, unindexedDir;
+        if (RowCount() <= 0 && !loadingDb && !scanning && !searching)
+            unindexedDir = UnindexedScopeDir(&exclRoot);
+        QString ctaOverride;
+        if (!unindexedDir.isEmpty()) {
+            sub = unindexedDir;
+            subSegs.clear();
+            if (!exclRoot.isEmpty() && exclRoot.compare(unindexedDir, XjsPathCaseSensitivity()) == 0) {
+                tip = QStringLiteral("该目录已被加入索引排除");
+                hint = QStringLiteral("该目录在排除规则内所以不入索引；点击下方按钮将其移出排除并纳入索引");
+                ctaOverride = QStringLiteral("移出排除并加入索引");
+            } else if (!exclRoot.isEmpty()) {
+                tip = QStringLiteral("该目录位于索引排除范围内");
+                hint = QStringLiteral("上级排除目录：") + exclRoot + QStringLiteral("（可在索引设置中调整排除规则）");
+                ctaOverride = QStringLiteral("打开索引设置");
+            } else {
+                tip = QStringLiteral("该目录尚未纳入索引");
+                hint = QStringLiteral("目录在磁盘上存在，但索引库尚未收录；点击下方按钮将此目录加入索引");
+                ctaOverride = QStringLiteral("将此目录加入索引");
+            }
+        }
         const SearchChromeHoverValues& hov = m_chromeHover.Values();
         ColumnsRenderEmpty(p, m_L, s, tip, sub, hint,
                            subSegs.isEmpty() ? nullptr : &subSegs,
-                           Eng().HasScope() && !searching && !scanning && !loadingDb && !m_textEdit.text.isEmpty(),
+                           (!unindexedDir.isEmpty() || Eng().HasScope()) && !searching && !scanning && !loadingDb && !m_textEdit.text.isEmpty(),
                            hov.emptyScopeHover, m_chromeHover.EmptyScopePress(),
                            searchProgress, progressFrac,
-                           loadingDb || searching || scanning);
+                           loadingDb || searching || scanning, ctaOverride);
     }
+    }   /* !chartPainted */
 
     /* 选中合计大小（现有版 XjsSelStatsSize：选中集为事实源；走 SelStatsNow 的上限/缓存） */
     if (PreviewVisible()) {
@@ -1420,6 +1790,9 @@ void XjsSearchWindow::Paint(Canvas& c) {
                 }
             } else if (cur.isEmpty()) {
                 tagHint = Tr(QStringLiteral("状态栏.胶囊查询空值"));
+            } else if (t.dim == TD_CHART) {
+                /* @图表 胶囊不进查询链: 别落到下面 QueryJson 为空的“还没有值”兜底, 直接回显脚本名 */
+                tagHint = Fmt(QStringLiteral("%1：%2"), {Tr(QStringLiteral("搜索框.维度图表")), cur});
             } else if (t.fieldOff) {
                 /* 参照 XjsHostedTagBadText：值读得懂，但索引没建这一列 —— 用户要知道去哪里开 */
                 tagHint = Fmt(Tr(QStringLiteral("搜索框.维度字段未开启")),
@@ -1995,6 +2368,7 @@ void XjsSearchWindow::EnsureEditCaretVisible() {
    横向滚动与绘制同源（减去 m_editGesture.Scroll()）。宿主光标补画 / IME 候选窗 /
    EditIndexAt 都按这一份算，否则光标会压在末字（曾实测停在 “s” 中间）。 */
 QRectF XjsSearchWindow::EditCaretRect() const {
+    if (ShowSearchBreadcrumb()) return QRectF();
     const QRectF er = m_L.editRect;
     if (er.width() <= 1) return QRectF();
     const qreal textL = er.left() + 2;
@@ -2201,7 +2575,7 @@ void XjsSearchWindow::RenameRender(QPainter& p) const {
     const QRectF r = RenameRect();
     if (r.width() <= 0 || r.height() <= 0) return;
     if (r.bottom() <= m_L.list.top() || r.top() >= m_L.list.bottom()) return;   /* 滚出视口不画 */
-    const Skin& s = App::Get().skin;
+    const Skin& s = m_skin;
     p.save();
     p.setClipRect(m_L.list);
     p.setPen(Qt::NoPen);
@@ -2752,6 +3126,11 @@ HitKind XjsSearchWindow::HitTest(const QPointF& pt) const {    if (pt.y() < m_L.
             if (m_L.modeBtn.contains(pt)) return HitKind::ModeBtn;
             if (m_L.historyBtn.contains(pt)) return HitKind::HistoryBtn;
             if ((!m_textEdit.text.isEmpty() || HasTags()) && m_L.clearBtn.contains(pt)) return HitKind::ClearBtn;
+            /* 面包屑态: 命中可见段或「...」走面包屑跳转; 其余空白落普通 SearchBox 走聚焦编辑 */
+            if (ShowSearchBreadcrumb()) {
+                const int bcHit = PathBarHitAt(pt);
+                if (bcHit >= 0 || bcHit == -2) return HitKind::PathBar;
+            }
             if (m_L.editRect.contains(pt) && !m_tags.EditValueRect().isEmpty() &&
                 m_tags.EditValueRect().contains(pt))
                 return HitKind::SearchBox;   /* 编辑中的胶囊值区 = 输入框地盘 */

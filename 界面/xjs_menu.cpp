@@ -1,3 +1,4 @@
+#include <memory>
 #include "xjs_menu.h"
 
 #include <QApplication>
@@ -695,6 +696,10 @@ void XjsMenu::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setRenderHint(QPainter::TextAntialiasing, true);
     p.scale(m_zoom, m_zoom);   /* 面板内部逻辑坐标；实际窗口尺寸 = 逻辑 × zoom */
+    /* 菜单文案按所属窗口语言解析（owner 由宿主/设置窗写入 xjsLanguage 属性）。 */
+    std::unique_ptr<LangScope> langScope;
+    const QString lang = m_owner ? m_owner->property("xjsLanguage").toString() : QString();
+    if (!lang.isEmpty()) langScope = std::make_unique<LangScope>(lang);
     const Skin& s = App::Get().skin;
 
     /* 面板底：现有版 HwndRT 无逐像素 alpha，menu-bg 强制不透明 */

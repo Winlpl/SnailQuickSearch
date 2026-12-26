@@ -39,8 +39,10 @@ struct MdBlockBg {
     QVector<qreal> rowY;  /* 表格行顶（相对块顶，含首 0） */
 };
 
-/* 输入源文本行，输出排版行（y 从 0 起）与总高 */
+struct Skin;
+
+/* 输入源文本行，输出排版行（y 从 0 起）与总高；skin 为所属窗口的皮肤（每窗独立，不读全局镜像） */
 qreal BuildMarkdown(const QStringList& src, qreal contentW, QVector<MdLine>& out,
-                    QVector<MdBlockBg>& bgs);
+                    QVector<MdBlockBg>& bgs, const Skin& skin);
 
 } // namespace xjs

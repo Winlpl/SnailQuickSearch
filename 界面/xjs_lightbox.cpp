@@ -83,9 +83,9 @@ int XjsLightbox::Run(int cmd) {
     return 0;
 }
 
-void XjsLightbox::Paint(QPainter& p, qreal uiZoom, qreal widthDip, qreal heightDip) {
+void XjsLightbox::Paint(QPainter& p, qreal uiZoom, qreal widthDip, qreal heightDip, const Skin& skin) {
     if (!m_lightbox || m_lbImg.isNull()) return;
-    const Skin& s = App::Get().skin;
+    const Skin& s = skin;
     QColor mask = s.bg1;
     mask.setAlphaF(0.6f);                   /* 同款模态钟罩：底色 60%，不是纯黑 */
     p.save();

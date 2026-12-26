@@ -47,6 +47,9 @@ public:
     void CommitInlineTags(XjsWindowToken token) override;
     void RefreshSearch(XjsWindowToken token) override;
     void UpdateWindow(XjsWindowToken token) override;
+    void SyncListInputs(XjsWindowToken token, const QVector<PluginListInputSpec>& specs) override;
+    bool SetListBlockMode(XjsWindowToken token, bool on) override;
+    int GetListBlockMode(XjsWindowToken token) const override;
     bool SetSearchText(XjsWindowToken token, const QString& text,
                        const QString& mode, bool execute) override;
     bool SetChainText(XjsWindowToken token, const QString& chain,

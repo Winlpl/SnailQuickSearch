@@ -18,6 +18,9 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QToolButton>
 #include <QAction>
 #include <QMenu>
 #include <QMenuBar>
@@ -50,6 +53,7 @@
 #include "xjs_app.h"
 #include "xjs_build_version.h"
 #include "xjs_path.h"
+#include "xjs_skin.h"
 #include "xjs_crash.h"
 #include "xjs_columns.h"
 #include "xjs_dims.h"
@@ -63,6 +67,7 @@
 #include "xjs_settings_window.h"
 #include "xjs_shell.h"
 #include "xjs_plugin_host.h"
+#include "xjs_market_service.h"
 #include "xjs_plugin_category_icon_source.h"
 #include "xjs_plugin_market_source.h"
 #include "xjs_plugin_statusbar_source.h"
@@ -698,6 +703,13 @@ int main(int argc, char** argv) {
     xjs::PluginHost::Instance().SetWindowPort(&pluginWindowPort);
     xjs::SetCategoryIconPluginSource(&pluginCategoryIconSource);
     xjs::SetMarketPluginSource(&pluginMarketSource);
+    xjs::PluginMarketService::Instance().SetInstaller(
+        [](const QString& id, const QString& zipPath, bool replace,
+           xjs::PluginMarketService::InstallProgressFn onProgress,
+           xjs::PluginMarketService::InstallDoneFn onDone, QString* err) {
+            return xjs::PluginHost::Instance().InstallFromZip(
+                id, zipPath, replace, onProgress, onDone, err);
+        });
     xjs::SetStatusBarPluginSource(&pluginStatusBarSource);
     xjs::SetFileOpsPort(&qtFileOpsSource);
     xjs::SetSettingsSystemPort(&settingsSystemSource);
@@ -816,6 +828,143 @@ int main(int argc, char** argv) {
         while (w.DevQueryPending() && t.elapsed() < 30000)
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
         const int rc = GrabOneFrame(w, QString::fromLocal8Bit(argv[3]));
+        xjs::App::Get().engine.Close();
+        return rc;
+    }
+
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--grab-ai")) {
+        /* 回归设施：打开 AI 助手面板并载入最近会话后抓帧（argv[3] = 面板宽 DIP，可选）。 */
+        w.show();
+        w.DevSetDimMode(-1);   /* 抓帧先关掉失焦暗化（mode=dim 时再单独打开） */
+        QCoreApplication::processEvents();
+        bool dbDone = false;
+        xjs::App::Get().engine.SetLoadCompleteNotify([&w, &dbDone](bool, const QString&) {
+            QMetaObject::invokeMethod(&w, [&dbDone]() { dbDone = true; }, Qt::QueuedConnection);
+        });
+        QElapsedTimer t;
+        t.start();
+        while (!dbDone && t.elapsed() < 30000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 30);
+        /* 抓帧分支早于常规路径的 PluginStartGate 返回：数据库收口后手动启动插件。 */
+        if (!xjs::PluginHost::Instance().Started())
+            xjs::PluginHost::Instance().Startup(w.PluginToken());
+        for (int i = 0; i < 10; ++i)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 30);
+        if (argc >= 4) {
+            bool ok = false;
+            const int pw = QString::fromLocal8Bit(argv[3]).toInt(&ok);
+            if (ok && pw > 0) w.Window().SetPreviewWidth(pw);
+        }
+        /* argv[4] 支持 "skin-<名>[:模式]"（如 skin-default:hist）：仅在本次抓帧进程内换皮肤，
+           不落盘，用来回归 AI 面板在浅色/其它皮肤下的配色。 */
+        const QString rawMode = argc >= 5 ? QString::fromLocal8Bit(argv[4]) : QString();
+        QString mode = rawMode;
+        const int skinSep = rawMode.indexOf(QLatin1Char(':'));
+        if (rawMode.startsWith(QLatin1String("skin-"))) {
+            const QString skName = rawMode.mid(5, skinSep < 0 ? -1 : skinSep - 5);
+            const QString sp = xjs::FindSkinFile(skName);
+            QString skErr;
+            xjs::Skin devSkin;
+            if (!sp.isEmpty() && xjs::LoadSkin(sp, &devSkin, &skErr)) {
+                /* 每窗皮肤独立：抓帧回归临时换本窗色板，不落盘。 */
+                w.Window().SetSkin(devSkin);
+                xjs::App::Get().skin = devSkin;
+                xjs::App::Get().skinName = skName;
+                w.update();
+            }
+            mode = skinSep < 0 ? QString() : rawMode.mid(skinSep + 1);
+        }
+        xjs::PluginHost::Instance().Command(QStringLiteral("ai-assistant"),
+                                            QStringLiteral("open-panel"), w.PluginToken());
+        for (int i = 0; i < 20; ++i)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 30);
+        xjs::PluginHost::Instance().Command(QStringLiteral("ai-assistant"),
+                                            QStringLiteral("dev-load-conv"), w.PluginToken());
+        /* 等宿主右下角的插件 Toast (4s) 退场，再让面板 100ms 合帧节流器跑完。 */
+        {
+            QElapsedTimer settle;
+            settle.start();
+            while (settle.elapsed() < 4600)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        /* argv[4]：top = 滚回顶部（默认停在底部，对齐用户最新一条）；
+           tools / tools@N = 展开全部过程/工具卡与明细并定位到顶部或第 N 像素；
+           hist = 展开历史侧栏；settings = 展开设置面板（都是只读回归态，不改用户数据）。 */
+        auto clickByTip = [&w](const QString& tip) {
+            for (QToolButton* b : w.findChildren<QToolButton*>()) {
+                if (b->toolTip() == tip) {
+                    b->click();
+                    return;
+                }
+            }
+        };
+        if (mode == QLatin1String("top")) {
+            if (auto* sa = w.findChild<QScrollArea*>(QStringLiteral("aiThreadScroll"))) {
+                if (sa->verticalScrollBar()) sa->verticalScrollBar()->setValue(0);
+            }
+        } else if (mode == QLatin1String("tools") || mode.startsWith(QLatin1String("tools@"))) {
+            /* 展开全部过程/工具卡与明细（tools 或 tools@滚动像素），回归明细换行排版。 */
+            xjs::PluginHost::Instance().Command(QStringLiteral("ai-assistant"),
+                                                QStringLiteral("dev-expand-tools"), w.PluginToken());
+            QElapsedTimer st;
+            st.start();
+            while (st.elapsed() < 500)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            if (auto* sa = w.findChild<QScrollArea*>(QStringLiteral("aiThreadScroll"))) {
+                if (sa->verticalScrollBar()) {
+                    int sv = 0;
+                    if (mode.startsWith(QLatin1String("tools@")))
+                        sv = mode.mid(6).toInt();
+                    sa->verticalScrollBar()->setValue(qMax(0, sv));
+                }
+            }
+        } else if (mode == QLatin1String("hist")) {
+            clickByTip(QStringLiteral("历史对话"));
+        } else if (mode.startsWith(QLatin1String("histload"))) {
+            /* 展开历史栏后点一条「非当前」会话（histloadN 的 N = 第几条非当前，默认 0）：
+               验证选会话后侧栏自动收起 + 内容即时刷新。 */
+            clickByTip(QStringLiteral("历史对话"));
+            QElapsedTimer s1;
+            s1.start();
+            while (s1.elapsed() < 400)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            const int want = mode.mid(8).toInt();
+            int seen = 0;
+            const QList<QWidget*> items = w.findChildren<QWidget*>(QStringLiteral("aiHistItem"));
+            for (QWidget* it : items) {
+                if (it->property("current").toBool()) continue;
+                if (seen++ != want) continue;
+                QMouseEvent me(QEvent::MouseButtonRelease, QPointF(8, 8),
+                               it->mapToGlobal(QPointF(8, 8)), Qt::LeftButton, Qt::LeftButton,
+                               Qt::NoModifier);
+                QCoreApplication::sendEvent(it, &me);
+                break;
+            }
+        } else if (mode == QLatin1String("empty")) {
+            /* 新对话：回首页空态（历史里原会话仍保留） */
+            clickByTip(QStringLiteral("新对话"));
+        } else if (mode == QLatin1String("settings")) {
+            clickByTip(QStringLiteral("设置"));
+        } else if (mode.startsWith(QLatin1String("mm-"))) {
+            /* 回归：把示例 mermaid 图表插到当前对话顶部（不改会话数据）。 */
+            xjs::PluginHost::Instance().Command(QStringLiteral("ai-assistant"),
+                                                QStringLiteral("dev-mermaid-") + mode.mid(3),
+                                                w.PluginToken());
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 40);
+            if (auto* sa = w.findChild<QScrollArea*>(QStringLiteral("aiThreadScroll"))) {
+                if (sa->verticalScrollBar()) sa->verticalScrollBar()->setValue(0);
+            }
+        } else if (mode == QLatin1String("dim")) {
+            /* 回归：强制按“失焦”态渲染整窗（验证插件面板暗化叠层），不改配置。 */
+            w.DevSetDimMode(1);
+        }
+        if (!mode.isEmpty()) {
+            QElapsedTimer settle2;
+            settle2.start();
+            while (settle2.elapsed() < 700)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        const int rc = GrabOneFrame(w, QString::fromLocal8Bit(argv[2]));
         xjs::App::Get().engine.Close();
         return rc;
     }

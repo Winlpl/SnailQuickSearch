@@ -18,6 +18,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QHash>
+#include <QSet>
 #include <QKeySequence>
 #include <QLineEdit>
 #include <QIntValidator>
@@ -46,6 +48,7 @@
 #include "xjs_crash.h"
 #include "xjs_i18n.h"
 #include "xjs_market_plugin_source.h"
+#include "xjs_market_service.h"
 #include "xjs_skin.h"
 
 namespace xjs {
@@ -65,6 +68,50 @@ constexpr int kSide = 24;
 constexpr int kCardRadius = 8;
 constexpr int kNavRowH = 36;    /* 分类导航行高：44 太笨重，贴近 WinUI 设置的紧凑档 */
 constexpr int kNavStep = 38;
+
+QString InstallButtonText(bool installing, const QString& phase, int percent, bool update) {
+    if (!installing) return update ? QStringLiteral("更新") : QStringLiteral("安装");
+    if (phase == QLatin1String("download")) {
+        return percent >= 0 ? QStringLiteral("下载 %1%").arg(percent) : QStringLiteral("下载中…");
+    }
+    if (phase == QLatin1String("verify")) return QStringLiteral("校验中…");
+    if (phase == QLatin1String("extract")) {
+        return percent >= 0 ? QStringLiteral("解压 %1%").arg(percent) : QStringLiteral("解压中…");
+    }
+    return update ? QStringLiteral("更新中…") : QStringLiteral("安装中…");
+}
+
+// 插件版本号口径与服务端一致：1~4 段无符号整数（容忍前缀 v）。解析失败返回空。
+QVector<int> ParsePluginVersion(const QString& raw) {
+    QString s = raw.trimmed();
+    if (s.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) s = s.mid(1);
+    if (s.isEmpty()) return {};
+    const QStringList parts = s.split(QLatin1Char('.'));
+    if (parts.isEmpty() || parts.size() > 4) return {};
+    QVector<int> out;
+    out.reserve(4);
+    for (const QString& part : parts) {
+        if (part.isEmpty() || part.size() > 9) return {};
+        for (const QChar ch : part) {
+            if (ch < QLatin1Char('0') || ch > QLatin1Char('9')) return {};
+        }
+        out.append(part.toInt());
+    }
+    while (out.size() < 4) out.append(0);
+    return out;
+}
+
+// 商城版本是否比本机（清单）版本更新；两者都按 1~4 段数值比较，缺段按 0。
+bool IsNewerPluginVersion(const QString& remoteRaw, const QString& localRaw) {
+    const QVector<int> remote = ParsePluginVersion(remoteRaw);
+    if (remote.isEmpty()) return false;
+    const QVector<int> local = ParsePluginVersion(localRaw);
+    if (local.isEmpty()) return true;   // 本机版本读不出数值时按“可更新到最新”处理
+    for (int i = 0; i < 4; ++i) {
+        if (remote.at(i) != local.at(i)) return remote.at(i) > local.at(i);
+    }
+    return false;
+}
 
 struct UiPalette {
     bool dark = true;
@@ -441,6 +488,50 @@ XjsMarketWindow::XjsMarketWindow(QWidget* owner, bool topmost)
         if (s_market == this) s_market = nullptr;
     });
 
+    PluginMarketService& market = PluginMarketService::Instance();
+    connect(&market, &PluginMarketService::catalogChanged, this, [this] {
+        Reload();
+    });
+    connect(&market, &PluginMarketService::installProgress, this,
+            [this](const QString& id, const QString& phase, int percent, qint64, qint64) {
+        for (Item& it : m_all) {
+            if (it.id != id) continue;
+            if (!it.remote && !it.updateAvailable && !it.installing) continue;
+            it.installing = true;
+            it.installPhase = phase;
+            it.installPercent = percent;
+            update();
+            return;
+        }
+    });
+    connect(&market, &PluginMarketService::installFinished, this,
+            [this](const QString& id, bool ok, const QString& error) {
+        QString name = id;
+        bool wasUpdate = false;
+        QString targetVer;
+        for (const Item& it : m_all) {
+            if (it.id != id) continue;
+            name = it.name;
+            wasUpdate = !it.remote;
+            targetVer = it.updateVersion;
+            break;
+        }
+        if (ok) {
+            if (wasUpdate) {
+                Notice(targetVer.isEmpty()
+                           ? QStringLiteral("已更新“%1”").arg(name)
+                           : QStringLiteral("已更新“%1”至 v%2").arg(name, targetVer),
+                       false);
+            } else {
+                Notice(QStringLiteral("已安装“%1”").arg(name), false);
+            }
+        } else {
+            Notice((wasUpdate ? QStringLiteral("更新失败：") : QStringLiteral("安装失败：")) +
+                       error,
+                   true);
+        }
+    });
+
     Reload();
     UpdateSearchStyle();
     SyncCaptionTheme();
@@ -478,6 +569,7 @@ XjsMarketWindow* XjsMarketWindow::Open(QWidget* owner, bool topmost, const QStri
     }
     s_market->m_searchText.clear();
     s_market->Reload();
+    PluginMarketService::Instance().RefreshCatalog();
     if (!s_market->isVisible()) {
         const QRect avail = owner->screen() ? owner->screen()->availableGeometry() : QRect();
         if (avail.isValid()) {
@@ -511,6 +603,7 @@ void XjsMarketWindow::CloseInstance() {
 void XjsMarketWindow::Reload() {
     EndCfgEdit(false);
     m_all.clear();
+    QHash<QString, int> localIndex;
     const QJsonArray all = g_pluginSource
         ? g_pluginSource->ListJson() : QJsonArray();
     for (int i = 0; i < all.size(); ++i) {
@@ -534,23 +627,39 @@ void XjsMarketWindow::Reload() {
         }
         it.caps = caps.join(QStringLiteral("、"));
         it.tile = TileColor(it.id);
+        localIndex.insert(it.id, m_all.size());
         m_all.append(it);
     }
 
-    /* 市场源未接入：照参照保留三张样式演示卡，按钮只提示，不伪造下载/安装结果。 */
-    struct DemoCard { const char* id; const char* name; const char* desc; };
-    static const DemoCard kDemos[] = {
-        { "demo:markdown", "Markdown 阅读器", "在预览面板中直接渲染 Markdown 文档" },
-        { "demo:folder-color", "彩色文件夹图标", "为目录替换一组彩色线性图标" },
-        { "demo:duplicate", "重复文件查找", "按内容哈希扫描并整理重复文件" },
-    };
-    for (const DemoCard& d : kDemos) {
+    /* 插件商城远程目录：未安装的补成远程条目；已安装的对比版本号，商城更新则标记「可更新」。 */
+    const PluginMarketService& market = PluginMarketService::Instance();
+    const QString installing = market.InstallingId();
+    const bool installingUpdate = market.InstallingIsUpdate();
+    for (const MarketPlugin& p : market.Catalog()) {
+        const auto localIt = localIndex.constFind(p.id);
+        if (localIt != localIndex.constEnd()) {
+            Item& local = m_all[localIt.value()];
+            local.updateAvailable = IsNewerPluginVersion(p.version, local.version);
+            local.updateVersion = local.updateAvailable ? p.version : QString();
+            if (!installing.isEmpty() && installingUpdate && p.id == installing) {
+                local.installing = true;
+                local.installPhase = market.InstallingPhase();
+                local.installPercent = market.InstallingPercent();
+            }
+            continue;
+        }
         Item it;
-        it.id = QString::fromLatin1(d.id);
-        it.name = QString::fromUtf8(d.name);
-        it.desc = QString::fromUtf8(d.desc);
-        it.author = QStringLiteral("官方示例");
-        it.demo = true;
+        it.id = p.id;
+        it.name = p.name.isEmpty() ? p.id : p.name;
+        it.version = p.version;
+        it.author = p.author;
+        it.desc = p.desc;
+        it.remote = true;
+        it.installing = !installing.isEmpty() && p.id == installing;
+        if (it.installing) {
+            it.installPhase = market.InstallingPhase();
+            it.installPercent = market.InstallingPercent();
+        }
         it.tile = TileColor(it.id);
         m_all.append(it);
     }
@@ -580,12 +689,11 @@ void XjsMarketWindow::RebuildView() {
     for (int i = 0; i < m_all.size(); ++i) {
         const Item& it = m_all.at(i);
         bool catOk = true;
-        if (it.demo) {
-            catOk = (m_cat == CatAvailable) ||
-                    (m_cat == CatAll && !m_searchText.isEmpty());
+        if (it.remote) {
+            catOk = (m_cat == CatAll || m_cat == CatAvailable);
         } else {
             switch (m_cat) {
-            case CatAvailable: catOk = false; break;
+            case CatAvailable: catOk = it.updateAvailable; break;
             case CatEnabled: catOk = it.enabled; break;
             case CatDisabled: catOk = !it.enabled; break;
             case CatLibrary: catOk = it.type == QStringLiteral("library"); break;
@@ -665,7 +773,14 @@ QString XjsMarketWindow::CategoryTitle(int cat) const {
 
 QString XjsMarketWindow::CategorySubtitle(int cat) const {
     switch (cat) {
-    case CatAvailable: return QStringLiteral("市场源接入前用于展示卡片样式的示例");
+    case CatAvailable: {
+        const PluginMarketService& market = PluginMarketService::Instance();
+        if (market.Status() == QLatin1String("loading"))
+            return QStringLiteral("正在从插件商城获取匹配当前平台的插件…");
+        if (market.Status() == QLatin1String("error"))
+            return QStringLiteral("插件商城暂不可用：%1").arg(market.ErrorText());
+        return QStringLiteral("插件商城按当前平台与宿主版本匹配的可安装、可更新插件");
+    }
     case CatEnabled: return QStringLiteral("当前启用并尝试加载的插件");
     case CatDisabled: return QStringLiteral("已停用、暂不加载的插件");
     case CatLibrary: return QStringLiteral("随宿主进程加载的功能扩展");
@@ -769,7 +884,7 @@ void XjsMarketWindow::LayoutGrid() {
         m_listSubtitle = CategorySubtitle(m_cat);
     } else {
         m_listTitle = QStringLiteral("全部插件");
-        m_listSubtitle = QStringLiteral("本机安装的全部插件");
+        m_listSubtitle = QStringLiteral("本机已安装与插件商城可安装的插件");
     }
 
     const int rowCount = nv;
@@ -793,10 +908,15 @@ void XjsMarketWindow::LayoutGrid() {
         row.item = m_view.at(k);
         row.rect = QRectF(m_allCard.left(), m_allCard.top() + kCardHeader + k * kRowH, cw, kRowH);
         const qreal cy = row.rect.center().y();
-        if (m_all.at(row.item).demo)
-            row.install = QRectF(m_allCard.right() - 96, cy - 15, 70, 30);
-        else
+        const Item& it = m_all.at(row.item);
+        if (it.remote) {
+            row.install = QRectF(m_allCard.right() - 106, cy - 15, 80, 30);
+        } else if (it.updateAvailable) {
+            row.install = QRectF(m_allCard.right() - 214, cy - 15, 80, 30);
+            if (!it.installing) row.toggle = QRectF(m_allCard.right() - 94, cy - 10, 40, 20);
+        } else {
             row.toggle = QRectF(m_allCard.right() - 94, cy - 10, 40, 20);
+        }
         row.chevron = QPointF(m_allCard.right() - 30, cy);
         m_rows.append(row);
     }
@@ -1634,6 +1754,16 @@ QJsonObject XjsMarketWindow::UiLayout() {
     o.insert(QStringLiteral("最大滚动"), MaxScroll());
     o.insert(QStringLiteral("详情"), IsDetail());
     o.insert(QStringLiteral("分类"), CategoryTitle(m_cat));
+    o.insert(QStringLiteral("商城状态"), PluginMarketService::Instance().Status());
+    if (!PluginMarketService::Instance().ErrorText().isEmpty())
+        o.insert(QStringLiteral("商城错误"), PluginMarketService::Instance().ErrorText());
+    if (!PluginMarketService::Instance().InstallingId().isEmpty()) {
+        o.insert(QStringLiteral("安装中"), PluginMarketService::Instance().InstallingId());
+        o.insert(QStringLiteral("安装阶段"), PluginMarketService::Instance().InstallingPhase());
+        o.insert(QStringLiteral("安装进度"), PluginMarketService::Instance().InstallingPercent());
+        if (PluginMarketService::Instance().InstallingIsUpdate())
+            o.insert(QStringLiteral("更新中"), PluginMarketService::Instance().InstallingId());
+    }
     if (!m_detailId.isEmpty()) o.insert(QStringLiteral("详情插件"), m_detailId);
     if (!m_searchText.isEmpty()) o.insert(QStringLiteral("搜索"), m_searchText);
     auto rectJson = [](const QRectF& r) {
@@ -1678,7 +1808,15 @@ QJsonObject XjsMarketWindow::UiLayout() {
             c.insert(QStringLiteral("标识"), it.id);
             c.insert(QStringLiteral("启用"), it.enabled);
             c.insert(QStringLiteral("精选"), row.featured);
-            c.insert(QStringLiteral("可安装"), it.demo);
+            c.insert(QStringLiteral("可安装"), it.remote);
+            c.insert(QStringLiteral("远程"), it.remote);
+            c.insert(QStringLiteral("可更新"), it.updateAvailable);
+            if (it.updateAvailable) c.insert(QStringLiteral("远程版本"), it.updateVersion);
+            c.insert(QStringLiteral("安装中"), it.installing);
+            if (it.remote || it.updateAvailable) {
+                c.insert(QStringLiteral("安装阶段"), it.installing ? it.installPhase : QString());
+                c.insert(QStringLiteral("安装进度"), it.installing ? it.installPercent : -1);
+            }
             c.insert(QStringLiteral("版本"), it.version);
             if (!row.toggle.isEmpty())
                 c.insert(QStringLiteral("开关"), rectJson(contentToClient(row.toggle)));
@@ -1688,11 +1826,18 @@ QJsonObject XjsMarketWindow::UiLayout() {
                 c.insert(QStringLiteral("屏幕外"), true);
             controls.append(c);
             if (!row.install.isEmpty()) {
-                QJsonObject btn = baseCtl(it.name + QStringLiteral("（安装）"),
-                                          QStringLiteral("点击"), contentToClient(row.install));
+                const bool isUpdate = !it.remote && it.updateAvailable;
+                QJsonObject btn = baseCtl(
+                    it.name + (isUpdate ? QStringLiteral("（更新）") : QStringLiteral("（安装）")),
+                    QStringLiteral("点击"), contentToClient(row.install));
                 btn.insert(QStringLiteral("行"), i);
                 btn.insert(QStringLiteral("标识"), it.id);
-                btn.insert(QStringLiteral("可安装"), true);
+                btn.insert(QStringLiteral("可安装"), it.remote);
+                btn.insert(QStringLiteral("可更新"), isUpdate);
+                btn.insert(QStringLiteral("安装中"), it.installing);
+                btn.insert(QStringLiteral("安装阶段"), it.installing ? it.installPhase : QString());
+                btn.insert(QStringLiteral("安装进度"), it.installing ? it.installPercent : -1);
+                if (isUpdate) btn.insert(QStringLiteral("目标版本"), it.updateVersion);
                 controls.append(btn);
             }
         }
@@ -1968,11 +2113,12 @@ void XjsMarketWindow::DrawRail(QPainter& p) {
     const int iconKinds[] = {0, 6, 1, 2, 3, 4, 5};
     int counts[CatCount] = {0, 0, 0, 0, 0, 0, 0};
     for (const Item& it : m_all) {
-        if (it.demo) {
+        ++counts[CatAll];
+        if (it.remote) {
             ++counts[CatAvailable];
             continue;
         }
-        ++counts[CatAll];
+        if (it.updateAvailable) ++counts[CatAvailable];
         if (it.enabled) ++counts[CatEnabled]; else ++counts[CatDisabled];
         if (it.type == QStringLiteral("library")) ++counts[CatLibrary];
         if (it.type == QStringLiteral("app")) ++counts[CatApp];
@@ -2024,7 +2170,7 @@ void XjsMarketWindow::DrawRail(QPainter& p) {
 
     int loaded = 0, enabled = 0, installed = 0;
     for (const Item& it : m_all) {
-        if (it.demo) continue;
+        if (it.remote) continue;
         ++installed;
         if (it.loaded) ++loaded;
         if (it.enabled) ++enabled;
@@ -2094,7 +2240,7 @@ void XjsMarketWindow::DrawHeader(QPainter& p) {
         p.setFont(FontOf(base, 12));
         p.setPen(c.faint);
         p.drawText(QRectF(cx, 112, cw, 24), Qt::AlignLeft | Qt::AlignVCenter,
-                   QStringLiteral("浏览、启用和管理本机插件 · 已加载 %1 个").arg(loaded));
+                   QStringLiteral("浏览、安装和管理本机插件 · 已加载 %1 个").arg(loaded));
 
         p.setPen(QPen(c.stroke, 1));
         p.setBrush(c.card);
@@ -2151,9 +2297,18 @@ void XjsMarketWindow::DrawGridContent(QPainter& p) {
         const QRectF empty(m_allCard.left(), m_allCard.top() + kCardHeader, m_allCard.width(), 64);
         p.setFont(FontOf(base, 13));
         p.setPen(c.faint);
-        p.drawText(empty, Qt::AlignCenter,
-                   m_searchText.isEmpty() ? QStringLiteral("这个分类下没有插件")
-                                          : QStringLiteral("没有找到匹配的插件"));
+        QString emptyText = m_searchText.isEmpty() ? QStringLiteral("这个分类下没有插件")
+                                                   : QStringLiteral("没有找到匹配的插件");
+        if (m_searchText.isEmpty() && m_cat == CatAvailable) {
+            const PluginMarketService& market = PluginMarketService::Instance();
+            if (market.Status() == QLatin1String("loading"))
+                emptyText = QStringLiteral("正在从插件商城获取匹配当前平台的插件…");
+            else if (market.Status() == QLatin1String("error"))
+                emptyText = QStringLiteral("插件商城暂不可用：%1").arg(market.ErrorText());
+            else if (market.Status() == QLatin1String("ready"))
+                emptyText = QStringLiteral("当前平台与宿主版本下没有可安装的商城插件");
+        }
+        p.drawText(empty, Qt::AlignCenter, emptyText);
     } else {
         int seen = 0;
         for (int i = 0; i < m_rows.size(); ++i) {
@@ -2188,7 +2343,7 @@ void XjsMarketWindow::DrawSummary(QPainter& p) {
     int total = 0;
     int loaded = 0, enabled = 0, errors = 0;
     for (const Item& it : m_all) {
-        if (it.demo) continue;
+        if (it.remote) continue;
         ++total;
         if (it.loaded) ++loaded;
         if (it.enabled) ++enabled;
@@ -2263,7 +2418,10 @@ void XjsMarketWindow::DrawRow(QPainter& p, const RowHit& row, const Item& item) 
     const QFont base = font();
     const int idx = int(&row - m_rows.constData());
     const bool hot = (idx == m_hoverRow);
-    const bool showsToggle = !row.featured && !item.demo;
+    const bool showsToggle = !row.featured && !item.remote && !item.installing;
+    const bool showsInstall = !row.featured && (item.remote || item.updateAvailable) &&
+                              !row.install.isEmpty();
+    const bool isUpdateAction = !item.remote && item.updateAvailable;
     const int rowH = int(row.rect.height());
 
     if (hot) {
@@ -2290,7 +2448,12 @@ void XjsMarketWindow::DrawRow(QPainter& p, const RowHit& row, const Item& item) 
     p.drawText(iconRect, Qt::AlignCenter, GlyphOf(item.name, item.id));
 
     const qreal textX = iconRect.right() + 16;
-    const int textRight = int(row.rect.right() - ((showsToggle || item.demo) ? 128 : 46));
+    int rightReserve = 46;
+    if (!row.featured) {
+        if (item.remote) rightReserve = 128;
+        else if (item.updateAvailable) rightReserve = 230;
+    }
+    const int textRight = int(row.rect.right() - rightReserve);
     const QFont nameFont = FontOf(base, row.featured ? 13 : 14, QFont::DemiBold);
     const QFont metaFont = FontOf(base, 11);
     const QFont descFont = FontOf(base, row.featured ? 11 : 12);
@@ -2299,12 +2462,16 @@ void XjsMarketWindow::DrawRow(QPainter& p, const RowHit& row, const Item& item) 
     DrawElided(p, QRectF(textX, nameY, textRight - textX, row.featured ? 20 : 22), item.name,
                nameFont, c.text);
     QString meta;
-    if (item.demo) {
-        meta = item.author;
+    if (item.remote) {
+        meta = QStringLiteral("插件商城");
+        if (!item.version.isEmpty()) meta += QStringLiteral(" · v") + item.version;
+        if (!item.author.isEmpty()) meta += QStringLiteral(" · ") + item.author;
     } else {
         meta = TypeLabel(item.type);
         if (!item.version.isEmpty()) meta += QStringLiteral(" · v") + item.version;
         if (!item.author.isEmpty()) meta += QStringLiteral(" · ") + item.author;
+        if (item.updateAvailable && !item.updateVersion.isEmpty())
+            meta += QStringLiteral(" · 可更新 v") + item.updateVersion;
     }
     const qreal metaY = row.featured ? row.rect.top() + 27 : row.rect.top() + 33;
     p.setFont(metaFont);
@@ -2323,7 +2490,7 @@ void XjsMarketWindow::DrawRow(QPainter& p, const RowHit& row, const Item& item) 
                    Qt::AlignLeft | Qt::AlignVCenter, ElideText(desc, descFont, int(textRight - textX)));
     }
 
-    if (!item.demo && !item.loaded && item.enabled && item.error.isEmpty()) {
+    if (!item.remote && !item.installing && !item.loaded && item.enabled && item.error.isEmpty()) {
         p.setFont(FontOf(base, 10));
         p.setPen(c.warn);
         p.drawText(QRectF(row.rect.right() - 170, row.rect.top(), 70, rowH),
@@ -2337,16 +2504,24 @@ void XjsMarketWindow::DrawRow(QPainter& p, const RowHit& row, const Item& item) 
                    Qt::AlignRight | Qt::AlignVCenter, item.enabled ? QStringLiteral("开")
                                                                    : QStringLiteral("关"));
         DrawSwitch(p, row.toggle, item.enabled, idx == m_hoverToggleRow);
-    } else if (item.demo) {
-        const bool hotBtn = (idx == m_hoverInstallRow);
+    } else if (showsInstall) {
+        const bool hotBtn = (idx == m_hoverInstallRow) && !item.installing;
         p.setPen(Qt::NoPen);
-        p.setBrush(hotBtn ? c.accent2 : c.accent);
+        if (item.installing) {
+            p.setBrush(c.strokeStrong);
+            p.setFont(FontOf(base, 12));
+            p.setPen(c.dim);
+        } else {
+            p.setBrush(hotBtn ? c.accent2 : c.accent);
+            p.setFont(FontOf(base, 12, QFont::DemiBold));
+            p.setPen(c.onAccent);
+        }
         p.drawRoundedRect(row.install, 6, 6);
-        p.setFont(FontOf(base, 12, QFont::DemiBold));
-        p.setPen(c.onAccent);
-        p.drawText(row.install, Qt::AlignCenter, QStringLiteral("安装"));
+        p.drawText(row.install, Qt::AlignCenter,
+                   InstallButtonText(item.installing, item.installPhase, item.installPercent,
+                                     isUpdateAction));
     }
-    if (!item.demo) DrawChevron(p, row.chevron, hot ? c.text : c.faint);
+    if (!item.remote) DrawChevron(p, row.chevron, hot ? c.text : c.faint);
 }
 
 void XjsMarketWindow::DrawSwitch(QPainter& p, const QRectF& track, bool on, bool hot) {
@@ -2769,16 +2944,40 @@ void XjsMarketWindow::mouseReleaseEvent(QMouseEvent* ev) {
         break;
     case PressRow:
         if (index >= 0 && index < m_rows.size()) {
-            const Item& it = m_all.at(m_rows.at(index).item);
-            if (it.demo)
-                Notice(QStringLiteral("插件市场源尚未接入，示例卡片仅用于展示样式"), false);
+            const Item it = m_all.at(m_rows.at(index).item);
+            if (it.remote)
+                Notice(QStringLiteral("点击右侧「安装」从插件商城下载并安装“%1”").arg(it.name), false);
             else
                 GoDetail(it.id);
         }
         break;
     case PressInstall:
-        if (index >= 0 && index < m_rows.size())
-            Notice(QStringLiteral("插件市场源尚未接入，示例卡片仅用于展示样式"), false);
+        if (index >= 0 && index < m_rows.size()) {
+            const Item it = m_all.at(m_rows.at(index).item);
+            const bool isUpdate = !it.remote && it.updateAvailable;
+            if (!it.remote && !isUpdate) break;
+            if (it.installing) {
+                Notice(isUpdate ? QStringLiteral("正在更新“%1”…").arg(it.name)
+                                : QStringLiteral("正在安装“%1”…").arg(it.name),
+                       false);
+                break;
+            }
+            QString err;
+            PluginMarketService& market = PluginMarketService::Instance();
+            const bool started = isUpdate ? market.Update(it.id, &err) : market.Install(it.id, &err);
+            if (!started) {
+                Notice(err.isEmpty() ? (isUpdate ? QStringLiteral("无法开始更新")
+                                                 : QStringLiteral("无法开始安装"))
+                                     : err,
+                       true);
+            } else if (isUpdate) {
+                Notice(QStringLiteral("正在下载并热更新“%1”至 v%2…")
+                           .arg(it.name, it.updateVersion),
+                       false);
+            } else {
+                Notice(QStringLiteral("正在下载安装“%1”…").arg(it.name), false);
+            }
+        }
         break;
     case PressToggle:
         if (index >= 0 && index < m_rows.size()) {
@@ -2902,6 +3101,7 @@ void XjsMarketWindow::keyPressEvent(QKeyEvent* ev) {
     }
     if (ev->key() == Qt::Key_F5) {
         Reload();
+        PluginMarketService::Instance().RefreshCatalog();
         ev->accept();
         return;
     }

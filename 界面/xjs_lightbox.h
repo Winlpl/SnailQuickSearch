@@ -15,6 +15,8 @@ class QPainter;
 
 namespace xjs {
 
+struct Skin;
+
 class XjsLightbox {
 public:
     /* 打开：先用调用方给的图立即显示（通常是面板预缩图）；原图由 ReplaceImage 异步替换。 */
@@ -29,7 +31,7 @@ public:
     int Run(int cmd);
     void SetRotation(int rotation) { m_lbRot = rotation; }
 
-    void Paint(QPainter& p, qreal uiZoom, qreal widthDip, qreal heightDip);
+    void Paint(QPainter& p, qreal uiZoom, qreal widthDip, qreal heightDip, const Skin& skin);
     int HoverAt(const QPointF& pt, bool* changed);
     void Zoom(bool in);
 

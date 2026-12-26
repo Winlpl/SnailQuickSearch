@@ -28,6 +28,7 @@
 #include "xjs_preview_panel.h"
 #include "xjs_rename_state.h"
 #include "xjs_row.h"
+#include "xjs_skin.h"
 #include "xjs_search_chrome_hover.h"
 #include "xjs_search_caret_state.h"
 #include "xjs_search_edit_gesture.h"
@@ -60,7 +61,7 @@ enum class HitKind {
     None, Client, Caption, ListArea, StatusArea,
     Menu, Filter, FilterChip, FilterChipArrow, FilterScrollbar, ModeBtn, HistoryBtn, ClearBtn, Tag,
     WndPin, WndMin, WndMax, WndClose, Overflow, SearchBox,
-    PreviewArea, PreviewResizer
+    PreviewArea, PreviewResizer, PathBar
 };
 
 class XjsSearchWindow {
@@ -74,12 +75,17 @@ public:
     void SetConfig(AppWindowConfig* c) { m_cfg = c; }
     const AppWindowConfig& Cfg() const;
     void ApplyConfig(const AppWindowConfig& cfg);
+    /* 每窗皮肤真值：本窗色板自持，不随其它窗口换肤/激活改变；绘制与浮层全部读这份 */
+    void SetSkin(const Skin& s) { m_skin = s; }
+    const Skin& SkinColors() const { return m_skin; }
+    void RefreshPreviewSkin() { m_preview.RebuildMarkdown(*this); }
     /* 每窗列集：列表档/详情档各一套；列交互直接改这份，落盘由宿主档案接管 */
     const ColumnSet& Columns() const;
     ColumnSet& ColumnsMut();
 
     /* 一帧的绘制编排：背景 → 标题栏 → 列表区 → 状态栏 */
     void Paint(Canvas& c);
+
 
     /* 实参 = 窗口客户区实际 DIP；内部内容坐标 = 实际 / 页面缩放（参照 XSF 的 zoom 口径） */
     void SetSizeDip(int w, int h);
@@ -312,6 +318,9 @@ public:
     int    ScrollbarHoverAt(const QPointF& pt) const;
 
     int    RowAtPoint(const QPointF& pt) const;
+    /* 显示行 idx 的行矩形（窗口 DIP；与 RowsRender 的 row 同源；网格档 = 该格矩形）与 fileId */
+    QRectF RowRectForIndex(int idx) const;
+    int    RowFileIdAt(int idx) const;
     bool   ListContains(const QPointF& pt) const { return m_L.list.contains(pt); }
     void   SetHoverRow(int idx);
     int    HoverRow() const { return m_listFeedback.HoverRow(); }
@@ -430,6 +439,36 @@ public:
     void SetPreviewVisible(bool on);
     /* 预览可见性变化钩子：宿主用它关闭接管型插件面板（UI 层不依赖插件宿主）。 */
     void SetPreviewVisibleHook(std::function<void(bool)> hook) { m_previewVisibleHook = std::move(hook); }
+    /* 插件列表绘制桥 (list.paint): 宿主注入; scope 0=整块图表视图 1=行; 返回非 0 = 画了内容。
+       UI 层不依赖插件宿主 —— 与预览钩子同一套窄口。
+       scrollY = 整块自绘页当前滚动偏移 (DIP; 行模式恒 0); contentH = 整块自绘页声明的内容总高
+       (宿主传给插件 ops->SetContentHeight 收集, 插件没声明 = 0 → 按视口缩放无滚动条)。 */
+    using ListPaintHook = std::function<int(QPainter&, int, int, int, const QRectF&, qreal scrollY,
+                                             qreal* contentH)>;
+    void SetListPaintHook(ListPaintHook hook) { m_listPaintHook = std::move(hook); }
+    bool HasListPaintHook() const { return bool(m_listPaintHook); }
+    /* 整块图表视图开关 (每窗瞬态; 宿主 ☰ 菜单切换; 仅 list.paint 插件可用时开启) */
+    void SetChartView(bool on) {
+        m_chartView = on;
+        if (!on) {
+            m_chartScrollY = 0;
+            m_chartContentH = 0;
+            m_chartSbHover = false;
+            m_chartSbDrag = false;
+        }
+    }
+    bool ChartView() const { return m_chartView; }
+    /* 整块自绘页滚动 (list.paint scope=BLOCK, 脚本 SetContentHeight > 视口高时):
+       内容坐标 = 视口坐标 + ChartScrollY(); 宿主按 scrollY 平移绘制并叠画右侧滚动条。 */
+    qreal ChartScrollY() const { return m_chartScrollY; }
+    qreal ChartContentH() const { return m_chartContentH; }
+    qreal ChartMaxScroll() const;
+    bool  ChartScrollable() const;
+    bool  ChartScrollGeom(ScrollGeom* g) const;
+    void  SetChartScrollY(qreal y);   /* 夹到 [0, ChartMaxScroll()] */
+    bool  SetChartScrollbarActive(bool hover, bool drag);   /* 返回是否有变化 (调用方据此 update) */
+    bool  ChartScrollbarHover() const { return m_chartSbHover; }
+    bool  ChartScrollbarDrag() const { return m_chartSbDrag; }
     /* 预览几何（宽度/布局）变化钩子：面板接管中据此派发 RESIZE，插件按新尺寸重交位图。 */
     void SetPreviewGeometryHook(std::function<void()> hook) { m_previewGeometryHook = std::move(hook); }
     int  PreviewWidth() const { return m_preview.Width(); }
@@ -619,6 +658,22 @@ public:
     /* 以一组目录作为搜索范围：并入链上已有的路径胶囊（值用 | 连写），并清空纯文字尾词。
        返回 true = 链或尾词有变化（调用方据此决定是否重搜）；目录全在链上且框空返回 false。 */
     bool SetPathTags(const QStringList& dirs);
+
+    /* ---- 搜索框内路径面包屑：未聚焦、无其它胶囊且内容为单一绝对路径时，替代纯文本显示 ---- */
+    QString CurrentScopePath() const;
+    /* 当前限定的单一目录在磁盘上存在但不在引擎索引库中时返回该目录路径（供空态提示与一键纳入索引）；否则空。
+       excludedRoot 非空指针时回填命中的排除规则根：等于目录自身表示该目录被直接排除，为其上级表示位于上级排除目录内 */
+    QString UnindexedScopeDir(QString* excludedRoot = nullptr) const;
+    bool ShowSearchBreadcrumb() const {
+        return !SearchFocused() && m_tags.items.isEmpty() && !HasPreedit() && !CurrentScopePath().isEmpty();
+    }
+    /* >=0 = 可见段下标；-2 = 「...」芯片；-1 = 搜索框文本区空白；-3 = 不在面包屑显示态 */
+    int  PathBarHitAt(const QPointF& pt) const;
+    QString PathBarSegPathAt(int idx) const { return m_bcItems.value(idx).path; }
+    const QVector<QString>& PathBarHiddenLabels() const { return m_bcHiddenLabels; }
+    const QVector<QString>& PathBarHiddenPaths() const { return m_bcHiddenPaths; }
+    int  PathBarHover() const { return m_pathBarHover; }
+    void SetPathBarHover(int v) { m_pathBarHover = v; }
     const QString& StatusText() const { return m_searchStatus.StatusText(); }
     void SetSearching(bool on) { m_searchStatus.SetSearching(on); }
     bool Searching() const { return m_searchStatus.Searching(); }
@@ -676,6 +731,7 @@ private:
     QString  UndoSig() const;
     Engine*  m_eng = nullptr;   /* 每窗结果对象；空 = 首窗用 App 进程引擎 */
 AppWindowConfig* m_cfg = nullptr;   /* 宿主注入的每窗显示配置（窗口只读展示，列交互/设置窗写入均落这份） */
+    Skin m_skin;                        /* 本窗皮肤色板（宿主载入档案皮肤后 SetSkin；绘制不读全局 App::skin） */
 
     /* 结果集 / 总数 / 可见行区间 / 排序列与方向 */
     SearchResultsState m_results;
@@ -689,6 +745,17 @@ AppWindowConfig* m_cfg = nullptr;   /* 宿主注入的每窗显示配置（窗�
     /* 列表指针反馈：悬停行 / 悬停拖尾 / 框选橡皮筋 */
     SearchListFeedbackState m_listFeedback;
     int m_statusHover = -1;             /* 状态栏右端插件槽悬停下标（-1 = 无） */
+    int m_pathBarHover = -1;            /* 搜索框面包屑悬停：>=0 可见段下标，-2 = 「...」，-1 = 无 */
+    mutable QString m_unindexedCacheKey, m_unindexedCacheRet, m_unindexedCacheExcl;
+    mutable qint64 m_unindexedCacheMs = 0;
+    /* 面包屑几何/命中缓存：RecomputeLayout 末尾同步重建，不依赖背缓冲重绘，保证与 m_L.editRect 恒一致。
+       项数组按绘制顺序排列（含「...」项，ellipsis=true），命中返回值与数组下标一一对应。 */
+    struct BcItem { QRectF rect; QString label, path; bool ellipsis = false; };
+    QVector<BcItem> m_bcItems;
+    QVector<QString> m_bcHiddenLabels;
+    QVector<QString> m_bcHiddenPaths;
+    void BuildSearchBreadcrumbLayout();
+    void PaintSearchBreadcrumb(QPainter& p);
     void RecordHoverLeft(int oldRow);   /* 悬停行换走时录拖尾（UpdateHover 变更分支调） */
     /* 搜索状态栏与慢查询进度：文字/错误/搜索中/三计数/防闪标志 */
     SearchStatusState m_searchStatus;
@@ -726,6 +793,12 @@ AppWindowConfig* m_cfg = nullptr;   /* 宿主注入的每窗显示配置（窗�
     PreviewPanelView m_preview;
     std::function<void(bool)> m_previewVisibleHook;
     std::function<void()> m_previewGeometryHook;
+    ListPaintHook m_listPaintHook;   /* 插件列表绘制桥 (宿主注入; UI 层不依赖插件宿主) */
+    bool m_chartView = false;        /* 整块图表视图 (每窗瞬态; 宿主 ☰ 菜单切换) */
+    qreal m_chartScrollY = 0;        /* 整块自绘页滚动偏移 (DIP; 只有脚本声明内容高才可滚) */
+    qreal m_chartContentH = 0;       /* 整块自绘页内容总高 (DIP; 上一帧插件声明值; 0 = 未声明) */
+    bool m_chartSbHover = false;     /* 自绘页滚动条悬停/拖动态 (只影响 thumb 配色) */
+    bool m_chartSbDrag = false;
 
     /* 分组统计预览：口径/包含其他/树展开快照/悬停组/饼图与图例命中区 */
     AggregationPreviewState m_aggPreview;

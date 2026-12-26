@@ -29,9 +29,6 @@ public:
     /* 处理完一份报告：移到 <bucket>/ 子目录（sent / skipped / failed）；失败则原地加后缀。 */
     static void MarkHandled(const QString& path, const QString& bucket);
 
-    /* 给确认卡展示用：最多 maxChars 字符，超出加截断提示。 */
-    static QString FormatReportForDisplay(const QString& report, int maxChars);
-
     bool Busy() const { return m_busy; }
 
     /* 上传一份报告（JSON POST /api/crash）；单飞，不排队不重试。 */

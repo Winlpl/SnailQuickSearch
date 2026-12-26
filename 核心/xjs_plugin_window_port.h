@@ -17,6 +17,7 @@
 #include <QImage>
 #include <QJsonObject>
 #include <QRect>
+#include <QRectF>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -35,6 +36,22 @@ struct PluginWindowInfo {
     QString profileId;
     int profileSlot = -1;
     quintptr nativeHandle = 0;
+};
+
+/* list.paint ops->Input / ops->Control 声明的一帧控件投影 (rect = 窗口客户区 DIP 绝对坐标, 已扣滚动)。 */
+struct PluginListInputSpec {
+    int scope = XJS_PAINT_SCOPE_BLOCK;
+    int rowIndex = -1;
+    int rowFileId = -1;
+    int kind = 0;          /* 0 = 文本输入框 (QLineEdit); 1.. = XJS_CONTROL_* 表单控件 */
+    QString id;
+    QRectF rect;
+    QString value;
+    bool hasValue = false;       /* valueUtf8 非 NULL (脚本显式声明 value); false = 脚本未声明, 非创建帧不改控件当前值 */
+    QString placeholder;
+    QString label;         /* Control: 文本标签 */
+    QString optionsJson;   /* Control: 选项 JSON (select/radio 数组; slider/spin min/max/step) */
+    int flags = 0;         /* bit0 只读; bit1 无边框; bit2 禁用(Control); bit3 可输入(select); bit4 横排(radio) */
 };
 
 class IPluginWindowPort {
@@ -78,6 +95,10 @@ public:
     virtual void CommitInlineTags(XjsWindowToken token) = 0;
     virtual void RefreshSearch(XjsWindowToken token) = 0;
     virtual void UpdateWindow(XjsWindowToken token) = 0;
+    /* list.paint 输入框浮层 (按帧同步; 空表 = 隐藏全部) 与整块图表视图开关 (与 ☰ 菜单同一状态) */
+    virtual void SyncListInputs(XjsWindowToken token, const QVector<PluginListInputSpec>& specs) = 0;
+    virtual bool SetListBlockMode(XjsWindowToken token, bool on) = 0;
+    virtual int GetListBlockMode(XjsWindowToken token) const = 0;
     virtual bool SetSearchText(XjsWindowToken token, const QString& text,
                                const QString& mode, bool execute) = 0;
     virtual bool SetChainText(XjsWindowToken token, const QString& chain,

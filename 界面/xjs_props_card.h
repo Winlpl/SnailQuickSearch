@@ -24,6 +24,8 @@ class QPainter;
 
 namespace xjs {
 
+struct Skin;
+
 /* 单项快照（宿主填：引擎索引值 + 磁盘实时值已合并） */
 struct PropsItem {
     int       fileId = -1;
@@ -66,7 +68,7 @@ public:
     /* 复制信息：把当前快照格式化成可读多行文本（跟随当前界面语言）。 */
     QString PlainText() const;
 
-    void Paint(QPainter& p, qreal W, qreal H);
+    void Paint(QPainter& p, qreal W, qreal H, const Skin& skin);
     bool PressAt(const QPointF& pt);
     bool ReleaseAt(const QPointF& pt, Action* action);
     bool MoveTo(const QPointF& pt);

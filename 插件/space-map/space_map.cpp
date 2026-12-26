@@ -70,14 +70,14 @@ static const wchar_t* const kWRootPick = L"选择磁盘";
 static const wchar_t* const kWRootSwitchTip = L"输入盘符回车";
 static const wchar_t* const kWRootEnter = L"进入此磁盘";
 static const wchar_t* const kWRootNone = L"未检测到可用磁盘";
-static const wchar_t* const kWPathHint = L"点击/双击显示路径, 输入路径或盘符回车查看";
+static const wchar_t* const kWPathHint = L"点击显示路径, 输入路径或盘符回车查看";
 static const wchar_t* const kWRootSwitchAct = L"换盘";
 #else
 static const wchar_t* const kWRootPick = L"选择位置";
 static const wchar_t* const kWRootSwitchTip = L"输入路径回车";
 static const wchar_t* const kWRootEnter = L"进入此位置";
 static const wchar_t* const kWRootNone = L"未检测到可用位置";
-static const wchar_t* const kWPathHint = L"点击/双击显示路径, 输入路径回车查看";
+static const wchar_t* const kWPathHint = L"点击显示路径, 输入路径回车查看";
 static const wchar_t* const kWRootSwitchAct = L"换位置";
 #endif
 /* 瓦片右键的"定位"动作: 三端各自的文件管理器叫法不同 (宿主三端也都实现了选中) */
@@ -558,17 +558,24 @@ static HWND g_hwnd = NULL;
 static float g_dpi = 1.0f;
 #define S(v) ((v) * g_dpi)
 
-/* 双击状态: 记下首击命中的瓦片路径与展开态。首击单击可能已展开/收起并重排瓦片,
-   Qt 在 DblClick 前还会补发一次 MouseButtonPress(第二下按下), 第二下按下不能覆盖首击目标;
-   第二下 DblClick 仍按首击目标放大进入/打开文件, 并把展开态还原到首击前;
-   双击收尾的那次 Release 不能再按单击处理 */
-static std::wstring g_pressTilePath;
-static bool g_pressTileExpanded = false;
-static bool g_ignoreNextUp = false;
+/* 单击下钻防连击: 纯单击交互下, 习惯性双击/手快连点的第二下会落进刚切换的新视图里,
+   导致一次连跳两级目录。记下最近一次鼠标导航的时间与位置, 双击间隔内同位置(容差 8px)的
+   下一次地图点击视为连击第二下吞掉; 点到别处或其他控件不受影响 */
 static unsigned long long g_lastNavTick = 0;
-static unsigned long long g_lastUpTick = 0;
-static POINT g_lastUpPt = { 0, 0 };
+static POINT g_lastNavPt = { 0, 0 };
+static void NoteMouseNav(POINT pt) { g_lastNavTick = GetTickCount64(); g_lastNavPt = pt; }
+static bool IsMouseNavRepeat(POINT pt) {
+    if (!g_lastNavTick) return false;
+    unsigned long long now = GetTickCount64();
+    if (now - g_lastNavTick > (unsigned long long)QApplication::doubleClickInterval()) return false;
+    int tol = (int)S(8);
+    if (std::abs(pt.x - g_lastNavPt.x) > tol || std::abs(pt.y - g_lastNavPt.y) > tol) return false;
+    g_lastNavTick = now;
+    g_lastNavPt = pt;
+    return true;
+}
 
+static bool g_focusInput = false;                /* true=路径文本编辑态, false=面包屑导航态 */
 static std::vector<std::wstring> g_pathStack;    /* [0]=盘符根, 末位=当前视图根 */
 static std::vector<std::wstring> g_forwardStack; /* 鼠标侧键前进栈 */
 static std::map<std::wstring, std::vector<N>> g_cache;           /* 视图根 -> 子项树 (导航返回零查询) */
@@ -728,9 +735,25 @@ static void SetStatus(const std::wstring& s) { g_status = s; }
 static void RefreshSelStatus() {
     g_status = g_statusBase + (g_selOrder.empty() ? L"" : (L" · 已选 " + FmtInt((long long)g_selOrder.size()) + L" 项"));
 }
-/* 视图切换 (源样式 transitionTo): 缓存命中零查询直绘; 未命中先画遮罩, 定时器里做引擎装载 */
+/* 状态栏根前缀 (缓存命中/完整装载共用一份, 避免返回缓存视图后状态栏残留上次目录名) */
+static void UpdateStatusBase(const std::wstring& view) {
+    std::wstring rootLabel = g_pathStack.empty() ? DefaultRoot() : TrimBs(g_pathStack[0]);
+    std::wstring curName = PathName(TrimBs(view));
+    if (curName.empty()) curName = rootLabel;
+#ifdef _WIN32
+    std::wstring rootShow = IsDrivePath(rootLabel) ? (std::wstring(1, rootLabel[0]) + L" 盘") : rootLabel;
+    g_statusBase = rootShow + (g_pathStack.size() > 1 ? (L" › " + curName) : L"");
+#else
+    g_statusBase = (rootLabel == L"/" ? std::wstring(L"根目录") : rootLabel)
+                 + (g_pathStack.size() > 1 ? (L" › " + curName) : L"");
+#endif
+}
+/* 视图切换: 路径框与状态栏始终跟随目标视图; 缓存命中零查询直绘, 未命中先画遮罩定时器装载 */
 static void TransitionTo(const std::wstring& view) {
     g_viewRoot = view;
+    g_focusInput = false;   /* 任何视图切换 (含外部 open-dir/面包屑跳转) 统一回到面包屑态 */
+    SetPathInput(view);
+    UpdateStatusBase(view);
     auto hit = g_cache.find(view);
     if (hit != g_cache.end()) {
         /* 等待期(引擎忙轮询)切到缓存视图: 挂起的装载要一并作废 —— 不清 g_waitView/不杀定时器 7,
@@ -791,18 +814,7 @@ static void DoLoadView(const std::wstring& view) {
     KillTimer(g_hwnd, 7);
     g_sel.clear(); g_selOrder.clear(); g_selAnchor = -1;
     RebuildTiles();
-    std::wstring rootLabel = TrimBs(g_pathStack[0]);
-    std::wstring curName = PathName(TrimBs(view));
-    if (curName.empty()) curName = rootLabel;
-#ifdef _WIN32
-    /* 与 boot 提示同口径: 打开时底部是 "C 盘 空间占用", 进来后不能变成 "磁盘 C: › Users" */
-    std::wstring rootShow = IsDrivePath(rootLabel) ? (std::wstring(1, rootLabel[0]) + L" 盘") : rootLabel;
-    g_statusBase = rootShow + (g_pathStack.size() > 1 ? (L" › " + curName) : L"");
-#else
-    /* POSIX 的根是目录不是盘符: "/" 叫"根目录", 其余直接用路径, 再拼一层进去的目录名 */
-    g_statusBase = (rootLabel == L"/" ? std::wstring(L"根目录") : rootLabel)
-                 + (g_pathStack.size() > 1 ? (L" › " + curName) : L"");
-#endif
+    UpdateStatusBase(view);
     if (!g_bootStatus.empty()) { SetStatus(g_bootStatus); g_bootStatus.clear(); }
     else RefreshSelStatus();
     InvalidateAll();
@@ -823,13 +835,12 @@ static void GoInto(const std::wstring& dirPath) {
 }
 static void BackToParent() {
     if (g_pathStack.size() <= 1) return;
-    g_lastNavTick = GetTickCount64();   /* 根标题条连点两下时, 第二下不再落到返回后的新视图上 */
-    g_pinned = PinKey(g_pathStack.back());   /* 正在返回的视图 = 刚放大进入的目录 */
+    g_pinned = PinKey(g_pathStack.back());   /* 正在返回的视图 = 刚下钻进入的目录 */
     SaveExpandedSnapshot();
     g_pathStack.pop_back();
     TransitionTo(g_pathStack.back());
 }
-/* 收起最深层展开目录; 无展开层且放大进入过 → 返回上级 (Esc/侧键←, 源样式 collapseDeepest) */
+/* 收起最深层展开目录; 无展开层且下钻进入过 → 返回上级 (Esc/侧键←) */
 static void CollapseDeepest() {
     if (!g_items) return;
     N* deepest = NULL; int deepDepth = -1;
@@ -990,7 +1001,6 @@ static void RebuildTiles() {
 }
 
 /* ==================== 交互状态声明 (绘制/命中共用) ==================== */
-static bool g_focusInput = false;
 static std::wstring g_pathInput;      /* 路径编辑框内容 */
 static int g_inputCaret = 0, g_inputSelA = -1;
 static float g_inputScroll = 0;
@@ -1005,15 +1015,22 @@ static RectF g_rootPickRc;   /* 底栏「选择磁盘/选择位置」芯片命�
 static RectF g_pathTipRc;    /* 底栏「输入盘符回车/输入路径回车」芯片命中区 (每帧回填) */
 static RectF g_escTipRc;     /* 底栏「Esc 返回」芯片命中区 (每帧回填) */
 static RectF g_sideTipRc;    /* 底栏「侧键← 返回」芯片命中区 (每帧回填) */
-static RectF g_tipClickRc;   /* 底栏「单击 展开/收起」操作提示芯片命中区 (每帧回填) */
-static RectF g_tipDblRc;     /* 底栏「双击标题 放大」操作提示芯片命中区 (每帧回填) */
+static RectF g_tipClickRc;   /* 底栏「单击 原地下钻」操作提示芯片命中区 (每帧回填) */
 static RectF g_tipCtrlRc;    /* 底栏「Ctrl 多选」操作提示芯片命中区 (每帧回填) */
 static RectF g_tipShiftRc;   /* 底栏「Shift 框选」操作提示芯片命中区 (每帧回填) */
 static int g_menuHover = -1;
 static std::wstring g_menuNodePath;   /* 右键对象路径 (动作执行时按路径查回) */
 static bool g_menuNodeIsDir = false;
-static int g_menuKind = 0;            /* 1=瓦片右键 2=选择磁盘 3=排序 */
+static int g_menuKind = 0;            /* 1=瓦片右键 2=选择磁盘 3=排序 4=面包屑折叠段 */
 static std::vector<std::wstring> g_driveMenuPaths;   /* 换盘菜单逐项的真实根路径 (显示名与路径不再混用) */
+/* 面包屑地址栏状态 (DrawNavbar 每帧回填可见段与 ... 矩形, 点击/悬停共用同一份命中矩形) */
+struct BcSeg { std::wstring label, path; RectF rc; };
+static std::vector<BcSeg> g_bcSegs;          /* 当前可见段 (不含 ...; 下标与绘制高亮一致) */
+static RectF g_bcEllipsisRc;                 /* 折叠「...」芯片命中区 (Width=0 表示当前无折叠) */
+static std::vector<std::wstring> g_bcHiddenPaths;  /* 「...」折掉的中间各层完整路径 */
+static std::vector<std::wstring> g_bcMenuPaths;    /* 面包屑折叠菜单当前各项对应完整路径 */
+static int g_hotBcSeg = -1;                  /* 悬停段: >=0 为 g_bcSegs 下标, -2 = 「...」, -1 = 无 */
+static int s_bcPressedSeg = -1;              /* 按下面包屑段下标 (UP 一次性取走清零, 不跨笔残留) */
 
 static bool g_tipVisible = false;
 static POINT g_tipPos;
@@ -1032,7 +1049,6 @@ static void TipStateReset() {
 static bool g_marqueeOn = false;
 static POINT g_marqueeStart, g_marqueeCur;
 static bool g_sbDrag = false;
-static bool s_suppressClick = false;  /* 拖出完成抑制本次 click */
 static int g_spinTick = 0;            /* 旋转动画节拍 (定时器驱动) */
 static RectF g_hmRc1, g_hmRc2;        /* 隐私页两按钮命中区 (绘制时回填) */
 static RectF g_backBtnRc;             /* 空态返回按钮命中区 */
@@ -1171,7 +1187,7 @@ enum HotId {
     HOT_NONE = 0, HOT_PIN, HOT_MIN, HOT_MAX, HOT_CLOSE, HOT_DRIVE, HOT_SORT, HOT_INPUT,
     HOT_SBTOGGLE, HOT_SBCLOSE, HOT_SBRESIZER, HOT_BACKBTN, HOT_AGREE, HOT_DECLINE, HOT_SITE, HOT_SBTRACK,
     HOT_ROOTPICK, HOT_INPUTTIP, HOT_ESCTIP, HOT_SIDETIP,
-    HOT_TIPCLICK, HOT_TIPDBL, HOT_TIPCTRL, HOT_TIPSHIFT
+    HOT_TIPCLICK, HOT_TIPCTRL, HOT_TIPSHIFT
 };
 static RECT StageRect() {
     RECT rc = { (LONG)g_lo.stage.X, (LONG)g_lo.stage.Y,
@@ -1224,6 +1240,99 @@ static void ComputeLayout() {
     g_lo.stats = RectF(x, g_lo.navbar.Y + S(6), stW, g_lo.navbar.Height - S(12));
     if (g_sbCollapsed) g_lo.sbToggle = RectF(g_lo.navbar.X + g_lo.navbar.Width - pad - S(26), y, S(26), h);
     else g_lo.sbToggle = RectF(0, 0, 0, 0);
+}
+
+/* ==================== 面包屑地址栏: 拆段 / 命中 / 跳转 ==================== */
+static std::vector<BcSeg> RawBreadcrumbSegs() {
+    std::wstring full = TrimBs(NormDir(g_viewRoot.empty() ? DefaultRoot() : g_viewRoot));
+    std::vector<BcSeg> out;
+    if (full.empty()) return out;
+    size_t i = 0;
+    std::wstring cur;
+    if (full.size() >= 2 && full[1] == L':') {
+        cur = full.substr(0, 2);
+        out.push_back({ cur, cur, RectF(0, 0, 0, 0) });
+        i = 2;
+        while (i < full.size() && (full[i] == L'\\' || full[i] == L'/')) i++;
+    } else if (full[0] == L'\\' || full[0] == L'/') {
+        cur = std::wstring(1, full[0]);
+        out.push_back({ cur, cur, RectF(0, 0, 0, 0) });
+        i = 1;
+    } else {
+        out.push_back({ full, full, RectF(0, 0, 0, 0) });
+        return out;
+    }
+    while (i < full.size()) {
+        size_t sep = full.find_first_of(L"\\/", i);
+        std::wstring part = (sep == std::wstring::npos) ? full.substr(i) : full.substr(i, sep - i);
+        i = (sep == std::wstring::npos) ? full.size() : sep + 1;
+        if (part.empty()) continue;
+        std::wstring segPath = cur;
+        if (segPath.back() != L'\\' && segPath.back() != L'/') segPath += PathSep();
+        segPath += part;
+        cur = segPath;
+        out.push_back({ part, segPath, RectF(0, 0, 0, 0) });
+    }
+    return out;
+}
+/* 面包屑命中: >=0 为 g_bcSegs 可见段下标; -2 为「...」芯片; -1 为地址栏内空白; -3 不在地址栏或正处文本编辑态 */
+static int HitBreadcrumbSeg(POINT pt) {
+    if (g_focusInput) return -3;
+    const RectF& pi = g_lo.pathInput;
+    if (pi.Width <= 0 || pt.x < pi.X || pt.x >= pi.X + pi.Width || pt.y < pi.Y || pt.y >= pi.Y + pi.Height) return -3;
+    for (int i = 0; i < (int)g_bcSegs.size(); ++i) {
+        const RectF& r = g_bcSegs[i].rc;
+        if (pt.x >= r.X && pt.x < r.X + r.Width && pt.y >= r.Y && pt.y < r.Y + r.Height) return i;
+    }
+    if (g_bcEllipsisRc.Width > 0 && pt.x >= g_bcEllipsisRc.X && pt.x < g_bcEllipsisRc.X + g_bcEllipsisRc.Width &&
+        pt.y >= g_bcEllipsisRc.Y && pt.y < g_bcEllipsisRc.Y + g_bcEllipsisRc.Height) return -2;
+    return -1;
+}
+/* 跳转到指定完整路径目录 (面包屑段或折叠菜单项): 已是当前层不重复装载; 优先截断现有栈前缀 */
+static void BreadcrumbGo(const std::wstring& targetPath) {
+    std::wstring target = TrimBs(NormDir(targetPath));
+    if (target.empty()) return;
+    g_focusInput = false;
+    if (TrimBs(NormDir(g_viewRoot)) == target) { InvalidateAll(); return; }
+    for (size_t i = 0; i < g_pathStack.size(); ++i) {
+        if (TrimBs(NormDir(g_pathStack[i])) == target) {
+            SaveExpandedSnapshot();
+            g_forwardStack.clear();
+            while (g_pathStack.size() > i + 1) g_pathStack.pop_back();
+            TransitionTo(g_pathStack.back());
+            InvalidateAll();
+            return;
+        }
+    }
+    /* 目标不在现有路径栈里 (如直跳深层嵌套瓦片后跨了未入栈的中间层): 由完整路径逐级重建祖先栈 */
+    std::vector<std::wstring> stack;
+    std::wstring cur;
+    size_t i = 0;
+    if (target.size() >= 2 && target[1] == L':') {
+        cur = target.substr(0, 2);
+        stack.push_back(cur);
+        i = 2;
+        while (i < target.size() && (target[i] == L'\\' || target[i] == L'/')) i++;
+    } else if (target[0] == L'\\' || target[0] == L'/') {
+        cur = std::wstring(1, target[0]);
+        stack.push_back(cur);
+        i = 1;
+    }
+    while (i < target.size()) {
+        size_t sep = target.find_first_of(L"\\/", i);
+        std::wstring part = (sep == std::wstring::npos) ? target.substr(i) : target.substr(i, sep - i);
+        i = (sep == std::wstring::npos) ? target.size() : sep + 1;
+        if (part.empty()) continue;
+        if (!cur.empty() && cur.back() != L'\\' && cur.back() != L'/') cur += PathSep();
+        cur += part;
+        stack.push_back(TrimBs(cur));
+    }
+    if (stack.empty()) return;
+    SaveExpandedSnapshot();
+    g_forwardStack.clear();
+    g_pathStack = stack;
+    TransitionTo(g_pathStack.back());
+    InvalidateAll();
 }
 
 /* ==================== 瓦片配色 (源样式 DIR_DEPTH_COLORS / 文件蓝 / 驱动器粉) ==================== */
@@ -1402,16 +1511,81 @@ static void DrawNavbar(Gdiplus::Graphics& g) {
                 RectF(ic.X + ic.Width + S(5), g_lo.driveBtn.Y, g_lo.driveBtn.Width - S(10) - S(11) - S(5) - S(10), S(26)),
                 Br(g_sk.accent), 0, 1);
     }
-    {   /* 路径输入框 */
+    {   /* 地址栏: 平时为可点击面包屑 (点段直达该层, 超宽折叠 ... 点选); 聚焦编辑态画文本输入框 */
         bool focus = g_focusInput;
         bool hover = (g_hotUi == HOT_INPUT);
-        FillRc(g, g_lo.pathInput, Br(Mix(g_sk.panel, RGB(255, 255, 255), 0.05f)), 0);
+        FillRc(g, g_lo.pathInput, Br(Mix(g_sk.panel, RGB(255, 255, 255), 0.05f)), S(7));
         Gdiplus::Pen ip(GC(focus || hover ? g_sk.accent : g_sk.border, focus ? 255 : (hover ? 130 : 80)), 1.0f);
-        StrokeRc(g, g_lo.pathInput, &ip, 0);
-        RectF tr(g_lo.pathInput.X + S(8), g_lo.pathInput.Y, g_lo.pathInput.Width - S(16), g_lo.pathInput.Height);
-        if (g_pathInput.empty() && !focus) {
-            DrawStr(g, kWPathHint, F(S(10.9f), false), tr, Br(g_sk.dim, 150), 0, 1);
+        StrokeRc(g, g_lo.pathInput, &ip, S(7));
+        g_bcSegs.clear();
+        g_bcEllipsisRc = RectF(0, 0, 0, 0);
+        g_bcHiddenPaths.clear();
+        if (!focus) {
+            std::vector<BcSeg> all = RawBreadcrumbSegs();
+            int n = (int)all.size();
+            const float sepW = S(14);
+            const float chipY = g_lo.pathInput.Y + S(3), chipH = S(20);
+            Gdiplus::GraphicsState st = g.Save();
+            g.SetClip(RectF(g_lo.pathInput.X, g_lo.pathInput.Y, g_lo.pathInput.Width, g_lo.pathInput.Height));
+            float availW = g_lo.pathInput.Width - S(12);
+            float ellW = MeasureStr(g, L"...", F(S(10.9f), true)) + S(12);
+            std::vector<float> segW(n, 0);
+            for (int i = 0; i < n; ++i) segW[i] = MeasureStr(g, all[i].label, F(S(10.9f), false)) + S(14);
+            auto foldW = [&](int keepFrom) {
+                float w = segW[0] + sepW + ellW;
+                if (keepFrom < n) w += sepW;
+                for (int j = keepFrom; j < n; ++j) { if (j > keepFrom) w += sepW; w += segW[j]; }
+                return w;
+            };
+            bool collapsed = false;
+            int keepFrom = n;   /* 不折叠: 画 0..n-1 */
+            if (n > 1) {
+                float fullW = (n - 1) * sepW;
+                for (int i = 0; i < n; ++i) fullW += segW[i];
+                if (fullW > availW) {
+                    collapsed = true;
+                    keepFrom = n - 1;   /* 至少保住末尾当前段 */
+                    while (keepFrom > 1 && foldW(keepFrom - 1) <= availW) --keepFrom;
+                }
+            }
+            float fx = g_lo.pathInput.X + S(6);
+            auto drawSep = [&]() {
+                Gdiplus::Pen cp(GC(g_sk.dim, 150), S(1.2f));
+                float cx = fx + sepW * 0.5f, cy = g_lo.pathInput.Y + S(13);
+                g.DrawLine(&cp, cx - S(2), cy - S(3.5f), cx + S(2), cy);
+                g.DrawLine(&cp, cx + S(2), cy, cx - S(2), cy + S(3.5f));
+                fx += sepW;
+            };
+            auto drawSeg = [&](int idx) {
+                RectF rc(fx, chipY, segW[idx], chipH);
+                bool isCur = (idx == n - 1);
+                bool isHot = ((int)g_bcSegs.size() == g_hotBcSeg);
+                if (isHot || isCur)
+                    FillRc(g, rc, Br(Mix(g_sk.panel, isHot ? g_sk.accent : RGB(255, 255, 255), isHot ? 0.18f : 0.10f)), S(5));
+                COLORREF fg = isHot ? g_sk.accent : (isCur ? g_sk.text : Mix(g_sk.text, g_sk.dim, 0.22f));
+                DrawStr(g, all[idx].label, F(S(10.9f), false), rc, Br(fg), 1, 1);
+                g_bcSegs.push_back({ all[idx].label, all[idx].path, rc });
+                fx += segW[idx];
+            };
+            if (n > 0) {
+                drawSeg(0);
+                int nextIdx = 1;
+                if (collapsed) {
+                    drawSep();
+                    RectF er(fx, chipY, ellW, chipH);
+                    bool ellHot = (g_hotBcSeg == -2);
+                    FillRc(g, er, Br(Mix(g_sk.panel, ellHot ? g_sk.accent : RGB(255, 255, 255), ellHot ? 0.18f : 0.10f)), S(4));
+                    DrawStr(g, L"...", F(S(10.9f), true), er, Br(ellHot ? g_sk.accent : g_sk.text), 1, 0);
+                    g_bcEllipsisRc = er;
+                    for (int j = 1; j < keepFrom; ++j) g_bcHiddenPaths.push_back(all[j].path);
+                    fx += ellW;
+                    nextIdx = keepFrom;
+                }
+                for (int j = nextIdx; j < n; ++j) { drawSep(); drawSeg(j); }
+            }
+            g.Restore(st);
         } else {
+            RectF tr(g_lo.pathInput.X + S(8), g_lo.pathInput.Y, g_lo.pathInput.Width - S(16), g_lo.pathInput.Height);
             int selA = g_inputSelA, selB = g_inputCaret;
             if (selA >= 0 && selA != selB) {
                 if (selA > selB) std::swap(selA, selB);
@@ -1823,7 +1997,7 @@ static float SbGuide(Gdiplus::Graphics* g, float x, float y, float w, bool draw)
     if (draw) DrawStr(*g, L"路径评估", F(S(12.5f), true), RectF(x, y + h, w, S(20)), Br(g_sk.text), 1, 0);
     h += S(20) + S(8);
     {
-        std::wstring d = L"点击地图上的任意文件或文件夹, 将在此显示它属于哪个软件、有什么风险, 以及能否安全清理。";
+        std::wstring d = L"点击地图上的文件, 将在此显示它属于哪个软件、有什么风险, 以及能否安全清理; 点击文件夹则直接进入查看。";
         float ph = MeasureH(*g, d, F(S(11.2f), false), std::min(w, S(220)));
         if (draw) DrawStr(*g, d, F(S(11.2f), false), RectF(x + (w - std::min(w, S(220))) / 2, y + h, std::min(w, S(220)), ph + S(2)), Br(g_sk.dim), 0, 0, true);
         h += ph + S(10);
@@ -2049,7 +2223,7 @@ static void DrawLegend(Gdiplus::Graphics& g) {
     g_pathTipRc = RectF(0, 0, 0, 0);
     g_escTipRc = RectF(0, 0, 0, 0);
     g_sideTipRc = RectF(0, 0, 0, 0);
-    g_tipClickRc = g_tipDblRc = g_tipCtrlRc = g_tipShiftRc = RectF(0, 0, 0, 0);
+    g_tipClickRc = g_tipCtrlRc = g_tipShiftRc = RectF(0, 0, 0, 0);
     FillRc(g, g_lo.legend, Br(g_sk.panel), S(11));
     Gdiplus::Pen bp(GC(g_sk.border, 70), 1.0f);
     StrokeRc(g, RectF(g_lo.legend.X + 0.5f, g_lo.legend.Y + 0.5f, g_lo.legend.Width - 1, g_lo.legend.Height - 1), &bp, S(11));
@@ -2069,7 +2243,7 @@ static void DrawLegend(Gdiplus::Graphics& g) {
     {   /* 快捷键提示 (kbd 芯片), 超宽裁剪 */
         struct Seg { const wchar_t* t; bool kbd; };
         static const Seg segs[] = {
-            { L"单击", true }, { L"展开/收起", false }, { L"双击标题", true }, { L"放大", false },
+            { L"单击", true }, { L"原地下钻", false },
             { L"Ctrl", true }, { L"多选", false }, { L"Shift", true }, { L"框选·按住拖出", false },
             { L"Esc", true }, { L"/", true }, { L"侧键←", true }, { L"返回", false },
             { kWRootPick, true }, { L"/", true }, { kWRootSwitchTip, true }, { kWRootSwitchAct, false } };
@@ -2087,12 +2261,11 @@ static void DrawLegend(Gdiplus::Graphics& g) {
                 bool esc = (wcscmp(sg.t, L"Esc") == 0);   /* 这两枚是"返回"动作, 点了走 Esc/侧键← 的收层逻辑 */
                 bool side = (wcscmp(sg.t, L"侧键←") == 0);
                 bool tpClick = (wcscmp(sg.t, L"单击") == 0);       /* 操作提示芯片: 点了弹一句用法, 不做地图动作 */
-                bool tpDbl = (wcscmp(sg.t, L"双击标题") == 0);
                 bool tpCtrl = (wcscmp(sg.t, L"Ctrl") == 0);
                 bool tpShift = (wcscmp(sg.t, L"Shift") == 0);
                 bool hot = (pick && g_hotUi == HOT_ROOTPICK) || (tip && g_hotUi == HOT_INPUTTIP) ||
                            (esc && g_hotUi == HOT_ESCTIP) || (side && g_hotUi == HOT_SIDETIP) ||
-                           (tpClick && g_hotUi == HOT_TIPCLICK) || (tpDbl && g_hotUi == HOT_TIPDBL) ||
+                           (tpClick && g_hotUi == HOT_TIPCLICK) ||
                            (tpCtrl && g_hotUi == HOT_TIPCTRL) || (tpShift && g_hotUi == HOT_TIPSHIFT);
                 FillRc(g, kb, Br(Mix(g_sk.panel, hot ? g_sk.accent : RGB(255, 255, 255), hot ? 0.18f : 0.06f)), S(4));
                 Gdiplus::Pen kbPen(hot ? GC(g_sk.accent, 160) : Gdiplus::Color(26, 255, 255, 255), 1.0f);
@@ -2103,7 +2276,6 @@ static void DrawLegend(Gdiplus::Graphics& g) {
                 if (esc) g_escTipRc = kb;
                 if (side) g_sideTipRc = kb;
                 if (tpClick) g_tipClickRc = kb;
-                if (tpDbl) g_tipDblRc = kb;
                 if (tpCtrl) g_tipCtrlRc = kb;
                 if (tpShift) g_tipShiftRc = kb;
                 fx += tw + S(4);
@@ -2298,12 +2470,13 @@ static void SetPathInput(const std::wstring& p) {
     g_inputSelA = -1;
     g_inputScroll = 0;
 }
-/* 路径框: 首次聚焦时把当前视图路径显出来 (占位提示承诺"点击/双击显示路径"),
-   selectAll=true 时全选, 直接打字就是替换 */
+/* 进入路径文本编辑态: selectAll=true 时填入当前视图完整路径并全选, 直接打字即替换, 回车提交 / Esc 取消回面包屑 */
 static void FocusPathInputForEdit(bool selectAll) {
-    if (g_pathInput.empty()) {
-        std::wstring cur = g_pathStack.empty() ? std::wstring(DefaultRoot()) : g_pathStack.back();
+    if (selectAll || g_pathInput.empty()) {
+        std::wstring cur = !g_viewRoot.empty() ? g_viewRoot
+                          : (g_pathStack.empty() ? std::wstring(DefaultRoot()) : g_pathStack.back());
         SetPathInput(cur);
+        g_inputScroll = 0;
     }
     g_focusInput = true;
     g_caretOn = true;
@@ -2352,7 +2525,7 @@ static void RangeSelect(N& n) {
     }
     RefreshSelVisual();
 }
-/* 展开/收起 (源样式 toggleExpand): 有子项直接展开 (内部子层收起, 视图停在当前层); 无则查询后展开 */
+/* 原地展开/收起 (原地下钻): 子块直接画在该瓦片内部, 视图根不变; 内部更深展开层收起, 保证只展开一层 */
 static void ToggleExpand(N& n) {
     if (n.expanded) {
         n.expanded = false;
@@ -2500,6 +2673,36 @@ static void OpenSortMenu() {
     SetCapture(g_hwnd);
     InvalidateAll();
 }
+/* 面包屑「...」下拉菜单: 列出被折叠的中间目录, 点击直接跳到那一层 */
+static void OpenBreadcrumbMenu() {
+    if (g_bcHiddenPaths.empty()) return;
+    g_menu.clear();
+    g_bcMenuPaths = g_bcHiddenPaths;
+    g_menuKind = 4;
+    for (auto& p : g_bcMenuPaths) {
+        bool drive = IsDrivePath(p);
+        g_menu.push_back({ PathName(p).empty() ? p : PathName(p), L"", drive ? MI_DRIVE : MI_DIR, false, false, false, 1 });
+    }
+    Graphics gi(g_hwnd);
+    float mw = S(140), mh = S(10);
+    for (auto& m : g_menu) {
+        float tw = S(31) + MeasureStr(gi, m.text, F(S(11.8f), false)) + S(20);
+        mw = std::max(mw, tw);
+        mh += S(32);
+    }
+    mw = std::min(mw + S(10), S(360));
+    RECT crc; GetClientRect(g_hwnd, &crc);
+    float mx = g_bcEllipsisRc.Width > 0 ? g_bcEllipsisRc.X : g_lo.pathInput.X;
+    float my = g_lo.pathInput.Y + g_lo.pathInput.Height + S(4);
+    mx = std::min(std::max(mx, S(4)), (float)crc.right - mw - S(8));
+    my = std::min(std::max(my, S(4)), (float)crc.bottom - mh - S(8));
+    g_menuRc = RectF(mx, my, mw, mh);
+    TipStateReset();
+    g_menuOpen = true;
+    g_menuHover = -1;
+    SetCapture(g_hwnd);
+    InvalidateAll();
+}
 static void CloseMenu() {
     if (!g_menuOpen) return;
     g_menuOpen = false;
@@ -2509,6 +2712,13 @@ static void CloseMenu() {
     InvalidateAll();
 }
 static void RunMenuAction(int act) {
+    if (g_menuKind == 4) {   /* 面包屑折叠段: 用 g_menuHover 取 g_bcMenuPaths */
+        if (g_menuHover < 0 || g_menuHover >= (int)g_bcMenuPaths.size()) { CloseMenu(); return; }
+        std::wstring target = g_bcMenuPaths[g_menuHover];
+        CloseMenu();
+        if (!target.empty()) BreadcrumbGo(target);
+        return;
+    }
     if (g_menuKind == 2) {   /* 换盘: act 无用, 用 g_menuHover */
         if (g_menuHover < 0 || g_menuHover >= (int)g_driveMenuPaths.size()) return;
         std::wstring root = g_driveMenuPaths[g_menuHover];
@@ -2893,7 +3103,6 @@ static int HitUi(POINT pt) {
     if (in(g_escTipRc)) return HOT_ESCTIP;      /* 底栏"Esc 返回"芯片 */
     if (in(g_sideTipRc)) return HOT_SIDETIP;    /* 底栏"侧键← 返回"芯片 */
     if (in(g_tipClickRc)) return HOT_TIPCLICK;  /* 底栏操作提示芯片: 点了弹用法 */
-    if (in(g_tipDblRc)) return HOT_TIPDBL;
     if (in(g_tipCtrlRc)) return HOT_TIPCTRL;
     if (in(g_tipShiftRc)) return HOT_TIPSHIFT;
     if (g_sbMaxScroll > 0 && in(g_sbTrackRc)) return HOT_SBTRACK;   /* 侧栏滚动条: 轨道可点、滑块可拖 */
@@ -2909,9 +3118,7 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     static bool s_pressedUi = 0; static int s_pressedHot = 0;
     switch (msg) {
         case WM_CREATE: {
-            g_pressTilePath.clear(); g_pressTileExpanded = false;
-            g_ignoreNextUp = false; g_lastNavTick = 0;
-            g_lastUpTick = 0; g_lastUpPt = { 0, 0 };
+            g_lastNavTick = 0; g_lastNavPt = { 0, 0 };
             SetTimer(hwnd, 6, 530, NULL);   /* 输入框光标闪烁 */
             PostMessageW(hwnd, WM_APP + 2, 0, 0);   /* 启动装载 (遮罩先画) */
             return 0;
@@ -3004,18 +3211,19 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
-            if (s_dragCand && s_downTile >= 0) {   /* 拖出手势 (阈值 6px, 源样式 dragGesture) */
+            if (s_dragCand && s_downTile >= 0) {   /* 拖出手势: 用系统拖拽阈值, 避免点击时手滑误转拖文件 */
                 int dx = pt.x - s_downPt.x, dy = pt.y - s_downPt.y;
-                if (dx * dx + dy * dy >= 36) {
+                const int dragTol = std::max(10, QApplication::startDragDistance());
+                if (dx * dx + dy * dy >= dragTol * dragTol) {
                     s_dragCand = false;
                     N* n = TileNodeAt(s_downPt);
                     if (n && !n->isDrive && g_items) {
-                        N* cur = FindNode(*g_items, n->path);   /* 当前树节点 (拖出期间树不变) */
                         std::wstring p = n->path;
+                        /* 转拖出后本次按下不再构成点击: 置 -1 使随后的收尾 Release 不触发地图动作。
+                           不依赖 QDrag::exec 之后的延迟标志 —— 拖放循环会吃掉物理 UP, 延迟标志必跨笔残留吞下次单击 */
+                        s_downTile = -1;
                         ReleaseCapture();
                         StartDragOut(p);
-                        s_suppressClick = true;
-                        (void)cur;
                     }
                 }
                 return 0;
@@ -3067,16 +3275,20 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
             }
-            /* 输入框光标形状 */
-            if (ui == HOT_INPUT || (g_focusInput && ui == HOT_NONE && pt.y < g_lo.navbar.Y + g_lo.navbar.Height)) {
+            /* 面包屑/输入框光标形状 */
+            int bcHit = HitBreadcrumbSeg(pt);
+            if (bcHit != g_hotBcSeg) { g_hotBcSeg = bcHit; InvalidateRect(hwnd, NULL, FALSE); }
+            if (!g_focusInput && bcHit != -3) {
+                SetCursor(LoadCursorW(NULL, (bcHit >= 0 || bcHit == -2) ? IDC_HAND : IDC_IBEAM));
+            } else if (ui == HOT_INPUT || (g_focusInput && ui == HOT_NONE && pt.y < g_lo.navbar.Y + g_lo.navbar.Height)) {
                 SetCursor(LoadCursorW(NULL, IDC_IBEAM));
             } else if (ui == HOT_SBRESIZER) {
                 SetCursor(LoadCursorW(NULL, IDC_SIZEWE));
             } else if (ui == HOT_BACKBTN || ui == HOT_SITE || ui == HOT_AGREE || ui == HOT_DECLINE || ui == HOT_ROOTPICK || ui == HOT_INPUTTIP || ui == HOT_ESCTIP || ui == HOT_SIDETIP ||
-                       ui == HOT_TIPCLICK || ui == HOT_TIPDBL || ui == HOT_TIPCTRL || ui == HOT_TIPSHIFT) {
+                       ui == HOT_TIPCLICK || ui == HOT_TIPCTRL || ui == HOT_TIPSHIFT) {
                 SetCursor(LoadCursorW(NULL, IDC_HAND));   /* 可点返回/官网链接/隐私页按钮/底栏换位置/输入提示/返回芯片/操作提示: 手型 */
             } else if (ui == HOT_NONE && tile >= 0) {
-                SetCursor(LoadCursorW(NULL, IDC_HAND));   /* 瓦片: 单击展开/双击放大 */
+                SetCursor(LoadCursorW(NULL, IDC_HAND));   /* 瓦片: 单击原地下钻/太小则进入/选中 */
             } else {
                 SetCursor(LoadCursorW(NULL, IDC_ARROW));
             }
@@ -3085,26 +3297,17 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             g_hover = -1;
             g_hotUi = 0;
+            g_hotBcSeg = -1;
             g_mousePt = { -1, -1 };
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_LBUTTONDOWN: {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            /* 新一笔按下: 先清上一笔可能残留的按下态 (如外部释放捕获未走本窗 UP), 再由下方各分支按需置位 */
+            s_pressedUi = false; s_pressedHot = 0;
+            s_dragCand = false; s_downTile = -1;
+            s_bcPressedSeg = -1;
             SetFocus(hwnd);
-            /* 真正的新按下(非双击第二下): 记录首击瓦片与展开态 (首击可能重排布局),
-               清掉上一拍待定状态。Qt 在 DblClick 前会补发第二下 MouseButtonPress:
-               时间/位置仍落在系统双击判定内时保留首击目标与导航保护, 不让新布局覆盖 */
-            const unsigned long long nowTick = GetTickCount64();
-            const int dblTol = (int)S(6);
-            const bool secondPress = (!g_pressTilePath.empty() || g_lastNavTick != 0) &&
-                nowTick - g_lastUpTick <= (unsigned long long)QApplication::doubleClickInterval() &&
-                std::abs(pt.x - g_lastUpPt.x) <= dblTol && std::abs(pt.y - g_lastUpPt.y) <= dblTol;
-            if (!secondPress) {
-                g_ignoreNextUp = false;
-                g_lastNavTick = 0;
-                g_pressTilePath.clear();
-                g_pressTileExpanded = false;
-            }
             if (g_menuOpen) {   /* 点外按下即关 (含点在菜单外) */
                 bool inMenu = pt.x >= g_menuRc.X && pt.x < g_menuRc.X + g_menuRc.Width && pt.y >= g_menuRc.Y && pt.y < g_menuRc.Y + g_menuRc.Height;
                 if (!inMenu) { CloseMenu(); return 0; }
@@ -3153,12 +3356,23 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 CollapseDeepest();
                 return 0;
             }
-            if (ui == HOT_TIPCLICK) { ShowToast(L"单击瓦片可展开或收起该目录"); return 0; }
-            if (ui == HOT_TIPDBL) { ShowToast(L"双击展开瓦片的标题条可放大进入"); return 0; }
+            if (ui == HOT_TIPCLICK) { ShowToast(L"单击原地下钻展开，方块太小时直接放大进入；Esc 收起或返回"); return 0; }
             if (ui == HOT_TIPCTRL) { ShowToast(L"按住 Ctrl 再点击瓦片可加选多个"); return 0; }
             if (ui == HOT_TIPSHIFT) { ShowToast(L"按住 Shift 在地图上拖拽可框选"); return 0; }
             if (ui == HOT_INPUTTIP) {   /* 底栏"输入盘符/路径回车": 聚焦路径框并全选, 直接打字即替换 */
                 FocusPathInputForEdit(true);
+                return 0;
+            }
+            /* 面包屑模式点地址栏: 点「...」松开弹折叠菜单; 点段按下记录、松开直达; 点空白进文本编辑态 */
+            if (!g_focusInput && pt.x >= g_lo.pathInput.X && pt.x < g_lo.pathInput.X + g_lo.pathInput.Width &&
+                pt.y >= g_lo.pathInput.Y && pt.y < g_lo.pathInput.Y + g_lo.pathInput.Height) {
+                int bcHit = HitBreadcrumbSeg(pt);
+                if (bcHit == -2 || bcHit >= 0) {
+                    s_bcPressedSeg = bcHit;
+                    SetCapture(g_hwnd);
+                } else {
+                    FocusPathInputForEdit(true);
+                }
                 return 0;
             }
             if (ui == HOT_INPUT) {
@@ -3196,10 +3410,6 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 s_downPt = pt;
                 s_downTile = t;
                 s_dragCand = (t >= 0);
-                if (t >= 0 && !secondPress) {
-                    g_pressTilePath = g_tiles[t].n->path;
-                    g_pressTileExpanded = g_tiles[t].n->expanded;
-                }
                 SetCapture(g_hwnd);
                 return 0;
             }
@@ -3208,11 +3418,31 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_LBUTTONUP: {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            g_lastUpTick = GetTickCount64();
-            g_lastUpPt = pt;
+            /* 单笔按下-松开配对: 先取走并清零状态 (用完即焚, 任何重入/残留都不会吞或重复触发下一笔) */
+            const bool pressedUi = s_pressedUi;
+            const int pressedHot = s_pressedHot;
+            const int downTile = s_downTile;
+            const int bcPressedSeg = s_bcPressedSeg;
+            s_pressedUi = false; s_pressedHot = 0;
+            s_dragCand = false; s_downTile = -1;
+            s_bcPressedSeg = -1;
             if (GetCapture() == g_hwnd) ReleaseCapture();
-            if (g_ignoreNextUp) {   /* 这一下是双击的收尾 Release, 动作已由 DblClick 处理 */
-                g_ignoreNextUp = false;
+            if (bcPressedSeg == -2) {   /* 「...」松开弹菜单 (放 UP 触发, 否则本次松开会把刚开的菜单立即关掉) */
+                if (g_bcEllipsisRc.Width > 0 && pt.x >= g_bcEllipsisRc.X - S(4) && pt.x <= g_bcEllipsisRc.X + g_bcEllipsisRc.Width + S(4) &&
+                    pt.y >= g_bcEllipsisRc.Y - S(4) && pt.y <= g_bcEllipsisRc.Y + g_bcEllipsisRc.Height + S(4)) {
+                    OpenBreadcrumbMenu();
+                }
+                return 0;
+            }
+            if (bcPressedSeg >= 0) {    /* 段松开仍在该段附近: 跳到该层 */
+                if (bcPressedSeg < (int)g_bcSegs.size()) {
+                    const RectF& rc = g_bcSegs[bcPressedSeg].rc;
+                    if (pt.x >= rc.X - S(4) && pt.x <= rc.X + rc.Width + S(4) &&
+                        pt.y >= rc.Y - S(4) && pt.y <= rc.Y + rc.Height + S(4)) {
+                        std::wstring target = g_bcSegs[bcPressedSeg].path;
+                        BreadcrumbGo(target);
+                    }
+                }
                 return 0;
             }
             if (g_menuOpen) {   /* 菜单项: 松开才触发 (拖离 = 取消) */
@@ -3255,11 +3485,8 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_sbThumbDrag) { g_sbThumbDrag = false; return 0; }
             if (g_sbDrag) { g_sbDrag = false; StorageSet("侧栏宽度", std::to_wstring((int)g_sbWidth)); return 0; }
             /* 按下-松开配对 (拖离 = 取消, 命令类控件松开触发口径) */
-            if (s_pressedUi) {
-                bool wasPressed = s_pressedUi;
-                int hot = s_pressedHot;
-                s_pressedUi = false;
-                if (!wasPressed) return 0;
+            if (pressedUi) {
+                int hot = pressedHot;
                 int uiNow = HitUi(pt);
                 if (uiNow != hot) return 0;   /* 拖离取消 */
                 switch (hot) {
@@ -3300,18 +3527,24 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (!g_evalData.site.empty())
                             ShellExecuteW(hwnd, L"open", g_evalData.site.c_str(), NULL, NULL, SW_SHOWNORMAL);
                         break;
-                    case HOT_BACKBTN: BackToParent(); break;
+                    case HOT_BACKBTN:
+                        if (g_pathStack.size() > 1 && !IsMouseNavRepeat(pt)) { NoteMouseNav(pt); BackToParent(); }
+                        break;
                 }
                 return 0;
             }
-            if (s_suppressClick) { s_suppressClick = false; return 0; }   /* 拖出收尾 */
             if (!g_booted) return 0;
-            /* 地图点击 (源样式 click 语义, 松开生效) */
-            if (pt.x >= g_lo.stage.X && pt.x < g_lo.stage.X + g_lo.stage.Width &&
+            /* 地图点击 (纯单击, 松开生效): 必须与同一笔 stage 内瓦片按下配对 (downTile >= 0),
+               拖出收尾或外部拖入松开的孤儿 UP 一律不触发 */
+            if (downTile >= 0 &&
+                pt.x >= g_lo.stage.X && pt.x < g_lo.stage.X + g_lo.stage.Width &&
                 pt.y >= g_lo.stage.Y && pt.y < g_lo.stage.Y + g_lo.stage.Height) {
                 if (!g_hlPath.empty()) { g_hlPath.clear(); InvalidateRect(hwnd, NULL, FALSE); }   /* 定位高亮: 点击即清 */
-                /* 放大进入的根标题条 (24px): 整条可点, 点击返回上级 (源样式 root-title click) */
-                if (g_pathStack.size() > 1 && pt.y < g_lo.stage.Y + S(24)) { BackToParent(); return 0; }
+                /* 下钻后的根标题条 (24px): 整条可点, 单击返回上级 */
+                if (g_pathStack.size() > 1 && pt.y < g_lo.stage.Y + S(24)) {
+                    if (!IsMouseNavRepeat(pt)) { NoteMouseNav(pt); BackToParent(); }
+                    return 0;
+                }
                 int t = HitTile(pt);
                 if (t < 0) {   /* 空白: 清空选中 */
                     if (!g_selOrder.empty()) { g_sel.clear(); g_selOrder.clear(); g_selAnchor = -1; RefreshSelVisual(); }
@@ -3320,21 +3553,17 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 N& n = *g_tiles[t].n;
                 if (GetKeyState(VK_CONTROL) & 0x8000) { ToggleSelect(n); return 0; }
                 if (GetKeyState(VK_SHIFT) & 0x8000) { RangeSelect(n); return 0; }
-                g_pinned = PinKey(n.path);
-                SetPathInput(n.path);
-                bool isDir = n.isDir || n.isDrive;
-                bool canExpand = g_tiles[t].rc.w >= S(52) && g_tiles[t].rc.h >= S(34);
-                if (isDir) {
-                    if (canExpand) {
-                        ToggleExpand(n);
-                    } else {
-                        ShowToast(L"双击放大查看");
-                        SetStatus(L"双击放大进入 " + n.name);
-                        InvalidateRect(hwnd, NULL, FALSE);
-                    }
-                    /* 评估上报 (目录) */
-                    if (g_sbPage != SB_PRIVACY) ReportEvalClick(n.path, true);
+                if (n.isDir || n.isDrive) {
+                    if (IsMouseNavRepeat(pt)) return 0;   /* 双击/连点的第二下落在重排后的新块上: 不连锁展开或误跳 */
+                    g_pinned = PinKey(n.path);
+                    SetPathInput(n.path);
+                    NoteMouseNav(pt);
+                    /* 原地下钻优先: 空间够就原地展开子块 (视图根不变); 空间太小放不下子块才放大进入 */
+                    bool canExpand = g_tiles[t].rc.w >= S(52) && g_tiles[t].rc.h >= S(34);
+                    if (canExpand) ToggleExpand(n);
+                    else GoInto(n.path);
                 } else {
+                    g_pinned = PinKey(n.path);
                     SingleSelect(n);
                     if (g_sbPage != SB_PRIVACY) ReportEvalClick(n.path, false);
                 }
@@ -3344,49 +3573,14 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_CAPTURECHANGED:
             s_dragCand = false;
+            s_downTile = -1;
+            s_pressedUi = false;
             g_sbThumbDrag = false;
             return 0;
-        case WM_LBUTTONDBLCLK: {
-            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            g_ignoreNextUp = true;   /* 双击第二下只有 DblClick + Release, 收尾 Release 不再当单击 */
-            s_dragCand = false;
-            s_downTile = -1;
-            if (g_menuOpen) return 0;
-            std::wstring pressPath = g_pressTilePath;
-            bool pressWasExpanded = g_pressTileExpanded;
-            g_pressTilePath.clear();
-            g_pressTileExpanded = false;
-            if (g_lastNavTick && GetTickCount64() - g_lastNavTick < 600) return 0;   /* 首击已返回上级 */
-            if (pt.x >= g_lo.pathInput.X && pt.x < g_lo.pathInput.X + g_lo.pathInput.Width &&
-                pt.y >= g_lo.pathInput.Y && pt.y < g_lo.pathInput.Y + g_lo.pathInput.Height) {   /* 双击路径框: 显示当前路径并全选, 方便整段替换/复制 */
-                FocusPathInputForEdit(true);
-                return 0;
-            }
-            if (pt.x >= g_lo.stage.X && pt.x < g_lo.stage.X + g_lo.stage.Width &&
-                pt.y >= g_lo.stage.Y && pt.y < g_lo.stage.Y + g_lo.stage.Height && g_booted) {
-                /* 根标题条双击/单击: 返回上级 */
-                if (g_pathStack.size() > 1 && pt.y < g_lo.stage.Y + S(24)) return 0;
-                /* 以首击命中的瓦片为准: 首击单击已把布局展开/收起, 第二下坐标可能落到子瓦片/空白上 */
-                N* target = NULL;
-                if (g_items && !pressPath.empty()) target = FindNode(*g_items, pressPath);
-                if (!target) {   /* 首击未到插件(窗口激活吞掉首击)或目标失效: 退回当前坐标命中 */
-                    int t = HitTile(pt);
-                    if (t < 0) return 0;
-                    target = g_tiles[t].n;
-                    pressWasExpanded = target->expanded;
-                }
-                bool isDir = target->isDir || target->isDrive;
-                if (isDir) {
-                    /* 还原首击前的展开态再放大进入: 双击不改变返回后的父视图状态 */
-                    target->expanded = pressWasExpanded;
-                    GoInto(target->path);
-                } else if (g_host && target->cid >= 0) {
-                    g_host->OpenFile(g_ctx, g_winToken, target->cid, 1);   /* 文件双击: 定位 */
-                }
-                return 0;
-            }
+        case WM_LBUTTONDBLCLK:
+            /* 纯单击口径: 双击不做任何地图动作; 双击序列的第二次 Release 已由
+               IsMouseNavRepeat 在同位置容差内拦截, 不会连跳下钻两级或连退两级 */
             return 0;
-        }
         case WM_XBUTTONUP: {   /* 侧键: 后退/前进 (源样式 mouseNavBack/Forward) */
             int btn = HIWORD(wp);
             if (btn == XBUTTON1) {
@@ -3520,13 +3714,11 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, 1); KillTimer(hwnd, 2); KillTimer(hwnd, 3);
             KillTimer(hwnd, 5); KillTimer(hwnd, 6); KillTimer(hwnd, 7);
             /* 浮层瞬态随窗口归零: 隐藏定时器已随窗口销毁, 残留 true 会在下次开窗第一帧原样
-               画出且再无定时器清除 — Toast 永驻 (实锤: "双击放大查看" 出现后 2.5s 内关窗,
+               画出且再无定时器清除 — Toast 永驻 (实锤: Toast 出现后 2.5s 内关窗,
                定时器 5 到点前 WM_DESTROY 不清 g_toastShow); Tooltip 的节点指针更会随下方
                g_tiles.clear() 悬垂, 复现即崩 */
             TipStateReset();   /* Tooltip 三态 (定时器 1/2 上面已清) */
-            g_pressTilePath.clear(); g_pressTileExpanded = false;
-            g_ignoreNextUp = false; g_lastNavTick = 0;
-            g_lastUpTick = 0; g_lastUpPt = { 0, 0 };
+            g_lastNavTick = 0; g_lastNavPt = { 0, 0 };
             g_toastShow = false;  g_toastText.clear();
             g_menuOpen = false;   g_menu.clear();  g_menuHover = -1;  g_menuNodePath.clear();
             g_marqueeOn = false;  g_sbDrag = false;

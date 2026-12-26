@@ -129,6 +129,7 @@ AtMenuOverlay::AtMenuOverlay(QWidget* owner) : QWidget(owner) {
         const QVariant z = owner->property("xjsUiZoom");
         if (z.isValid()) m_zoom = qBound<qreal>(0.5, z.toDouble(), 2.0);
     }
+    m_skin = App::Get().skin;   /* 初值兜底；宿主紧接着 SetSkin 注入本窗皮肤 */
     hide();
 }
 
@@ -430,7 +431,7 @@ void AtMenuOverlay::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setRenderHint(QPainter::TextAntialiasing, true);
     p.scale(m_zoom, m_zoom);
-    const Skin& s = App::Get().skin;
+    const Skin& s = m_skin;
     QColor bg = s.menuBg;
     bg.setAlphaF(1.0);
     p.setPen(QPen(s.borderStrong, 1.0));

@@ -66,6 +66,8 @@ inline constexpr int ViewLarge      = 105;
 inline constexpr int NewWindow      = 110;
 inline constexpr int PreviewPanel   = 111;
 inline constexpr int Sidebar        = 112;
+/* 应用菜单「图表视图」子菜单：+i = 第 i 个可用脚本（i ≤ 99，点击写 @图表:脚本名 胶囊） */
+inline constexpr int ChartScriptBase = 1600;
 inline constexpr int Settings       = 120;
 inline constexpr int WinSwitchBase  = 130;  /* +i = 窗口启动器第 i 个已开窗口 */
 inline constexpr int Market         = 121;

@@ -390,8 +390,8 @@ void PluginHost::DispatchEvent(int eventType, XjsWindowToken window, void* resul
     --t_depth.event;
 }
 
-void PluginHost::NotifySkinChanged() {
-    DispatchEvent(XJS_PLUGIN_EVT_SKIN, 0, nullptr);
+void PluginHost::NotifySkinChanged(XjsWindowToken window) {
+    DispatchEvent(XJS_PLUGIN_EVT_SKIN, window, nullptr);
 }
 
 /* ---------------- 面板接管（PluginRuntime 方法） ---------------- */

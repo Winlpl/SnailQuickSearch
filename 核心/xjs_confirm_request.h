@@ -11,7 +11,7 @@
 
 namespace xjs {
 
-enum class ConfirmAskKind { None, OpenMulti, RevealMulti, Missing, Update, Feedback, UrlRun, CrashPrompt, CrashReview };
+enum class ConfirmAskKind { None, OpenMulti, RevealMulti, Missing, Update, Feedback, UrlRun, CrashPrompt };
 
 class ConfirmRequest {
 public:
@@ -24,7 +24,6 @@ public:
         m_sentence.clear();
         m_chain.clear();
         m_crashPath.clear();
-        m_crashText.clear();
     }
     void Clear() { Begin(ConfirmAskKind::None); }
 
@@ -35,10 +34,7 @@ public:
         m_sentence = sentence;
         m_chain = chain;
     }
-    void SetCrash(const QString& path, const QString& text) {
-        m_crashPath = path;
-        m_crashText = text;
-    }
+    void SetCrash(const QString& path) { m_crashPath = path; }
 
     ConfirmAskKind Kind() const { return m_kind; }
     const QVector<int>& Ids() const { return m_ids; }
@@ -47,7 +43,6 @@ public:
     const QString& Sentence() const { return m_sentence; }
     const QString& Chain() const { return m_chain; }
     const QString& CrashPath() const { return m_crashPath; }
-    const QString& CrashText() const { return m_crashText; }
 
 private:
     ConfirmAskKind m_kind = ConfirmAskKind::None;
@@ -56,8 +51,7 @@ private:
     QString m_path;         /* URL run= 确认：待打开的目标路径 */
     QString m_sentence;     /* 反馈确认：待提交的句子 */
     QString m_chain;        /* 反馈确认：整链 */
-    QString m_crashPath;    /* 崩溃报告确认：待处理报告路径 / 展示文本 */
-    QString m_crashText;
+    QString m_crashPath;    /* 崩溃报告确认：待处理报告路径 */
 };
 
 }   // namespace xjs

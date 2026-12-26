@@ -8,16 +8,16 @@
  *   ai_file.cpp    文件助手: 读取 (编码识别/Office 抽取) / 图片压缩注入 / 文件动作
  *   ai_net.cpp     联网访问: HTTP GET (WinHTTP) / 搜索引擎结果解析 (web_search) /
  *                  网页正文提取 (fetch_url)
- *   ai_session.cpp 会话层: 会话池 / 发送入口 / 流泵 (UI 抽取 → Web 增量同步) / 消息窗口
- *   ai_web.cpp     Web 前端宿主: 系统 WebView2 生命周期 (环境/控制器/子窗口) /
- *                  C++↔JS JSON 桥 / 皮肤调色派生 / markdown→HTML (md4c) / 消息 HTML 生成
- *                  (前端页面 = ui\ 磁盘真实文件, 经虚拟主机映射装载, 随 build.bat 部署)
+ *   ai_session.cpp 会话层: 会话池 / 发送入口 / 流泵 (UI 抽取 → 面板增量同步) / 消息窗口
+ *   ai_bridge.cpp  面板命令桥: 命令分发 / 路径解析与图标缓存 / 接口测试线程 /
+ *                  系统通知前台闸 / 面板同步薄包装 (无浏览器运行时)
+ *   ai_panel_qt.cpp 原生 Qt 面板控件树 (含抗锯齿自绘圆角控件)
+ *   ai_mermaid.cpp 原生 QPainter mermaid 图表渲染
  *   ai_plugin.cpp  插件边界: GetInfo / Init / Shutdown / OnCommand / OnPanelEvent
  *
- * 渲染口径 (2026-09-23): 整块 UI 交给系统 WebView2 (Edge 运行时) — 插件建真子窗口
- * 盖住面板内容区 (宿主表 PanelGetRect 定位), HTML/CSS/JS 全权负责排版/输入/选区/IME/
- * 滚动; C++ 只留业务状态 (会话/作业/工具/存储) 并经 PostWebMessage 增量推送。
- * 旧 litehtml+GDI+ 渲染层 (ai_render/ai_input/ai_html) 已整体退役。
+ * 渲染口径 (2026-12-24): 整块 UI 由插件自己的 Qt 控件树绘制 (宿主容器 =
+ * QWidget), 不依赖 WebView2 / WebView2Loader.dll / mermaid.js / katex; 业务状态在 C++,
+ * 面板经 QtPanelSync / WebCommand 双向同步。
  *
  * 跨文件符号一律在本头声明 (禁止各 cpp 互相前置声明); 文件内部实现保持 static。
  */
@@ -41,7 +41,7 @@
 
 #include "picojson.h"   /* JSON 唯一入口 (插件侧 include 收口本头): 解析/序列化都是模块的活 */
 #ifdef AI_QT_PANEL
-#include <QPointer>          /* 仅 Qt 面板构建；旧 WebView2 构建不引 Qt */
+#include <QPointer>          /* 会话持有的 Qt 面板指针 */
 #endif
 
 #include "xjs_plugin_sdk.h"
@@ -632,18 +632,12 @@ struct AiSess {
      * 提交过样本的 FileId, 跨提问持续 — 切换/删除会话、清空历史、关闭面板时清空, 打开会话
      * 从聊天记录重建 (SessRebuildSampleSeen)。绑窗口: 缓存住 AiSess 槽位, 随 tok 走 */
     std::set<int> sampleSeen;
-    /* Web 前端 (实现 ai_web.cpp; 不透明指针 — 共享头不 include WebView2) */
-    struct AiWebCtx* web = NULL;      /* 会话 Web 上下文 (SessOpen 建, SessClose 收) */
-    /* 原生 Qt 面板（ai_panel_qt.cpp; 第一方 Qt 路径；与 web 互斥） */
+    /* 原生 Qt 面板（ai_panel_qt.cpp） */
 #ifdef AI_QT_PANEL
     QPointer<AiPanelWidget> qt;
 #endif
-    long long pushStamp = 0;          /* 结构性变化 +1 (新消息/卡片/收尾等非流式文本变动) → 全量重推 */
-    long long syncStamp = -1;         /* 前端已收到的 pushStamp */
-    int syncN = -1;                   /* 前端已收到的消息数 */
-    size_t syncText = 0, syncReason = 0;   /* 前端已收到的末条 text/reason 长度 (流式增量判定) */
-    bool histSynced = false;          /* 前端历史列表与 g_hist 一致 */
-    bool bootDone = false;            /* JS 已 ready 且 boot 快照已推 */
+    long long pushStamp = 0;          /* 会话数据结构性变化计数 (面板重建 key 的一部分) */
+    bool bootDone = false;            /* 面板已就绪 (命令闸门) */
 };
 extern AiSess g_sess[8];
 
@@ -663,67 +657,20 @@ void SendCurrent(AiSess* s, const std::wstring& text, const std::vector<AiAttach
 bool AiMsgWndCreate();
 void WorkerMain(AiJob* j);     /* agent 工作线程入口 (SendCurrent 起线程; 实现ai_agent.cpp) */
 
-/* ==================== 皮肤调色 (实现 ai_web.cpp; 参考 AI 对话框的调色派生) ====================
- * 白/黑透明叠加类 (hover/divider/边框) 一律从文字色取 alpha — 深浅皮肤两用 */
-struct AiPal {
-    Gdiplus::Color bg, panel, text, dim, accent;   /* 皮肤五色 (别名) */
-    Gdiplus::Color t3;             /* text-tertiary (三级文字) */
-    Gdiplus::Color hover;          /* btn-secondary-hover (悬停叠加) */
-    Gdiplus::Color divider;        /* 分隔线 */
-    Gdiplus::Color border;         /* glass-border */
-    Gdiplus::Color borderStrong;   /* overlay-border */
-    Gdiplus::Color cyan, emerald, amber, red, ok;  /* 语义色 (信息/成功/警告/危险/在线) */
-    Gdiplus::Color userAcc;        /* 用户气泡暖橙 */
-};
-AiPal PalOf(AiSess* s);
-std::wstring ColHex(const Gdiplus::Color& c);      /* → "#rrggbb" */
-std::wstring ColHexA(const Gdiplus::Color& c);     /* → "#rrggbbaa" */
-
-/* ==================== Web 前端宿主 (实现 ai_web.cpp; 全部 UI 线程) ====================
- * 推送协议 (C++ → JS, PostWebMessageAsJson):
- *   {t:"boot",...}   JS ready 后的会话全量快照 (cfg/调色/历史/当前对话/用量/状态)
- *   {t:"pal",...}    皮肤调色 (EVT_SKIN / 打开会话)
- *   {t:"cfg",...}    接口配置变化 (保存后)
- *   {t:"convs",...}  历史列表 (最新在前由 JS 排; 载入/增删/清空/落库后)
- *   {t:"msgs",...}   当前对话全量 (含每条消息 HTML; 消息数或结构性变化后)
- *   {t:"last",...}   流式中的末条助手消息 (正文/推理 HTML 全量重推 — 部分增量无法转 md)
- *   {t:"usage",...}  用量计数
- *   {t:"status",...} 发送中/网络状态 (工具栏状态点)
- *   {t:"toast",...}  页面内提示 (面板被浏览器子窗盖住, 宿主 Toast 不可见 — WebToast)
- * 命令协议 (JS → C++, postMessage): 见 WebCommand (ai_web.cpp) — send/stop/close/
- *   profSave/profNew/profDel/profActive (模型档案: 保存/新建·复制/删除/切换) /
- *   agentCfg (Agent 行为设置整包: 轮数/历史上限/样本/读取上限/超时/通知/卡片/自定义指令) /
- *   policy/pallow/pdeny/retry/new/load/del/clearHist/copy/openurl/ready +
- *   search/searchfill (搜索卡片: 词+模式, 区分是否立即执行) / open/reveal/copypath
- *   (文件路径链接: 单击打开 / 右键定位·复制)。
- * 安全面: 模型输出永不产生活 HTML (md4c 转换层 HTML/实体按旧口径裁剪转义), CSP 关
- *   fetch/XHR/表单/导航, 外链只经 openurl 命令走 ShellExecute。 */
-void WebInit();                                   /* 进程一次: 子窗口类注册等 */
-void WebShutdown();                               /* 全部会话控制器/子窗收尾 + 子窗类注销 (Shutdown 调, SessClose 之后) */
-void WebSessionCreate(AiSess* s);                 /* OPEN: 建子窗口 + 异步建控制器 + ready 后 boot */
-void WebSessionDestroy(AiSess* s);                /* CLOSE: 收控制器与子窗口 (幂等) */
-bool AiPanelHostForeground();                     /* 任一面板宿主搜索窗在前台? (挂起确认的系统通知闸; 定义 ai_web.cpp) */
-void WebSessionRect(AiSess* s);                   /* OPEN/RESIZE: 按宿主矩形重定位子窗口 + ZoomFactor */
-void WebSyncSession(AiSess* s);                   /* 泵/命令后: 按同步状态推增量 (msgs/last/status/usage) */
-void WebSyncHist();                               /* g_hist 变化后向全部活跃会话推 convs */
-void WebTouch(AiSess* s);                         /* 会话数据结构性变化登记 (→ 全量重推) */
+/* ==================== 面板命令桥 (实现 ai_bridge.cpp; 全部 UI 线程) ====================
+ * Qt 面板不再有 WebView2 / WebMessage / mermaid.js / katex；ai_bridge.cpp 只保留：
+ *   WebCommand (面板按钮/配置页 → 插件逻辑的命令分发)、路径解析与图标缓存、
+ *   接口测试线程与收尾、系统通知前台闸、面板同步薄包装。 */
+void AiBridgeShutdown();           /* 收尾在途接口测试线程 (Shutdown 调, DestroyWindow(g_msgwnd) 之前) */
+bool AiPanelHostForeground();      /* 本进程任意窗口在前台 → 不弹系统通知 */
+void WebSyncSession(AiSess* s);    /* 面板同步薄包装 (→ QtPanelSync) */
+void WebSyncHist();
+void WebTouch(AiSess* s);
 void WebToast(AiSess* s, const char* utf8, int kind);
-                                                  /* 页面内提示 (kind=XJS_PLUGIN_TOAST_*; 面板开着时宿主 Toast 被浏览器子窗盖住) */
-void WebCommand(AiSess* s, const Jv& msg);        /* JS 命令分发 (WebMessageReceived 回调) */
-void WebConnTestDone(void* result);               /* 接口测试完成 (XJS_AI_TESTDONE; UI 线程消费
-                                                   * 堆分配结果并推 testResult, 面板已关则丢弃) */
+void WebCommand(AiSess* s, const Jv& msg);   /* 面板命令分发 */
+void WebConnTestDone(void* result);          /* 接口测试完成 (XJS_AI_TESTDONE; UI 线程消费) */
 const void* AgentFetchFileIco(int fileId, int* outLen);
-                                                  /* UI 线程取引擎图标 PNG (pathcheck 用, 定义 ai_agent.cpp):
-                                                   * agent 忙 TryEnter 失败 = NULL, 本轮放弃下轮再试 */
-void WebPushSkin(AiSess* s);                      /* 皮肤变化后向该会话重推调色 (EVT_SKIN) */
-std::wstring WebPaletteJson(AiSess* s);           /* 调色 → {"bg":"#..",...} */
-std::wstring WebCfgJson();                        /* g_cfg → 活动派生值 + 档案表 (密钥只出 hasKey) */
-void MsgHtmlOf(AiSess* s, const AiMsg& m, int mi, bool thinking, std::wstring* out);
-                                                  /* 消息气泡 HTML (含工具卡片; data-act 点击路由) */
-void WebMsgObj(AiSess* s, const AiMsg& m, int mi, bool thinking, bool withHtml, std::string* out);
-                                                  /* 单条消息 → JSON 对象字面量 (msgs/last 共用; UTF-8 组装) */
-
-/* markdown → HTML (md4c; 表格/任务列表/删除线; 模型裸 HTML 不渲染 — 实现收口本文件) */
-bool MdToHtml(const std::wstring& text, std::wstring* out);
+                                  /* UI 线程取引擎图标 PNG (定义 ai_agent.cpp): agent 忙 = NULL */
+void WebPushSkin(AiSess* s);       /* 皮肤变化后刷新面板 (→ QtPanelApplySkin) */
 
 #endif /* AI_ASSISTANT_H */

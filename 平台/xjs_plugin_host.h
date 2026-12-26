@@ -11,7 +11,10 @@
  *   参照插件是 Windows PE DLL；非 Windows 平台 PluginHost::Startup 是空实现，
  *   UI 仍能用 ListJson() 显示“本平台不支持原生插件”，不会静默假装加载成功。
  */
+#include <functional>
+
 #include <QJsonArray>
+#include <QRectF>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -20,6 +23,8 @@
 #include "xjs_sidebar_model.h"
 #include "xjs_plugin_ui_types.h"
 #include "xjs_plugin_sdk.h"
+
+class QPainter;
 
 namespace xjs {
 
@@ -58,6 +63,22 @@ public:
        摘掉启用表项并从运行时条目移除。移动失败会回滚启用态并返回 false。 */
     bool Uninstall(const QString& id, QString* err = nullptr);
 
+    /* 从插件商城下载的 zip 安装插件（异步）：校验标识/目标目录/压缩包/清单标识后，
+       用系统自带工具解压到 plugins/<id>/ 并登记、默认启用/加载（动态库加载失败留在条目错误里）。
+       - replace=false（新安装）：同标识插件已安装时拒绝覆盖。
+       - replace=true（热更新）：解压到暂存目录并校验清单后，先走卸载路径通知旧插件退出
+         （OnDisabled/Shutdown/OnHostGone 并卸载动态库，旧目录移入 plugins/.trash），
+         保留旧版 data/ 后把新版换入 plugins/<id>/ 并恢复原启用状态；换入失败则回滚旧版。
+       - 启动成功返回 true，随后经 onExtractProgress 报告解压进度（percent=-1 表示总量未知），
+         结束（成败均一次）调用 onDone；onDone 可能在返回前同步触发（如启动工具失败），
+         故返回 true 后调用方不得再自行重复收尾。
+       - 启动前失败（参数/目录/zip 校验不过/无可用解压工具）返回 false 并写 err，不调用回调。 */
+    using InstallProgressFn = std::function<void(int percent, qint64 done, qint64 total)>;
+    using InstallDoneFn = std::function<void(bool ok, const QString& err)>;
+    bool InstallFromZip(const QString& id, const QString& zipPath, bool replace,
+                        InstallProgressFn onExtractProgress, InstallDoneFn onDone,
+                        QString* err = nullptr);
+
     /* 声明式配置：manifest 的「配置」数组 → 键值 JSON（当前值）+ 模型 JSON */
     QJsonObject ConfigValues(const QString& id) const;
     bool SetConfigValues(const QString& id, const QJsonObject& values, QString* err = nullptr);
@@ -66,7 +87,7 @@ public:
     bool ConfigCommand(const QString& id, const QString& key, QString* err = nullptr);
 
     /* 皮肤变化等进程事件：转给已订阅插件（只在 UI 线程调用） */
-    void NotifySkinChanged();
+    void NotifySkinChanged(XjsWindowToken window = 0);
     /* SDK 事件统一派发入口：订阅掩码命中才回调；window=0 表示进程级事件 */
     void DispatchEvent(int eventType, XjsWindowToken window, void* result);
 
@@ -118,6 +139,9 @@ public:
     /* 托管标签候选：优先问 OnTagRequest {"请求":"候选"}，失败回清单「可选输入」。
        只返回「输入值」行；分割线不进 Qt 菜单（Qt 菜单只有单层行）。 */
     QVector<HostedTagOption> TagCandidates(const QString& pluginId, const QString& tagId) const;
+    /* 插件数据目录下 data/scripts/*.lua 的文件名（按名排序）；插件未启用/未加载/目录不存在 = 空。
+       用于 @图表 胶囊的脚本下拉候选（lua-chart 的脚本放 data/scripts）。 */
+    QStringList PluginScriptNames(const QString& pluginId) const;
     /* 侧栏拖放（OnDrop）：payload 为 SDK 规定的三键 JSON */
     void SidebarDrop(const QString& pluginId, const QString& target,
                      const QString& payloadJson, XjsWindowToken w);
@@ -134,6 +158,20 @@ public:
     bool PanelHasFocus(XjsWindowToken w) const;
     /* 预览由开到关时收掉当前插件接管面板；返回是否真关了一个。 */
     bool ClosePanel(XjsWindowToken w);
+
+    /* 列表绘制扩展 (list.paint): 是否有已启用插件注册了回调 / 按作用域调全部回调。
+       scope = XJS_PAINT_SCOPE_BLOCK | XJS_PAINT_SCOPE_ROW; bounds 为画布 DIP 矩形。
+       返回非 0 = 至少一个插件画了内容。仅 UI 线程、仅在宿主列表绘制帧内调用。 */
+    bool HasListPaint() const;
+    int PaintList(XjsWindowToken window, int scope, int rowIndex, int rowFileId,
+                  QPainter& p, const QRectF& bounds, qreal scrollY = 0, qreal* contentH = nullptr);
+    /* list.paint 交互/输入框 (2026-12-24 追加):
+       HasListInput = 有启用插件注册了交互回调; DispatchListInput 把一条输入事件转发给全部注册插件;
+       Begin/EndListPaintFrame 包住一帧 m_win.Paint: ops->Input 先暂存, 帧末一次性同步到宿主输入浮层。 */
+    bool HasListInput() const;
+    int DispatchListInput(XjsWindowToken window, const XjsListInputEvent& ev);
+    void BeginListPaintFrame(XjsWindowToken window);
+    void EndListPaintFrame(XjsWindowToken window);
 
 private:
     PluginHost();

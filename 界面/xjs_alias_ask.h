@@ -19,6 +19,8 @@ class QPainter;
 
 namespace xjs {
 
+struct Skin;
+
 class AliasAskCard {
 public:
     /* 打开即重置整卡会话：purpose 0=设置别名 / 1=收藏标题；text 为初始文本。 */
@@ -50,7 +52,7 @@ public:
     /* 返回悬停颗号是否变化（宿主据此重绘）。 */
     bool HoverAt(const QPointF& pt);
 
-    void Paint(QPainter& p, qreal W, qreal H);
+    void Paint(QPainter& p, qreal W, qreal H, const Skin& skin);
 
 private:
     void Layout(qreal W, qreal H);

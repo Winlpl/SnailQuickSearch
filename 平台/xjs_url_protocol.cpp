@@ -949,18 +949,23 @@ void ApplyCfgObject(XjsHostWindow* w, const QJsonObject& co, QStringList* notes,
         (has("语言") && val("语言").isString())) {
         const QString lang = AsciiTrim(has("界面语言") ? val("界面语言").toString()
                                                        : val("语言").toString());
-        const QString path = FindLanguageFile(EffectiveLanguageCode(lang));
-        QString lerr;
-        if (path.isEmpty() || !LoadLanguage(path, &lerr)) {
+        /* 每窗语言独立：走宿主换语言单一入口，只改本窗档案与显示，不动别的窗口。 */
+        if (!w->ApplyLanguageByName(lang)) {
             if (notes) *notes << QStringLiteral("语言包不可用: ") +
                                       (lang.isEmpty() ? QStringLiteral("auto") : lang);
         } else {
-            cfg.language = lang.isEmpty() ? QStringLiteral("auto") : lang;
-            App::Get().winCfg.language = cfg.language;
-            w->update();
             *dirty = true;
         }
     }
+}
+
+/* 子层弹窗按所属宿主窗皮肤取色（宿主窗未挂 Q_OBJECT，按实例表判祖先关系）。 */
+const Skin& OwnerWidgetSkin(const QWidget* w) {
+    for (XjsHostWindow* hw : HostWindowRegistry::Instance().All()) {
+        if (!hw) continue;
+        if (static_cast<const QWidget*>(hw) == w || hw->isAncestorOf(w)) return hw->SkinColors();
+    }
+    return App::Get().skin;
 }
 
 /* URL 参数确认卡：宿主同款 XjsConfirmDialog，作为本窗子层跑一次局部事件循环。
@@ -1027,7 +1032,8 @@ protected:
 
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
-        m_card.Paint(p, width(), height());
+        const Skin& sk = OwnerWidgetSkin(parentWidget());
+        m_card.Paint(p, width(), height(), sk);
     }
     void resizeEvent(QResizeEvent*) override {
         m_card.Layout(width(), height());
@@ -1150,7 +1156,8 @@ protected:
     void paintEvent(QPaintEvent*) override {
         if (!isVisible()) return;
         QPainter p(this);
-        const Skin& s = App::Get().skin;
+        /* 确认卡按所属窗口皮肤绘制（不读全局镜像）。 */
+        const Skin& s = OwnerWidgetSkin(parentWidget());
         const qreal W = width(), H = height();
         if (!m_backdrop.isNull())
             p.drawPixmap(QRectF(0, 0, W, H), m_backdrop, m_backdrop.rect());
@@ -1688,16 +1695,11 @@ void UrlProtocol::ApplyRequest(XjsHostWindow* w, const UrlReq& req, bool existed
         for (const QString& n : EnumerateSkinNames())
             if (n == req.skin) { known = true; break; }
         if (known) {
-            const QString sp = FindSkinFile(req.skin);
-            if (!sp.isEmpty()) {
-                cfg.skinName = req.skin;
-                App::Get().skinName = req.skin;
-                QString skinErr;
-                if (LoadSkin(sp, &App::Get().skin, &skinErr)) {
-                    w->update();
-                    w->NotifyPluginSkinChanged();
-                    cfgDirty = true;
-                }
+            /* 走宿主换肤单一入口：只改本窗皮肤与档案，全局镜像仅在本窗为前台时更新。 */
+            if (w->ApplySkinByName(req.skin)) {
+                cfgDirty = true;
+            } else {
+                notes << QStringLiteral("皮肤加载失败: ") + req.skin;
             }
         } else {
             notes << QStringLiteral("皮肤名不存在: ") + req.skin;

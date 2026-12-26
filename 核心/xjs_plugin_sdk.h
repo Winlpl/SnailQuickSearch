@@ -884,6 +884,230 @@ typedef int (XJS_PLUGIN_CALL *XjsApiPluginWindowOpen)(XjsPluginCtx*, XjsWindowTo
 typedef int (XJS_PLUGIN_CALL *XjsApiPluginWindowClose)(XjsPluginCtx*, const char* tokenUtf8,
                                                        char* buf, int cap);
 
+/* list.paint: 列表区绘制扩展 (2026-12-24 表尾追加; 仅 UI 线程; 需能力位 "listPaint")
+   宿主把绘制原语交给插件: 插件在回调里只调用 ops 画图, 宿主不解释"图表/统计"语义。
+
+   回调时机 (恒 UI 线程, 在宿主列表绘制帧内 — 这是"回调禁在绘制帧内"契约的唯一例外):
+     - scope = XJS_PAINT_SCOPE_ROW  : 每个可见行调一次, 画布 = 该行矩形 (DIP),
+                                       RowIndex/RowFileId 给出该行身份; 宿主先画完内置行内容。
+     - scope = XJS_PAINT_SCOPE_BLOCK: 整块图表视图 (宿主 ☰ 菜单「图表视图」开启) 时调一次,
+                                       画布 = 列表区 (DIP), 宿主不画表头/行/选中;
+                                       整块视图期间列表的点击/框选/右键/键盘行导航一律短路。
+     - scope = XJS_PAINT_SCOPE_HEADER: 整块视图顶部原表头带 (画布 = 原列表表头矩形, DIP; 2026-12-24 表尾追加):
+                                       仅绘制不收事件, 脚本可在此放标题/摘要/提示文字; 返回 0 = 未画保持空白。
+   回调契约: 只准调 ops; 禁止 IO / 等锁 / 调其它宿主 API / 重入; 必须快速返回 (只回放缓存)。
+   返回非 0 = 本插件画了内容 (整块 scope 下宿主据此判定是否有内容; 0 = 没画, 回落正常列表)。
+
+   几何坐标一律 DIP, 原点 = 画布左上角; 颜色 0xAARRGGBB。宿主 ops 内部按窗口缩放/DPI 落地。
+   想刷新列表 (统计线程算完后) 用 XjsApiListPaint.Repaint。
+
+   ops (XjsPaintOps):
+     Rect(paint,x,y,w,h,argb,radius,borderWidth)  borderWidth<=0 = 填充; >0 = 描边(width=线宽)
+     Line(paint,x1,y1,x2,y2,argb,width)           线段
+     Polyline(paint,xy,count,argb,width,closed)   xy = 2*count 个浮点 (x0,y0,x1,y1…); closed!=0 闭合
+     Circle(paint,cx,cy,r,argb,borderWidth)       同上 (<=0 填充 / >0 描边)
+     Pie(paint,cx,cy,r,startDeg,sweepDeg,argb)    扇区 (角度制, 逆时针)
+     Text(paint,x,y,utf8,fontSlot,argb,align)     x 为对齐锚点 (left=左缘/center=中心/right=右缘),
+                                                  y = 文字行顶; fontSlot = XJS_PAINT_FONT_*
+     ClipPush/ClipPop                             裁剪栈 (save/restore + 交集裁剪)
+     ThemeColor(paint,slot)                       语义色 → 当前窗口皮肤 ARGB (slot = XJS_PAINT_COLOR_*)
+     Scope/Bounds/RowIndex/RowFileId              读上下文 (Bounds 回画布 DIP 宽高) */
+#define XJS_API_LIST_PAINT      "list.paint"
+
+enum {
+    XJS_PAINT_SCOPE_BLOCK  = 0,  /* 整块图表视图 (画布 = 列表区) */
+    XJS_PAINT_SCOPE_ROW    = 1,  /* 单个可见行 (画布 = 行矩形) */
+    XJS_PAINT_SCOPE_HEADER = 2   /* 整块视图顶部表头带 (画布 = 原表头矩形, 只绘制不收事件) */
+};
+enum {
+    XJS_PAINT_FONT_TINY = 0,
+    XJS_PAINT_FONT_DIM  = 1,
+    XJS_PAINT_FONT_ROW  = 2
+};
+enum {
+    XJS_PAINT_ALIGN_LEFT   = 0,
+    XJS_PAINT_ALIGN_CENTER = 1,
+    XJS_PAINT_ALIGN_RIGHT  = 2
+};
+enum {
+    XJS_PAINT_COLOR_ACCENT = 0,
+    XJS_PAINT_COLOR_ACCENT2,
+    XJS_PAINT_COLOR_TEXT,
+    XJS_PAINT_COLOR_TEXT_DIM,
+    XJS_PAINT_COLOR_TEXT_FAINT,
+    XJS_PAINT_COLOR_PANEL,
+    XJS_PAINT_COLOR_PANEL2,
+    XJS_PAINT_COLOR_BORDER,
+    XJS_PAINT_COLOR_BORDER_STRONG,
+    XJS_PAINT_COLOR_OK,
+    XJS_PAINT_COLOR_ERR,
+    XJS_PAINT_COLOR_WARN,
+    XJS_PAINT_COLOR_HL,
+    XJS_PAINT_COLOR_DRIVE_TRACK,
+    XJS_PAINT_COLOR_BG1,
+    XJS_PAINT_COLOR_BG2,
+    XJS_PAINT_COLOR_ACCENT_SOFT,
+    XJS_PAINT_COLOR_ZEBRA
+};
+
+typedef struct XjsPaintOps {
+    unsigned int structSize;   /* = sizeof(XjsPaintOps) */
+    void (XJS_PLUGIN_CALL *Rect)(void* paint, float x, float y, float w, float h,
+                                 unsigned int argb, float radius, float borderWidth);
+    void (XJS_PLUGIN_CALL *Line)(void* paint, float x1, float y1, float x2, float y2,
+                                 unsigned int argb, float width);
+    void (XJS_PLUGIN_CALL *Polyline)(void* paint, const float* xy, int count,
+                                     unsigned int argb, float width, int closed);
+    void (XJS_PLUGIN_CALL *Circle)(void* paint, float cx, float cy, float r,
+                                   unsigned int argb, float borderWidth);
+    void (XJS_PLUGIN_CALL *Pie)(void* paint, float cx, float cy, float r,
+                                float startDeg, float sweepDeg, unsigned int argb);
+    void (XJS_PLUGIN_CALL *Text)(void* paint, float x, float y, const char* utf8,
+                                 int fontSlot, unsigned int argb, int align);
+    void (XJS_PLUGIN_CALL *ClipPush)(void* paint, float x, float y, float w, float h);
+    void (XJS_PLUGIN_CALL *ClipPop)(void* paint);
+    unsigned int (XJS_PLUGIN_CALL *ThemeColor)(void* paint, int slot);
+    int  (XJS_PLUGIN_CALL *Scope)(void* paint);
+    void (XJS_PLUGIN_CALL *Bounds)(void* paint, float* w, float* h);
+    int  (XJS_PLUGIN_CALL *RowIndex)(void* paint);
+    int  (XJS_PLUGIN_CALL *RowFileId)(void* paint);
+    /* 声明本帧一个宿主真实文本输入框 (画布 DIP 坐标; 宿主叠加带输入法/光标/选区/剪贴板的
+       QLineEdit 样式控件在列表上方)。idUtf8 在同一 (window, scope, rowId) 内唯一;
+       valueUtf8 = 声明值 (含空串): NULL = 脚本未声明 (仅首建默认, 之后保留用户输入);
+                   非 NULL = 显式值, 在输入框非焦点时同步 (避免打断正在输入的文本与输入法);
+       placeholderUtf8 可 NULL;
+       flags: bit0 = 只读; bit1 = 无边框透明 (宿主不画框/底色, 由脚本自己 draw.rect 画外框)。
+       本帧未再声明的输入框 -> 宿主隐藏 (文本/焦点状态保留, 再现时恢复)。 */
+    void (XJS_PLUGIN_CALL *Input)(void* paint, const char* idUtf8, float x, float y, float w, float h,
+                                  const char* valueUtf8, const char* placeholderUtf8, int flags);
+    /* 声明整块自绘页 (scope=BLOCK) 的内容总高 (DIP, >0 才生效; 2026-12-24 表尾追加):
+       超过视口高度 → 宿主在列表右侧出滚动条 (滚轮/拖动/翻页键), 绘制按 scrollY 平移并裁剪视口;
+       脚本坐标 = 内容坐标 (原点 = 内容左上), 宿主不再做视口缩放适配; 指针事件坐标也按内容坐标给。
+       不调用或传 0 = 旧行为 (整页按视口等比缩放, 无滚动条)。
+       读当前滚动偏移: window.state「图表滚动」/ 事件 ev->scrollY / 滚动事件 XJS_LIST_INPUT_SCROLL。 */
+    void (XJS_PLUGIN_CALL *SetContentHeight)(void* paint, float h);
+    /* 声明一个宿主真实表单控件 (2026-12-24 四批表尾追加; 画布 DIP 坐标, 内容坐标自动按滚动换算与裁剪):
+       kind = XJS_CONTROL_*; idUtf8 在同一 (window, scope, rowId) 内唯一;
+       valueUtf8 = 当前值/初值 (NULL = 未声明: 仅首建默认, 之后以用户操作为准;
+                   非 NULL = 显式值: 控件非焦点/下拉未展开时同步, 焦点中的控件不打断);
+       labelUtf8 = 文本标签 (复选/单选/开关可空);
+       optionsJsonUtf8 = 选项 JSON: select/radio = 字符串数组 ["A","B"];
+                         slider/spin = {"min":0,"max":100,"step":1,"decimals":0} (可 NULL 用默认);
+       flags: bit0 只读/不可改; bit1 无边框透明; bit2 禁用(灰显不响应);
+              bit3 可输入 (select 变可编辑下拉框, 否则只能下拉选); bit4 横排 (radio 组)。
+       用户操作派发 XJS_LIST_INPUT_CHANGE (带 id/value/index/checked); 本帧未声明 = 隐藏 (状态保留)。 */
+    void (XJS_PLUGIN_CALL *Control)(void* paint, int kind, const char* idUtf8,
+                                    float x, float y, float w, float h,
+                                    const char* valueUtf8, const char* labelUtf8,
+                                    const char* optionsJsonUtf8, int flags);
+} XjsPaintOps;
+
+/* XjsPaintOps::Control 的控件类型 (2026-12-24 四批) */
+enum {
+    XJS_CONTROL_SELECT = 1,    /* 下拉选择框 (flags bit3 = 可输入/可编辑; 否则只能选) */
+    XJS_CONTROL_CHECKBOX = 2,  /* 复选框 (value "1"/"0") */
+    XJS_CONTROL_RADIO = 3,     /* 单选组 (options 数组; value = 选中项文本; bit4 = 横排) */
+    XJS_CONTROL_TOGGLE = 4,    /* 开关 (value "1"/"0") */
+    XJS_CONTROL_SLIDER = 5,    /* 滑块 (options 对象 min/max/step; value = 数值文本) */
+    XJS_CONTROL_SPIN = 6       /* 数字框 (options 对象 min/max/step/decimals) */
+};
+
+typedef int (XJS_PLUGIN_CALL *XjsListPaintCb)(void* user, XjsWindowToken window,
+                                              void* paint, const XjsPaintOps* ops);
+
+typedef struct XjsApiListPaint {
+    unsigned int structSize;   /* = sizeof(XjsApiListPaint) */
+    /* 注册列表绘制回调; cb=NULL 注销。仅 UI 线程 (Init 里调)。 */
+    int  (XJS_PLUGIN_CALL *SetCallback)(XjsPluginCtx*, XjsListPaintCb cb, void* user);
+    /* 请求宿主重绘某窗列表 (仅 UI 线程; 回调/事件里可直接调, worker 线程经 ui.post 回来再调)。 */
+    void (XJS_PLUGIN_CALL *Repaint)(XjsPluginCtx*, XjsWindowToken window);
+} XjsApiListPaint;
+
+/* list.paint.input: 列表自绘交互输入 (2026-12-24 表尾追加; 仅 UI 线程; 需能力位 "listPaint")
+   宿主把列表区/行上的指针事件 + 输入框编辑事件转发给插件; 插件再喂给自己的脚本事件入口。
+   事件在 UI 线程回调, 回调只做"投递到队列"(必须快速返回); 失败/窗口关闭直接不发。
+   scope=BLOCK: 整块图表视图 (该区本就是自绘页): enter/leave/move/down/up/click/dblclick/
+                right_down/right_up/right_click/wheel/scroll, 坐标 = 画布 DIP;
+                声明了 SetContentHeight(>0) 的整页模式 = 内容坐标 (y 已加 scrollY, 见 scrollY/contentH 字段)。
+   scope=ROW:   普通列表行: 不拦宿主默认行为 (选中/打开/右键照常), 旁路通知:
+                enter/leave (跨行切换)、move、down/up/click/right_click/dblclick (行内坐标 DIP, 原点=行矩形左上)。
+   输入框事件 (EDIT/SUBMIT/BLUR): scope/row/id/value 给出; 来自宿主叠加的真实输入控件。
+   RESIZE: 列表行区尺寸变化 (窗口缩放/侧栏或预览显隐等), scope=BLOCK, 插件可重算布局重排。
+   返回值忽略 (BLOCK 区宿主行为本就已短路; ROW 区不消费)。 */
+#define XJS_API_LIST_PAINT_INPUT "list.paint.input"
+
+enum {
+    XJS_LIST_INPUT_ENTER = 0,
+    XJS_LIST_INPUT_LEAVE,
+    XJS_LIST_INPUT_MOVE,
+    XJS_LIST_INPUT_DOWN,
+    XJS_LIST_INPUT_UP,
+    XJS_LIST_INPUT_CLICK,
+    XJS_LIST_INPUT_DBLCLICK,
+    XJS_LIST_INPUT_RIGHT_DOWN,
+    XJS_LIST_INPUT_RIGHT_UP,
+    XJS_LIST_INPUT_RIGHT_CLICK,
+    XJS_LIST_INPUT_WHEEL,
+    XJS_LIST_INPUT_EDIT,
+    XJS_LIST_INPUT_SUBMIT,
+    XJS_LIST_INPUT_BLUR,
+    XJS_LIST_INPUT_SCROLL,  /* BLOCK 自绘页滚动偏移变了 (滚轮/拖动滚动条/翻页键; y=0, wheelDelta=本次增量 DIP, scrollY=新偏移) */
+    XJS_LIST_INPUT_CHANGE,  /* 表单控件 (ops->Control) 用户改值: id/value/index/checked 给出 (2026-12-24 四批) */
+    XJS_LIST_INPUT_RESIZE   /* 列表行区尺寸变化 (窗口缩放/侧栏/预览开关等; scope=BLOCK, 画布尺寸用 ops->Bounds 重读) */
+};
+enum {
+    XJS_LIST_BUTTON_LEFT = 0,
+    XJS_LIST_BUTTON_RIGHT = 1,
+    XJS_LIST_BUTTON_MIDDLE = 2
+};
+enum {
+    XJS_LIST_MOD_SHIFT = 1,
+    XJS_LIST_MOD_CTRL  = 2,
+    XJS_LIST_MOD_ALT   = 4,
+    XJS_LIST_MOD_META  = 8
+};
+
+typedef struct XjsListInputEvent {
+    int kind;              /* XJS_LIST_INPUT_* */
+    int scope;             /* XJS_PAINT_SCOPE_BLOCK / XJS_PAINT_SCOPE_ROW */
+    int rowIndex;          /* ROW: 显示行号; BLOCK: -1 */
+    int rowFileId;         /* ROW: fileId (无效行 -1); BLOCK: -1 */
+    float x, y;            /* 画布 DIP 坐标 (原点 = 画布左上角) */
+    int button;            /* XJS_LIST_BUTTON_* */
+    int wheelDelta;        /* WHEEL: Qt angleDelta().y() 同号 (120 一档) */
+    int mods;              /* XJS_LIST_MOD_* 位或 */
+    const char* inputIdUtf8;  /* EDIT/SUBMIT/BLUR: 输入框 id; 其余 NULL */
+    const char* valueUtf8;    /* EDIT/SUBMIT/BLUR: 当前文本 UTF-8; 仅回调期间有效 */
+    /* 2026-12-24 表尾追加: BLOCK 自绘页滚动信息 (ROW/普通列表 = 0)
+       scrollY = 当前滚动偏移 DIP (内容坐标 y = 视口 y + scrollY; SCROLL 事件 = 滚动后的新偏移);
+       contentH = 脚本声明的内容总高 DIP (0 = 未声明/不可滚动)。 */
+    float scrollY;
+    float contentH;
+    /* 2026-12-24 四批表尾追加: Control 控件事件附带字段 (非 CHANGE 事件 index/checked = -1)
+       index = select/radio 选项下标 (-1 不适用); checked = checkbox/toggle/radio 是否选中 (0/1)。 */
+    int index;
+    int checked;
+} XjsListInputEvent;
+
+typedef int (XJS_PLUGIN_CALL *XjsListInputCb)(void* user, XjsWindowToken window,
+                                              const XjsListInputEvent* ev);
+
+typedef struct XjsApiListPaintInput {
+    unsigned int structSize;   /* = sizeof(XjsApiListPaintInput) */
+    /* 注册交互事件回调; cb=NULL 注销 (宿主同时隐藏该窗全部输入框)。仅 UI 线程 (Init 里调)。 */
+    int (XJS_PLUGIN_CALL *SetCallback)(XjsPluginCtx*, XjsListInputCb cb, void* user);
+} XjsApiListPaintInput;
+
+/* list.paint.view: 整块图表视图开关 (2026-12-24 表尾追加; 仅 UI 线程; 需能力位 "listPaint")
+   与 ☰ 菜单「图表视图」同一开关 (每窗瞬态): 插件可把某窗切进/退出整块自绘视图
+   (例如自绘搜索小程序页)。窗口不存在 = ERR_NOTFOUND。 */
+#define XJS_API_LIST_PAINT_VIEW "list.paint.view"
+typedef struct XjsApiListPaintView {
+    unsigned int structSize;   /* = sizeof(XjsApiListPaintView) */
+    int (XJS_PLUGIN_CALL *SetBlockMode)(XjsPluginCtx*, XjsWindowToken window, int on);   /* 0/1 */
+    int (XJS_PLUGIN_CALL *GetBlockMode)(XjsPluginCtx*, XjsWindowToken window);           /* -1=无此窗, 0/1 */
+} XjsApiListPaintView;
+
 /* ==================== 插件导出面 ==================== */
 /* 固定导出 (必须三个都有, 缺一拒载) */
 extern "C" XJS_PLUGIN_EXPORT const XjsPluginInfo* XJS_PLUGIN_CALL XjsPlugin_GetInfo(void);

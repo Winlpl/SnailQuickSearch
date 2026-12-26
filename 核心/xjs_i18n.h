@@ -7,12 +7,31 @@
  * 【口径】标签文本一律走 Tr()，不许在绘制代码里写中文（与现有版 XjsT 同义）。
  * 【不做】语言切换、缺键回落链、复数 —— 那些在 M8。
  */
+#include <QHash>
 #include <QString>
+
+#include <memory>
 
 namespace xjs {
 
-/* 读一个语言包；失败返回 false 并给原因。 */
+/* 读一个语言包并设为进程默认表；失败返回 false 并给原因。 */
 bool LoadLanguage(const QString& path, QString* err);
+
+/* 把语言包载入缓存（不替换进程默认表）；每窗独立语言共用以语言代码为键的缓存表。 */
+bool EnsureLanguagePack(const QString& code, QString* err = nullptr);
+
+/* 作用域内 Tr() 取指定语言包（RAII，退出时恢复上一层；仅 UI 线程生效，线程局部覆盖）。 */
+class LangScope {
+public:
+    explicit LangScope(const QString& languageCode);
+    ~LangScope();
+    LangScope(const LangScope&) = delete;
+    LangScope& operator=(const LangScope&) = delete;
+private:
+    const QHash<QString, QString>* m_prev = nullptr;
+    /* 持有一份共享引用：作用域期间即使 LoadLanguage 替换了缓存表，旧表也不会被释放。 */
+    std::shared_ptr<const QHash<QString, QString>> m_keep;
+};
 
 /* 按"可执行同级 → 构建树相对路径"找 languages/<code>.json；找不到返回空串。 */
 QString FindLanguageFile(const QString& code);
