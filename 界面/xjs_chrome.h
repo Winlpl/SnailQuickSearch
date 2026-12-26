@@ -22,6 +22,8 @@
 #include "xjs_sidebar_model.h"
 #include "xjs_skin.h"
 
+struct xjs_result;
+
 namespace xjs {
 
 class Canvas;
@@ -41,6 +43,9 @@ class XjsSearchWindow;
    itemIndex = 结果表项号（行号/网格格号/预览选中行）。 */
 QPixmap CachedIcon(const Engine& eng, int itemIndex, int fileId, int px, const char* tag, qreal scale,
                    bool allowFetch = true);
+/* 同上缓存，但直接吃 xjs_result*（供插件列表绘制等拿不到 Engine& 的路径复用同一份进程级图标缓存；
+   搜索未完成或图标仍排队时只返回占位图不落缓存，等 DRAW_ICON/完成广播重绘后再缓存真图）。 */
+QPixmap CachedIconRaw(::xjs_result* result, int itemIndex, int fileId, int reqPx, const char* tag);
 /* 当前帧的图标请求倍率 = Canvas 的 DPR × 页面缩放；直接取自 QPainter 变换，避免各调用点重算。 */
 qreal IconRequestScale(const QPainter& p);
 /* 释放图标缓存（隐藏到托盘/最小化时调用，下次显示重新按需取图） */

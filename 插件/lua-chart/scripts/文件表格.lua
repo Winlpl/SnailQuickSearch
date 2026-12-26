@@ -54,7 +54,7 @@ local function render(view, draw, files)
     for i = first, last do
       local f = files.get(i - 1, "id,name,ext,size,mtime,rating")
       if not f then break end
-      local ry = rowsTop + (i - 1) * ROW_H
+      local ry = rowsTop + (i - 1) * ROW_H - sy
       local selected = (tb_sel == f.id)
       local hot = (tb_hover == i)
       if selected then

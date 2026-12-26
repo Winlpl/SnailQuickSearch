@@ -17,6 +17,7 @@
 #include "xjs_i18n.h"
 #include "xjs_row.h"
 #include "xjs_search_window.h"
+#include "xunjieso.h"
 
 namespace xjs {
 namespace {
@@ -638,6 +639,41 @@ QPixmap CachedIcon(const Engine& eng, int itemIndex, int fileId, int px, const c
     bool pending = false;
     const QPixmap pm = QPixmap::fromImage(eng.Icon(itemIndex, fileId, reqPx, tag, &pending));
     if (pending) return pm;
+    const qint64 bytes = qint64(pm.width()) * pm.height() * 4;
+    auto old = cache.find(key);
+    if (old != cache.end()) {
+        IconCacheBytes() -= qint64(old->width()) * old->height() * 4;
+        old.value() = pm;
+    } else {
+        cache.insert(key, pm);
+    }
+    IconCacheBytes() += bytes;
+    return pm;
+}
+
+QPixmap CachedIconRaw(::xjs_result* result, int itemIndex, int fileId, int reqPx, const char* tag) {
+    if (!result || fileId < 0 || reqPx <= 0) return QPixmap();
+    auto& cache = IconCache();
+    const qint64 key = qint64(fileId) * 1024 + reqPx;
+    auto it = cache.constFind(key);
+    if (it != cache.constEnd()) return it.value();
+    if (cache.size() > 512 || IconCacheBytes() > qint64(12) * 1024 * 1024) {
+        cache.clear();
+        IconCacheBytes() = 0;
+    }
+    int len = 0;
+    const void* data = ::xjs_result_GetFileIco(result, fileId, itemIndex, reqPx, &len, tag);
+    if (!data || len <= 0) return QPixmap();
+    const QImage img = QImage::fromData(static_cast<const uchar*>(data), len, "PNG");
+    if (img.isNull()) return QPixmap();
+    const QPixmap pm = QPixmap::fromImage(img);
+    /* 引擎结果缓存是"取一次就移出"的一次性暂存：若不在这里落进程级缓存，下一帧又会拿回默认图。
+       但扫描中 (IsIconPending 因正在遍历直接返回假) 与图标仍排队时不能缓存，否则默认图被永久固化；
+       真图就绪后引擎广播 DRAW_ICON 重绘，下一帧命中引擎暂存且不再 pending，再写入缓存。 */
+    const int fp = ::xjs_result_GetFingerprint(result);
+    const bool pending = ::xjs_result_IsIconPending(result, fp, fileId) != FALSE;
+    const bool completed = ::xjs_result_IsCompleted(result, fp) != FALSE;
+    if (pending || !completed) return pm;
     const qint64 bytes = qint64(pm.width()) * pm.height() * 4;
     auto old = cache.find(key);
     if (old != cache.end()) {

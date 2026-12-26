@@ -14,6 +14,7 @@
 #include "xjs_plugin_host.h"
 
 #include "xjs_app.h"
+#include "xjs_chrome.h"
 #include "xjs_dims.h"
 #include "xjs_host_window.h"
 #include "xjs_skin.h"
@@ -281,7 +282,9 @@ void OpSetViewportHeight(void* paint, double h) {
     }
 }
 
-/* 系统文件图标: 走引擎异步图标管线 (未就绪先画默认占位图, DRAW_ICON 广播重绘后换真图)。 */
+/* 系统文件图标: 走引擎异步图标管线 + 宿主进程级图标缓存（与默认列表共用 CachedIconRaw）。
+   引擎的图标结果缓存取一次即消费，这里不缓存就会每帧回默认图造成闪烁；
+   未就绪时返回默认占位图且不落缓存，DRAW_ICON 广播重绘后下一帧换成真图并缓存。 */
 void OpIcon(void* paint, int fileId, float x, float y, float size) {
     PaintCtx* c = Ctx(paint);
     if (!c || !c->p || fileId < 0 || !(size > 0.0f) || !c->window) return;
@@ -295,14 +298,11 @@ void OpIcon(void* paint, int fileId, float x, float y, float size) {
     const int wantPx = qMax(1, int(size * scale + 0.5));
     /* 统一到少量缓存档位，避免各脚本 DIP 不同把引擎图标缓存打散 */
     const int reqPx = wantPx <= 16 ? 16 : (wantPx <= 32 ? 32 : (wantPx <= 48 ? 48 : 64));
-    int len = 0;
-    const void* data = ::xjs_result_GetFileIco(result, fileId, itemIndex, reqPx, &len, "lua-chart");
-    if (!data || len <= 0) return;
-    const QImage img = QImage::fromData(static_cast<const uchar*>(data), len, "PNG");
-    if (img.isNull()) return;
+    const QPixmap pm = CachedIconRaw(result, itemIndex, fileId, reqPx, "lua-chart");
+    if (pm.isNull()) return;
     p.save();
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    p.drawImage(QRectF(x, y, size, size), img);
+    p.drawPixmap(QRectF(x, y, size, size), pm, QRectF(pm.rect()));
     p.restore();
 }
 

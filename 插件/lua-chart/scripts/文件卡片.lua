@@ -61,7 +61,7 @@ local function render(view, draw, files)
   local firstRow = math.max(0, math.floor((sy - TOP) / (CARD_H + GAP)))
   local lastRow = math.min(rows - 1, math.floor((sy + h - TOP) / (CARD_H + GAP)) + 1)
   for ri = firstRow, lastRow do
-    local y = TOP + ri * (CARD_H + GAP)
+    local y = TOP + ri * (CARD_H + GAP) - sy
     for ci = 0, cols - 1 do
       local idx = ri * cols + ci + 1
       if idx > card_total then break end
