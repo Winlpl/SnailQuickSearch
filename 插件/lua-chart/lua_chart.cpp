@@ -444,7 +444,9 @@ std::string HashHex(const std::string& s) {
    - 文件存在且磁盘内容哈希 == 上次插件写入哈希（用户未改）：自动升级为最新内置脚本。
    - 文件存在但哈希与记录不符（用户改过）：保留用户版本，不动。
    - 状态文件无记录但文件已存在（旧版首次升级上来）：不覆盖，把当前磁盘哈希记为基线，
-     这样后续插件再升级时只要用户没改过即可自动跟进。 */
+     这样后续插件再升级时只要用户没改过即可自动跟进。
+   - 内置种子被移除（新版本不再内置）：若上次记录的哈希与磁盘一致（用户未改过）就删除，
+     用户改过的版本保留；用户自建脚本从未进过状态文件，不受影响。 */
 void SyncSeeds(bool force) {
     std::unordered_map<std::string, std::string> oldHash;
     const std::string statePath = PathToUtf8(FsPath(g_dataDir) / ".seeds.state");
@@ -461,11 +463,13 @@ void SyncSeeds(bool force) {
         }
     }
     std::string newState;
+    std::unordered_map<std::string, char> present;
     for (const auto& e : lcseeds::kEntries) {
         const std::string name = e.name;
         const std::string body = e.body;
         const std::string p = PathToUtf8(FsPath(g_scriptsDir) / FsPath(name));
         const std::string newH = HashHex(body);
+        present[name] = 1;
         if (force || !FileExists(p)) {
             if (WriteTextFile(p, body))
                 newState += name + "\t" + newH + "\n";
@@ -484,6 +488,16 @@ void SyncSeeds(bool force) {
             }
         } else {
             newState += name + "\t" + curH + "\n";
+        }
+    }
+    for (const auto& kv : oldHash) {
+        if (present.count(kv.first)) continue;
+        const std::string p = PathToUtf8(FsPath(g_scriptsDir) / FsPath(kv.first));
+        std::string cur;
+        if (!FileExists(p) || !ReadTextFile(p, &cur)) continue;
+        if (HashHex(cur) == kv.second) {
+            std::error_code ec;
+            fs::remove(FsPath(p), ec);
         }
     }
     WriteTextFile(statePath, newState);
@@ -1268,7 +1282,7 @@ int PaintCb(void* user, XjsWindowToken window, void* paint, const XjsPaintOps* o
 /* ==================== 导出面 ==================== */
 
 static const XjsPluginInfo s_info = {
-    XJS_PLUGIN_ABI_VERSION, sizeof(XjsPluginInfo), "lua-chart", "1.2.0"
+    XJS_PLUGIN_ABI_VERSION, sizeof(XjsPluginInfo), "lua-chart", "1.3.0"
 };
 
 extern "C" XJS_PLUGIN_EXPORT const XjsPluginInfo* XJS_PLUGIN_CALL XjsPlugin_GetInfo(void) {

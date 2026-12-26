@@ -1,5 +1,5 @@
 -- API 参考手册：@图表:API参考.lua
--- 插件内置 Lua API 交互速查页（与 1.2.0 版本绑定一致；点上方分类按钮切换主题，滚轮翻页）
+-- 插件内置 Lua API 交互速查页（与 1.3.0 版本绑定一致；点上方分类按钮切换主题，滚轮翻页）
 
 api_cat = api_cat or "入门与视图"
 api_hover = api_hover or 0
@@ -123,7 +123,7 @@ local function render(view, draw)
   if hh > 0 then
     local hw = view.headerWidth or w
     local hy = math.max(2, math.floor((hh - 18) / 2))
-    draw.header.text(14, hy, "Lua 图表插件 · API 速查手册（1.2.0）", { size = "dim", color = "text" })
+    draw.header.text(14, hy, "Lua 图表插件 · API 速查手册（1.3.0）", { size = "dim", color = "text" })
     if hw >= 460 then
       draw.header.text(hw - 14, hy, "顶部按钮切换分类 · 滚轮向下翻阅", { size = "dim", color = "textDim", align = "right" })
     end
