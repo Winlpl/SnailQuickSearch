@@ -63,7 +63,8 @@ void SettingsWindowService::SetPageZoom(SettingsHostPort* owner, int tenths) {
 }
 
 void SettingsWindowService::RefreshIfOwner(SettingsHostPort* owner) {
-    if (m_window && m_window->Owner() == owner) m_window->update();
+    /* 皮肤/语言等由 owner 变更后：同步设置窗显示字段、清 Markdown 配色缓存并重绘。 */
+    if (m_window && m_window->Owner() == owner) m_window->RefreshFromOwner();
 }
 
 void SettingsWindowService::RaiseIfOwner(SettingsHostPort* owner) {

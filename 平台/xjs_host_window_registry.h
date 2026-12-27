@@ -1,6 +1,9 @@
 #pragma once
 
+#include <QMutex>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 struct xjs_engine;   /* 引擎句柄（全局命名空间；本头只借指针） */
@@ -44,9 +47,11 @@ public:
     void CloseSecondary(XjsHostWindow* keep);
 
     /* 文件同步逐条变化（XJS_EVENT_SYNC_AFTER）：引擎级回调只有一份，主引擎创建时
-       安装一次；同步线程只做一次排队，UI 线程再广播给每个宿主窗（窗口按自己的
-       查询口径决定重收行还是重跑范围查询）。 */
+       安装一次。回调线程只解析并喂 DataChangeHub + 把新建/修改/重命名路径塞进有界
+       待刷队列，由一次合并的 UI 排空广播给窗口（删除不排队，窗口按结果变化收口）。 */
     static void InstallSyncAfter(xjs_engine* engine);
+    void QueueSyncDirtyPath(const QString& path);
+    void BroadcastSyncPath(const QString& path);
     void BroadcastSyncAfter(const QString& json);
 
     /* 盘变化监视（XJS_EVENT_SYNC_PARTITION_ADDED=18 / REMOVED=17）：同样只在主引擎
@@ -56,7 +61,13 @@ public:
     void BroadcastDriveChange(int kind, const QString& drive);
 
 private:
+    void DrainPendingSyncPaths();
+
     QVector<XjsHostWindow*> m_windows;
+    QMutex m_syncMu;
+    QStringList m_syncPendingPaths;
+    QSet<QString> m_syncPendingSet;   /* 与 m_syncPendingPaths 同步维护，O(1) 去重；不丢路径 */
+    bool m_syncDrainPosted = false;
 };
 
 } // namespace xjs

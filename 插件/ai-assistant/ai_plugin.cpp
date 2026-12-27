@@ -1,7 +1,7 @@
 /*
  * ai_plugin.cpp — 插件边界: GetInfo / Init / Shutdown / OnCommand / OnPanelEvent / OnEvent。
  * 宿主全局指针定义也在此 (Init 时存下, 指针终身有效)。
- * 面板接管口径 (WebView2 版): 插件建真子窗口盖住面板内容区, 输入/渲染归浏览器 —
+ * 面板接管口径 (Qt 原生面板): 插件在宿主给的 QWidget 容器里直接建控件树 —
  * 宿主只发 OPEN/RESIZE/CLOSE 三种事件 (鼠标/键盘/IME 转发与位图交付均已不适用)。
  */
 #include "ai_assistant.h"
@@ -30,9 +30,6 @@ static int XJS_PLUGIN_CALL XjsPlugin_Init(XjsPluginCtx* ctx, const XjsPluginHost
     ApiResolveAll();   /* 名称式扩展 API 一次性解析 (旧宿主 = 全 NULL, 代办工具报不支持) */
     AgentToolInit();
     BuildInstructions();   /* 系统提示词 = 常驻骨架 + 引擎内嵌 Lua 规范全文附录 (进程一次) */
-#ifndef AI_QT_PANEL
-    WebInit();             /* 旧 WebView2 版子窗口类注册; Qt 面板不建浏览器 */
-#endif
     if (!AiMsgWndCreate()) return XJS_PLUGIN_ERR_FAIL;
     if (g_host->Subscribe) g_host->Subscribe(g_ctx, XJS_PLUGIN_EVT_SKIN);   /* 换肤 → 重推调色 */
     return XJS_PLUGIN_OK;
@@ -81,10 +78,8 @@ static void XJS_PLUGIN_CALL XjsPlugin_Shutdown(XjsPluginCtx* ctx) {
     RenameJoin(2000);        /* 一句话解析线程 (与作业同口径, 消息窗口销毁前收) */
     AgentToolShutdown();     /* 在途工具线程已 join, 结果对象安全销毁 */
     for (auto& s : g_sess)
-        if (s.inUse) SessClose(&s);   /* 保存会话 + 收 WebView2 控制器/子窗 */
-#ifndef AI_QT_PANEL
-    WebShutdown();           /* 旧 WebView2 版环境释放; Qt 面板未建浏览器 */
-#endif
+        if (s.inUse) SessClose(&s);   /* 保存会话 + 销毁 Qt 面板 */
+    AiBridgeShutdown();      /* 收尾在途接口测试线程 (DestroyWindow(g_msgwnd) 前) */
     if (g_msgwnd) { DestroyWindow(g_msgwnd); g_msgwnd = NULL; }
     /* 消息窗类必须注销: DLL 卸载后类仍登记旧 WndProc, 下次加载新建消息窗
        会回调已卸载模块 (c000041d)。类当初用宿主 HINSTANCE 注册, 这里同源注销。 */
@@ -97,6 +92,15 @@ static void XJS_PLUGIN_CALL XjsPlugin_OnCommand(XjsPluginCtx* ctx, const char* c
     if (!g_host || !cmdIdUtf8) return;
     if (strcmp(cmdIdUtf8, "open-panel") == 0)
         g_host->PanelOpen(g_ctx, window);   /* 状态栏"AI 助手" → 接管预览面板 (OPEN 事件随后送达) */
+#ifdef AI_QT_PANEL
+    /* 回归设施（宿主 --grab-ai 抓帧）：载入最近一条历史会话。 */
+    else if (strcmp(cmdIdUtf8, "dev-load-conv") == 0)
+        QtPanelDevLoadLatest(SessByTok(window));
+    else if (strncmp(cmdIdUtf8, "dev-mermaid-", 12) == 0)
+        QtPanelDevShowMermaid(SessByTok(window), cmdIdUtf8 + 12);
+    else if (strcmp(cmdIdUtf8, "dev-expand-tools") == 0)
+        QtPanelDevExpandTools(SessByTok(window));
+#endif
 }
 
 static void XJS_PLUGIN_CALL XjsPlugin_OnPanelEvent(XjsPluginCtx* ctx, XjsWindowToken window,
@@ -123,14 +127,10 @@ static void XJS_PLUGIN_CALL XjsPlugin_OnPanelEvent(XjsPluginCtx* ctx, XjsWindowT
             s->w = ev->w;
             s->h = ev->h;
             s->scale = ev->scale > 0 ? ev->scale : 1.0f;
-#ifdef AI_QT_PANEL
             QtPanelSync(s);   /* 容器几何由宿主同步；这里只补状态/滚动 */
-#else
-            WebSessionRect(s);   /* 子窗口重定位 + 页面缩放档对齐 */
-#endif
             return;
         }
-        /* 鼠标/滚轮/键盘/IME/焦点转发与捕获丢失: WebView2 子窗口自带完整输入体系, 一律忽略 */
+        /* 宿主转发来的其它面板事件 (鼠标/焦点等) 由 Qt 控件树自行处理, 忽略 */
         default:
             return;
     }
@@ -143,11 +143,11 @@ static void XJS_PLUGIN_CALL XjsPlugin_OnEvent(XjsPluginCtx* ctx, int eventType,
     if (eventType != XJS_PLUGIN_EVT_SKIN) return;
     if (window == 0) {   /* 进程级广播: 全部活跃会话重取 */
         for (auto& s : g_sess)
-            if (s.inUse && (s.web || QtPanelActive(&s))) { SessLoadSkinOf(&s); WebPushSkin(&s); }
+            if (s.inUse && QtPanelActive(&s)) { SessLoadSkinOf(&s); WebPushSkin(&s); }
         return;
     }
     AiSess* s = SessByTok(window);
-    if (s && (s->web || QtPanelActive(s))) {
+    if (s && QtPanelActive(s)) {
         SessLoadSkinOf(s);
         WebPushSkin(s);
     }

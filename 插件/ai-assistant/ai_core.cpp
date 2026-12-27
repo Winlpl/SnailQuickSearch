@@ -287,7 +287,7 @@ void CfgSave() {
     root["filePolicy"] = JN(g_cfg.filePolicy);
     root["execPolicy"] = JN(g_cfg.execPolicy);
     root["syncResults"] = JB(g_cfg.syncResults);
-    /* Agent 行为设置 (面板「Agent」标签页; 键与 WebCfgValue 下发同名) */
+    /* Agent 行为设置 (面板「Agent」标签页; 键与配置面板同名) */
     root["maxTurns"] = JN(g_cfg.maxTurns);
     root["maxCtxMsgs"] = JN(g_cfg.maxCtxMsgs);
     root["searchSample"] = JN(g_cfg.searchSample);

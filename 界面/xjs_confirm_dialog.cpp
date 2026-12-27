@@ -32,13 +32,20 @@ ConfirmDialogLay ConfirmDialogLayout(const QString& title, const QString& desc,
     qreal titleH = 22;
     if (st.wrapTitle && !title.isEmpty())
         titleH = 22 * XjsWrapTextLines(title, a.fTitle, textW);
-    const qreal descH = desc.isEmpty() ? 0 : 18.8 * XjsWrapTextLines(desc, a.fDesc, textW);
-    const qreal by = st.buttonBase + titleH + 8 + descH + 18;
+    /* 长正文（例如崩溃报告全文）不能把卡片撑出窗口或把按钮推出卡外：
+       卡片高度封顶在窗口内（H - 40），正文高度让位给按钮行，绘制侧再按 desc 矩形裁剪。 */
+    const qreal maxCh = qMax<qreal>(150.0, H - 40);
+    const qreal descWantedH = desc.isEmpty() ? 0 : 18.8 * XjsWrapTextLines(desc, a.fDesc, textW);
+    qreal by = st.buttonBase + titleH + 8 + descWantedH + 18;
+    qreal ch = qMin(by + 30 + st.bottomPad, maxCh);
+    by = qMin(by, ch - 30 - st.bottomPad);
+    by = qMax(st.titleTop + titleH + 8, by);
+    ch = qMax(ch, by + 30 + st.bottomPad);
     const qreal okW = fmBtn.horizontalAdvance(okText) + 36;
     const qreal cancelW = hasCancel ? fmBtn.horizontalAdvance(cancelText) + 36 : 0;
-    const qreal ch = by + 30 + st.bottomPad;
-    a.card = QRectF((W - cw) / 2, (H - ch) / 2, cw, ch);
+    a.card = QRectF((W - cw) / 2, qMax<qreal>(20.0, (H - ch) / 2), cw, ch);
     a.title = QRectF(a.card.left() + 24, a.card.top() + st.titleTop, textW, titleH);
+    const qreal descH = qMin(descWantedH, qMax<qreal>(0.0, (a.card.top() + by - 8) - (a.title.bottom() + 8)));
     a.desc = QRectF(a.card.left() + 24, a.title.bottom() + 8, textW, descH);
     const qreal right = a.card.right() - 24;
     if (!hasCancel) {
@@ -121,9 +128,9 @@ int XjsConfirmDialog::Hit(const QPointF& pt) const {
     return 0;
 }
 
-void XjsConfirmDialog::Paint(QPainter& p, qreal widthDip, qreal heightDip) {
+void XjsConfirmDialog::Paint(QPainter& p, qreal widthDip, qreal heightDip, const Skin& skin) {
     if (!m_open) return;
-    const Skin& s = App::Get().skin;
+    const Skin& s = skin;
     const qreal W = widthDip, H = heightDip;
     if (!m_backdrop.isNull())
         p.drawPixmap(QRectF(0, 0, W, H), m_backdrop, m_backdrop.rect());
@@ -142,7 +149,10 @@ void XjsConfirmDialog::Paint(QPainter& p, qreal widthDip, qreal heightDip) {
         XjsDrawWrapText(p, m_title, a.title, a.fTitle, s.text, 22);
     else
         DrawAskLabel(p, m_title, a.title, a.fTitle, s.text);
+    p.save();
+    p.setClipRect(a.desc, Qt::IntersectClip);
     XjsDrawWrapText(p, m_desc, a.desc, a.fDesc, s.textDim, 18.8);
+    p.restore();
 
     const bool okHot = (m_hover == 1) || (m_focus == 0);
     if (m_style.dangerOk) {

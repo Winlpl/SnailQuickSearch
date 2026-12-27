@@ -18,6 +18,8 @@ class QPainter;
 
 namespace xjs {
 
+struct Skin;
+
 /* 两套现有视觉，数值只在这里出现一次。
    WideAccent：460 宽 / accent 主色按钮 / 单行标题 / 底部 20。
    NarrowDanger：380 宽 / errSoft+err 危险按钮 / 多行标题 / 底部 24。 */
@@ -53,7 +55,7 @@ public:
     const QRectF& OkRect() const { return m_ok; }
     const QRectF& CancelRect() const { return m_cancel; }
 
-    void Paint(QPainter& p, qreal widthDip, qreal heightDip);
+    void Paint(QPainter& p, qreal widthDip, qreal heightDip, const Skin& skin);
     /* 只重算三个命中矩形，不画。设置窗点击前按当前页尺寸重算，
        保留原 AskClick 每次现算的时序（窗口刚被拖动缩放、尚未重绘时也命中正确）。 */
     void Layout(qreal widthDip, qreal heightDip);

@@ -52,6 +52,7 @@ void AliasAskCard::Open(int purpose, const QString& title, const QString& desc,
     m_purpose = purpose;
     m_title = title;
     m_desc = desc;
+    m_descIsError = false;
     m_ids = ids;
     /* 与旧实现一致：每次打开都从干净文本态起步，只带初始文本与末尾光标。 */
     m_edit = TextEditState();
@@ -74,6 +75,20 @@ void AliasAskCard::Close() {
     *this = AliasAskCard();
 }
 
+void AliasAskCard::SetError(const QString& error, qreal W, qreal H) {
+    if (!m_open) return;
+    m_desc = error;
+    m_descIsError = true;
+    Layout(W, H);
+}
+
+void AliasAskCard::ClearError(qreal W, qreal H) {
+    if (!m_open || !m_descIsError) return;
+    m_desc.clear();
+    m_descIsError = false;
+    Layout(W, H);
+}
+
 void AliasAskCard::Layout(qreal W, qreal H) {
     const AliasAskLay a = AliasAskLayoutFor(m_desc, W, H);
     m_card = a.card;
@@ -92,9 +107,9 @@ bool AliasAskCard::HoverAt(const QPointF& pt) {
     return true;
 }
 
-void AliasAskCard::Paint(QPainter& p, qreal W, qreal H) {
+void AliasAskCard::Paint(QPainter& p, qreal W, qreal H, const Skin& skin) {
     if (!m_open) return;
-    const Skin& s = App::Get().skin;
+    const Skin& s = skin;
     if (!m_backdrop.isNull())
         p.drawPixmap(QRectF(0, 0, W, H), m_backdrop, m_backdrop.rect());
     p.fillRect(QRectF(0, 0, W, H), QColor(15, 18, 26, 115));
@@ -105,9 +120,9 @@ void AliasAskCard::Paint(QPainter& p, qreal W, qreal H) {
     p.drawRoundedRect(a.card, 10, 10);
     DrawAskLabel(p, m_title.isEmpty() ? Tr(QStringLiteral("右键菜单.设置别名")) : m_title,
                  a.title, a.fTitle, s.text);
-    XjsDrawWrapText(p, m_desc, a.desc, a.fDesc, s.textDim, 16.5);
+    XjsDrawWrapText(p, m_desc, a.desc, a.fDesc, m_descIsError ? s.err : s.textDim, 16.5);
 
-    p.setPen(QPen(s.accent, 1.2));
+    p.setPen(QPen(m_descIsError ? s.err : s.accent, 1.2));
     p.setBrush(s.panel2);
     p.drawRoundedRect(a.input, 6, 6);
     /* 内容区左右内缩 9/6、上下 2（参照输入对话框 s.editText）：
@@ -121,9 +136,10 @@ void AliasAskCard::Paint(QPainter& p, qreal W, qreal H) {
     if (m_edit.text.isEmpty() && m_edit.preedit.isEmpty()) {
         p.setPen(s.textFaint);
         /* 占位文字右让 2px：空内容时插入光标贴在 tr.left()，避免被占位首字盖住 */
-        p.drawText(tr.adjusted(2, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft,
-                   Tr(m_purpose == 1 ? QStringLiteral("收藏.添加占位")
-                                     : QStringLiteral("对话框.别名留空提示")));
+        const QString placeholder = m_purpose == 1 ? QStringLiteral("收藏.添加占位")
+                                  : m_purpose == 2 ? QStringLiteral("对话框.重命名占位符")
+                                                   : QStringLiteral("对话框.别名留空提示");
+        p.drawText(tr.adjusted(2, 0, 0, 0), Qt::AlignVCenter | Qt::AlignLeft, Tr(placeholder));
     } else {
         if (m_edit.selEnd > m_edit.selStart) {
             const qreal x1 = tr.left() - off + fm.horizontalAdvance(m_edit.text.left(m_edit.selStart));

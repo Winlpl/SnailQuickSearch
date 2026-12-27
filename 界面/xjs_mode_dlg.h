@@ -21,6 +21,8 @@ class QPainter;
 
 namespace xjs {
 
+struct Skin;
+
 class ModeDlgCard {
 public:
     enum class Action { None, Close, Save, Delete };
@@ -93,7 +95,7 @@ public:
     void SetCaretOnAll(bool on);
     void ClearSbHover() { m_sbHover = 0; }
 
-    void Paint(QPainter& p, qreal W, qreal H);
+    void Paint(QPainter& p, qreal W, qreal H, const Skin& skin);
 
 private:
     void Layout(qreal W, qreal H);

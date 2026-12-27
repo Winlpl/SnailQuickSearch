@@ -14,6 +14,7 @@ class QWidget;
 namespace xjs {
 
 struct AppWindowConfig;
+struct Skin;
 class Engine;
 class XjsSearchWindow;
 
@@ -38,6 +39,12 @@ public:
     virtual void ApplyTaskbarIcon(bool on) = 0;
     virtual void ApplyTopmost(bool on) = 0;
     virtual void ApplyUiZoom(int tenths) = 0;
+    /* 所属窗口当前皮肤色板（设置窗按 owner 取色，不读全局镜像） */
+    virtual const Skin& SkinColors() const = 0;
+    /* 换肤唯一入口（设置窗 / 插件 / URL 共用）：只换 owner 窗口皮肤并即时落本窗档案 */
+    virtual bool ApplySkinByName(const QString& name) = 0;
+    /* 换语言唯一入口：只换 owner 窗口语言并即时落本窗档案；主窗额外认领进程默认表 */
+    virtual bool ApplyLanguageByName(const QString& lang) = 0;
     virtual void ApplyDefaultSort(const QString& field, bool asc) = 0;
     /* 语言切换后状态栏文字是缓存值（共 N 项/就绪索引等），必须按新语言重算；
        只重绘不会改已缓存的字符串。 */

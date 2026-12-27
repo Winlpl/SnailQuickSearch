@@ -19,9 +19,12 @@ class QPainter;
 
 namespace xjs {
 
+struct Skin;
+
 class AliasAskCard {
 public:
-    /* 打开即重置整卡会话：purpose 0=设置别名 / 1=收藏标题；text 为初始文本。 */
+    /* 打开即重置整卡会话：purpose 0=设置别名 / 1=收藏标题 / 2=整块自绘页重命名；
+       text 为初始文本。 */
     void Open(int purpose, const QString& title, const QString& desc,
               const QVector<int>& ids, const QString& text,
               const QPixmap& backdrop, qreal W, qreal H);
@@ -29,6 +32,10 @@ public:
 
     bool Active() const { return m_open; }
     int Purpose() const { return m_purpose; }
+    /* 重命名卡校验/落盘失败时把说明区当错误行（红字），并按新行数重排卡片。 */
+    void SetError(const QString& error, qreal W, qreal H);
+    void ClearError(qreal W, qreal H);
+    bool ErrorShowing() const { return m_descIsError; }
     const QString& Title() const { return m_title; }
     const QString& Desc() const { return m_desc; }
     const QVector<int>& Ids() const { return m_ids; }
@@ -50,15 +57,16 @@ public:
     /* 返回悬停颗号是否变化（宿主据此重绘）。 */
     bool HoverAt(const QPointF& pt);
 
-    void Paint(QPainter& p, qreal W, qreal H);
+    void Paint(QPainter& p, qreal W, qreal H, const Skin& skin);
 
 private:
     void Layout(qreal W, qreal H);
 
     bool m_open = false;
-    int m_purpose = 0;          /* 0 = 设置别名 / 1 = 添加到一句话收藏 */
+    int m_purpose = 0;          /* 0 = 设置别名 / 1 = 添加到一句话收藏 / 2 = 整块自绘页重命名 */
     QString m_title;
     QString m_desc;
+    bool m_descIsError = false; /* true = m_desc 是校验/落盘失败提示（红字） */
     QVector<int> m_ids;         /* 打开前抓的 FileId 快照 */
     TextEditState m_edit;
     QPixmap m_backdrop;

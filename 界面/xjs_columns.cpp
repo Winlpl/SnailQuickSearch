@@ -171,7 +171,8 @@ void ColumnsRenderEmpty(QPainter& p, Layout& L, const Skin& s,
                         const QString& tipKey, const QString& subKey,
                         const QString& hintKey, const QVector<EmptySeg>* subSegs,
                         bool showScopeCta, bool scopeHover, bool scopePress,
-                        bool searchProgress, qreal progressFrac, bool suppressWelcome) {
+                        bool searchProgress, qreal progressFrac, bool suppressWelcome,
+                        const QString& ctaTextOverride) {
     L.emptyScopeBtn = QRectF();
     const qreal cy = L.list.top() + (L.list.bottom() - L.list.top()) * (kEmptyCenterRatioPct / 100.0);
     const qreal cx = L.list.left() + (L.list.right() - L.list.left()) / 2.0;
@@ -255,7 +256,8 @@ void ColumnsRenderEmpty(QPainter& p, Layout& L, const Skin& s,
     }
     if (showScopeCta) {
         /* 现有版 XjsRenderEmptyState：面板底 + 描边 + 文字，宽=实测+28、高 26、圆角 7 */
-        const QString cta = Tr(QStringLiteral("列表.空态去搜索范围设置"));
+        const QString cta = ctaTextOverride.isEmpty()
+            ? Tr(QStringLiteral("列表.空态去搜索范围设置")) : ctaTextOverride;
         const qreal bw = MeasureText(cta, kFontChip) + 28, bh = 26;
         const QRectF b(cx - bw / 2, cy + 126, bw, bh);
         if (b.bottom() <= L.list.bottom()) {

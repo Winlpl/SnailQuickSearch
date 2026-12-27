@@ -1,4 +1,5 @@
 #include "xjs_host_window.h"
+#include "xjs_list_input_overlay.h"
 #include "xjs_host_window_registry.h"
 #include "xjs_profile_window_service.h"
 #include "xjs_window_chrome.h"
@@ -479,6 +480,7 @@ QString AtKeyWords(int dim) {
     case TD_GROUP:    return QStringLiteral("fenzu fz group");
     case TD_DEPTH:    return QStringLiteral("cengshu cs shendu depth");
     case TD_DOCCOUNT: return QStringLiteral("mulujishu mljs zijixiang doccount");
+    case TD_CHART:    return QStringLiteral("tubiao tb zihui chart");
     default:          return QString();
     }
 }
@@ -600,7 +602,7 @@ void XjsHostWindow::PaintSearchCaret(QPainter& p) {
         if (!dirty.isEmpty()) update(dirty);   /* 本帧没覆盖到 = 下一帧补上 */
     }
     if (r.isEmpty() || !m_win.CaretOn()) return;
-    p.fillRect(r, m_win.EditValueError() ? App::Get().skin.err : App::Get().skin.text);
+    p.fillRect(r, m_win.EditValueError() ? m_win.SkinColors().err : m_win.SkinColors().text);
 }
 
 /* 光标闪烁的唯一开关：窗口失焦或编辑权被别名卡/模式卡接管时停表，回来再起。
@@ -623,6 +625,34 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
     m_independent(independent),
     m_win(QStringLiteral("蜗牛快搜")) {
     m_pluginToken = WindowTokenRegistry::Instance().Add(this);
+    /* 插件列表绘制桥 (list.paint): UI 层不依赖插件宿主, 经这个窄口把绘制帧交给插件回调 */
+    m_win.SetListPaintHook([this](QPainter& p, int scope, int rowIndex, int rowFileId,
+                                  const QRectF& bounds, qreal scrollY, qreal* contentH,
+                                  bool* viewportLocal) -> int {
+        return PluginHost::Instance().PaintList(m_pluginToken, scope, rowIndex, rowFileId, p, bounds,
+                                                scrollY, contentH, viewportLocal);
+    });
+    /* list.paint 输入框浮层: 插件声明 -> 宿主叠真实 QLineEdit; 编辑/回车/失焦经 Sink 回插件 */
+    m_listInputs = std::make_unique<XjsListInputOverlay>(this);
+    m_listInputs->SetSink([this](int kind, int scope, int rowIndex, int rowFileId,
+                                 const QString& id, const QString& value, int index, int checked) {
+        XjsListInputEvent ev{};
+        ev.kind = kind;
+        ev.scope = scope;
+        ev.rowIndex = rowIndex;
+        ev.rowFileId = rowFileId;
+        ev.button = 0;
+        ev.mods = 0;
+        ev.index = index;
+        ev.checked = checked;
+        ev.scrollY = float(m_win.ChartScrollY());
+        ev.contentH = float(m_win.ChartContentH());
+        const QByteArray idU = id.toUtf8();
+        const QByteArray valU = value.toUtf8();
+        ev.inputIdUtf8 = idU.constData();
+        ev.valueUtf8 = valU.constData();
+        PluginHost::Instance().DispatchListInput(m_pluginToken, ev);
+    });
     setAcceptDrops(true);   /* 侧栏插件分组要接受资源管理器/列表拖入 */
     SettingsWindowService::Instance().SetTopmostApplier(
         [](QWidget* w, bool on) { xjs::SyncChildTopmost(w, on); });
@@ -642,17 +672,7 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
     const bool hadProfileCfg = m_session.HadProfileConfig();
     m_win.SetConfig(&m_session.Cfg());
     m_win.ApplyConfig(m_session.Cfg());
-    /* 每窗搜索范围（档案字段；没设置过的档案沿用进程级设置，显式清空的档案要覆盖它）。 */
-    auto applyProfileScope = [this](Engine& eng) {
-        const AppWindowConfig& c = m_session.Cfg();
-        if (!c.scopeDefined) return;
-        QJsonObject root;
-        if (c.scopeOn && !c.scope.isEmpty()) root.insert(QStringLiteral("搜索范围"), c.scope);
-        eng.SetScopeFilter(root.isEmpty()
-                               ? QString()
-                               : QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
-    };
-    if (!m_ownEngine) applyProfileScope(m_win.Eng());
+    LoadProfileSkin();   /* 本窗皮肤色板按本窗档案载入，与全局皮肤镜像解耦 */
     /* 预览关掉时先收接管面板：WebView2 子窗挂在预览体上，宿主只藏预览不会
        触发插件 PANEL_CLOSE，子窗会留在原位置。 */
     m_win.SetPreviewVisibleHook([this](bool on) {
@@ -668,14 +688,18 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
     m_win.SetFilterCategories(LoadFilterCategories());
     m_win.SetFilterDropdownCategories(LoadFilterDropdownCategories());
     setProperty("xjsUiZoom", m_session.Cfg().uiZoom / 10.0);   /* 弹出菜单等附属窗按同一页面缩放排版 */
-    /* 档案语言是每窗字段：主窗在 App::Load 已按主档装载；无档案/独立窗在这里按本档再装一次。
-       "auto"/空 = 系统 UI 语言（参照 XjsI18nWinLang），不把 "auto" 当文件名去查。 */
-    {
+    /* 每窗语言只进共享语言包缓存，不替换进程默认表 g_map；
+       本窗绘制/事件里的 Tr 由 LangScope 绑定 m_session.Cfg().language 解析。
+       主窗额外认领进程默认语言表，供未绑定窗口的进程级文案读取。 */
+    EnsureLanguagePack(m_session.Cfg().language);
+    setProperty("xjsLanguage", m_session.Cfg().language);   /* 本窗弹层菜单按本窗语言解析 */
+    if (m_session.ProfileId() == QLatin1String("main")) {
         const QString lp = FindLanguageFile(EffectiveLanguageCode(m_session.Cfg().language));
-        if (!lp.isEmpty()) {
-            QString lerr;
-            LoadLanguage(lp, &lerr);
-        }
+        QString lerr;
+        if (!lp.isEmpty()) LoadLanguage(lp, &lerr);
+        /* 进程默认种子/镜像 = 主窗档案快照（子窗档案互不覆盖）。 */
+        App::Get().winCfg = m_session.Cfg();
+        SyncGlobalSkinMirror();
     }
     m_win.SetHistoryAll(m_session.Cfg().history);   /* 每窗历史回填（档案条目"搜索历史"，落账后即时写回） */
     /* 创建套用（现有版 ApplyCreateSetup）：按本档案“新窗口初始搜索词”预填。
@@ -703,24 +727,13 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
             if (sharedEngine) m_ownEngine.reset();
         } else {
             m_win.SetEngine(m_ownEngine.get());
-            const SearchMatchConfig& mc = m_session.Cfg().match;
-            QJsonObject o;
-            o.insert("支持首拼", mc.initialPinyin);
-            o.insert("支持全拼", mc.fullPinyin);
-            o.insert("拼音完整匹配", mc.pinyinExact);
-            o.insert("支持星号", mc.star);
-            o.insert("支持问号", mc.question);
-            o.insert("匹配全角", mc.fullWidth);
-            o.insert("区分大小写", mc.caseSensitive);
-            o.insert("搜索词为空时显示所有文件", mc.emptyShowsAll);
-            o.insert("简繁互搜", mc.simpTrad);
-            o.insert("英文混合缩写", mc.englishAbbr);
-            o.insert("同音别字容错", mc.homophone);
-            m_ownEngine->SetSearchSettings(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
-            applyProfileScope(*m_ownEngine);
         }
     }
-    if (!m_ownEngine) applyProfileScope(m_win.Eng());
+    /* 每窗 match 与搜索范围下发到本窗实际使用的 Engine（主窗 = App 进程引擎，
+       子窗 = 共享数据库但独立结果对象的 m_ownEngine）：重启后主窗档案同样生效，
+       显式未设范围的档案也清掉本 Engine 上的旧范围，不继承别的窗口。 */
+    m_win.Eng().ApplyMatchConfig(m_session.Cfg().match);
+    m_win.Eng().SetScopeFilter(m_session.Cfg());
     /* 全新档案窗跟随主窗当前搜索模式与搜索对象（参照 xjs_app.cpp:441-442
        的 Main 分支；档案里不存这两项，重启后仍按默认，不能从持久配置代抄） */
     if (m_session.NewProfile() && m_session.ProfileId() != QLatin1String("main")) {
@@ -750,6 +763,7 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
         std::lock_guard<std::mutex> lk(cbGate->mu);
         if (!cbGate->alive) return 0;
         if (fp != m_run.Fingerprint()) return 0;                                 // ① 旧搜索残留
+        if (info && strcmp(info, "lua-chart") == 0) return 1;                    // Lua 图表只对可见行取图标
         if (info && strstr(info, "preview"))                                     // 预览卡小图：只取当前预览文件
             return fileId == m_win.PreviewFileId() ? 1 : 0;
         if (iconSize != int(dims::kIconPx[m_win.ViewMode()] * m_win.UiZoom() + 0.5)) return 0; // ② 尺寸档（含页面缩放）
@@ -783,7 +797,7 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
     setAttribute(Qt::WA_OpaquePaintEvent, true);   /* 全帧重绘，不需要系统擦背景 */
     {
         QPalette pal = palette();
-        pal.setColor(QPalette::Window, App::Get().skin.bg1);
+        pal.setColor(QPalette::Window, m_win.SkinColors().bg1);
         setPalette(pal);
     }
     setAttribute(Qt::WA_InputMethodEnabled, true); /* 自绘输入框：IME 事件发到本窗 */
@@ -943,6 +957,10 @@ XjsHostWindow::XjsHostWindow(QWidget* parent, bool independent, const QString& p
        这里按 GetForegroundWindow 兜底判失焦（只在窗口可见时跑，200ms 一拍开销可忽略）。 */
     m_fgWatch.setInterval(200);
     connect(&m_fgWatch, &QTimer::timeout, this, &XjsHostWindow::ForegroundWatchTick);
+    /* 菜单等 popup 开关会改变 QApplication::activeWindow()/activePopupWidget()（DimInactiveNow 的
+       豁免判据），但不一定触发主窗 ActivationChange：焦点窗一变立即同步一次失焦暗化叠层。 */
+    connect(qApp, &QGuiApplication::focusWindowChanged, this,
+            [this](QWindow*) { SyncDimOverlay(); });
 
     m_caretBlink.setInterval(500);
     connect(&m_caretBlink, &QTimer::timeout, this, [this] {
@@ -1046,6 +1064,7 @@ XjsHostWindow::~XjsHostWindow() {
         m_failNotifyEngine->SetPartialNotify(nullptr);
         m_failNotifyEngine->SetChangeNotify(nullptr);
     }
+    m_win.SetListPaintHook(nullptr);
     WindowTokenRegistry::Instance().Remove(m_pluginToken);
     m_pluginToken = 0;
     HostWindowRegistry::Instance().Remove(this);
@@ -1065,7 +1084,13 @@ XjsHostWindow::~XjsHostWindow() {
 
 /* 全局快捷键换绑：按档案槽登记在主窗 hwnd，失败则恢复旧键（不留空档） */
 bool XjsHostWindow::ApplyHotkey(int mod, int vk) {
-    return HotkeyService::Instance().Apply(m_session.ProfileId(), mod, vk);
+    const bool ok = HotkeyService::Instance().Apply(m_session.ProfileId(), mod, vk);
+    if (ok) {
+        m_session.Cfg().hotkeyMod = mod;
+        m_session.Cfg().hotkeyVk = vk;
+        PersistConfig();
+    }
+    return ok;
 }
 
 bool XjsHostWindow::HotkeyActive() const {
@@ -1281,6 +1306,7 @@ static QString SqlAggSingleValueText(const Engine& eng) {
 
 /* 遍历进度文案由 Engine 侧统一提供（空态/状态栏同源，避免两处读数相位差）。 */
 void XjsHostWindow::RefreshStatus() {
+    const LangScope ls(m_session.Cfg().language);
     const Engine& eng = m_win.Eng();
     if (eng.Loading()) {
         m_win.SetStatusText(Tr(QStringLiteral("状态栏.正在加载数据库")));
@@ -1340,7 +1366,8 @@ void XjsHostWindow::RefreshStatus() {
 }
 
 void XjsHostWindow::RefreshStatusText() {
-    /* 语言切换后状态栏缓存仍是旧语言；按当前引擎/结果态重算，再交给正常绘制。 */
+    /* 语言切换后状态栏缓存仍是旧语言；按本窗语言与结果态重算，再交给正常绘制。 */
+    const LangScope ls(m_session.Cfg().language);
     RefreshStatus();
     update();
 }
@@ -1500,6 +1527,25 @@ void XjsHostWindow::StartSearch(bool immediate, bool record) {
     if (!m_win.IsEditingTag() && HasTagMark(m_win.Text()) &&
         m_win.CommitInlineTags())
         update();
+    /* @图表 胶囊: 值一变成现有脚本文件名 (下拉选一项 / 手动打在位) 就即时收口触发,
+       不用等失焦或回车; 其余胶囊保持原有“编辑中保留编辑权”行为。 */
+    if (m_win.IsEditingTag()) {
+        const TagStrip& ts = m_win.Tags();
+        const int ei = ts.editIndex;
+        if (ei >= 0 && ei < ts.items.size() && ts.items[ei].dim == TD_CHART) {
+            const QString cur = m_win.Text().trimmed();
+            if (!cur.isEmpty() &&
+                PluginHost::Instance().PluginScriptNames(QStringLiteral("lua-chart")).contains(cur)) {
+                if (m_atMenu && m_atMenu->isVisible()) AtMenuClose();
+                m_win.CloseTagEdit(false);
+                m_win.RefreshTagsLayout();
+                FocusSearch(true);
+                update();
+            }
+        }
+    }
+    /* @图表:<脚本> 胶囊 ↔ 整块图表视图：胶囊收口进来就切视图，胶囊被摘掉/改空就退出 */
+    SyncChartCapsule();
     /* 执行链前扫尾（参照 XjsHostedRegenAiTags）：链上第一颗已收口但还没实时生成的
        `@一句话`（正在编辑的那颗/编辑中的链不碰），值变了就重建它后面的全部胶囊。 */
     {
@@ -1583,6 +1629,7 @@ void XjsHostWindow::StartSearch(bool immediate, bool record) {
     const bool hasTags = m_win.HasTags();
     const bool emptyAll = text.isEmpty() && !hasTags;
     QString stagesJson;
+    bool chartOnlyEmptyQuery = false;   /* 只有 @图表 胶囊（无其它条件）：按空词全量快速路径查，不拼通配符链 */
     if (hasTags) {
         QString err;
         stagesJson = m_win.QueryJson(&err);
@@ -1604,7 +1651,18 @@ void XjsHostWindow::StartSearch(bool immediate, bool record) {
                 update();
                 return;
             }
-            stagesJson = QStringLiteral("[{\"搜索模式\":\"通配符\",\"搜索词\":\"*\"}]");
+            if (HasChartCapsule()) {
+                if (m_win.IsEditingTag()) {
+                    /* 正在编辑胶囊值（含 @图表: 脚本名打到一半）：不拿半截链查全库，等收口再执行 */
+                    m_win.SetSearching(false);
+                    RefreshStatus();
+                    update();
+                    return;
+                }
+                chartOnlyEmptyQuery = true;
+            } else {
+                stagesJson = QStringLiteral("[{\"搜索模式\":\"通配符\",\"搜索词\":\"*\"}]");
+            }
         }
     }
     if (emptyAll && !m_session.Cfg().match.emptyShowsAll) {
@@ -1684,6 +1742,9 @@ void XjsHostWindow::StartSearch(bool immediate, bool record) {
         if (hasTags) {
             if (!classifyFastFilter.isEmpty())
                 return eng.StartQueryWithFilter(QString(), 0, classifyFastFilter);
+            if (chartOnlyEmptyQuery)   /* 仅 @图表 胶囊 = 无条件：空词全量（同空搜索框口径，别走通配符链） */
+                return eng.HasScope() ? eng.StartQuery(QStringLiteral("*"), 0)
+                                      : eng.StartQuery(QString(), 0);
             return eng.StartMultiQuery(stagesJson);
         }
         /* 空词首搜：无范围 = 空串全量（引擎按“空词显示全部”判定）；
@@ -1693,6 +1754,13 @@ void XjsHostWindow::StartSearch(bool immediate, bool record) {
                                   : eng.StartQuery(QString(), 0);
         if (m_win.ContentSearch() && m_win.Mode() <= 1)
             return eng.StartContentQuery(text, m_win.Mode(), m_session.Cfg().match.caseSensitive);
+        /* 无胶囊裸尾词路径统一收口: 多分隔符/正斜杠/~/ %VAR% 归一后, 纯目录严格按子树通配 "目录\*"
+           执行并与 @路径: 胶囊同模式(通配符=0); 自带 * ? 的通配路径原样通配查询 */
+        if (!m_win.ContentSearch()) {
+            const QString normPath = XjsNormalizeAbsPath(text);
+            if (!normPath.isEmpty())
+                return eng.StartQuery(XjsPathFolderWord(normPath), 0);
+        }
         return eng.StartQuery(text, m_win.Mode());
     }();
     if (fp < 0) {
@@ -1730,7 +1798,11 @@ void XjsHostWindow::StartSearch(bool immediate, bool record) {
 /* 当前链的“提交串”：有胶囊 = 多重链 JSON（与 StartSearch 交给引擎的 stagesJson 同源）；
    无胶囊 = 模式 + 内容开关 + 尾区文字。只用来判“这次提交和上次是不是同一条查询”。 */
 QString XjsHostWindow::CurrentQueryKey() {
-    if (m_win.HasTags()) return m_win.QueryJson(nullptr);
+    if (m_win.HasTags()) {
+        const QString q = m_win.QueryJson(nullptr);
+        const QString chart = ChartCapsuleScript();   /* 换 @图表 脚本 = 换整页，指纹必须跟着变 */
+        return chart.isEmpty() ? q : (QStringLiteral("\x03") + chart + QLatin1Char('\x1f') + q);
+    }
     QString k = QStringLiteral("\x02");
     k += QString::number(static_cast<int>(m_win.Mode()));
     k += m_win.ContentSearch() ? QLatin1Char('c') : QLatin1Char('n');
@@ -1740,6 +1812,8 @@ QString XjsHostWindow::CurrentQueryKey() {
 }
 
 bool XjsHostWindow::RequeryIfChainChanged(bool record) {
+    /* 胶囊就地编辑收口后链指纹可能没变（比如改回原值/取消），但编辑期自绘页可能已让位，先把视图同步回来 */
+    SyncChartCapsule();
     const QString key = CurrentQueryKey();
     if (m_run.SameAsLast(key)) {
         update();   /* 链没变：只重画收口后的条带/红字，不惊动引擎（否则列表清空再回填 = 闪） */
@@ -2229,6 +2303,8 @@ void XjsHostWindow::FinishSearch(int fingerprint) {
     }
     RefreshStatus();
     update();
+    /* 新查询完成 = 整块自绘页内容换血：滚动回到顶部（与网页跳转同口径），再派发搜索完成 */
+    if (m_win.ChartView()) m_win.SetChartScrollY(0);
     /* SDK v4：搜索完成事件必须带 result 对象；插件可能起后台线程统计，
        这里只做 UI 线程同步派发（回调内不得重入搜索）。 */
     PluginHost::Instance().DispatchEvent(XJS_PLUGIN_EVT_SEARCH_COMPLETE, PluginToken(),
@@ -2308,7 +2384,6 @@ void XjsHostWindow::RefreshAfterSync() {
     } else {
         update();
     }
-    PluginHost::Instance().DispatchEvent(XJS_PLUGIN_EVT_SYNC, 0, nullptr);
 }
 
 /* 文件同步逐条变化（引擎同步线程排队 → UI 线程广播）：新建/修改/重命名在结果对象里
@@ -2322,7 +2397,11 @@ void XjsHostWindow::OnSyncAfter(const QString& json) {
     if (kind != 1 && kind != 3 && kind != 4) return;   /* 新建/修改/重命名 */
     QString p = o.value(QStringLiteral("路径")).toString();
     if (p.isEmpty()) p = o.value(QStringLiteral("旧路径")).toString();
-    m_syncState.MarkDirty(p);
+    OnSyncPath(p);
+}
+
+void XjsHostWindow::OnSyncPath(const QString& path) {
+    m_syncState.MarkDirty(path);
 }
 
 /* 盘变化（17/18，UI 线程）：引擎只报盘符，是否删索引/建索引按设置页策略走。
@@ -2817,13 +2896,13 @@ void XjsHostWindow::keyPressEvent(QKeyEvent* ev) {
         const int key = ev->key();
         if (key == Qt::Key_Escape) {
             const ConfirmAskKind kind = m_ask.Kind();
-            if (kind == ConfirmAskKind::CrashPrompt || kind == ConfirmAskKind::CrashReview)
+            if (kind == ConfirmAskKind::CrashPrompt)
                 SkipCrashReport(m_ask.CrashPath());
             CloseConfirmAsk();
         } else if (key == Qt::Key_Return || key == Qt::Key_Enter || key == Qt::Key_Space) {
             if (m_confirm.Focus() == 1 && m_confirm.HasCancel()) {
                 const ConfirmAskKind kind = m_ask.Kind();
-                if (kind == ConfirmAskKind::CrashPrompt || kind == ConfirmAskKind::CrashReview)
+                if (kind == ConfirmAskKind::CrashPrompt)
                     SkipCrashReport(m_ask.CrashPath());
                 CloseConfirmAsk();
             }
@@ -3394,6 +3473,16 @@ void XjsHostWindow::keyPressEvent(QKeyEvent* ev) {
         return;
     }
     if (key == Qt::Key_Escape) {
+        /* 整块图表视图优先退出 (再按 Esc 才落到清除/藏窗链)；@图表 胶囊随页面一起摘掉，不重搜 */
+        if (ChartListActive()) {
+            RemoveChartCapsulesQuiet();
+            ResetListPointerState(true);
+            m_win.SetChartView(false);
+            m_win.ClearHover();
+            update();
+            ev->accept();
+            return;
+        }
         if (!m_win.CutRows().isEmpty()) {
             /* Esc 第一级：先撤剪切灰显（参照 xjs_list.cpp 2893），不动选中与查询 */
             m_win.ClearCutRows();
@@ -3420,6 +3509,27 @@ void XjsHostWindow::keyPressEvent(QKeyEvent* ev) {
             m_win.ClearHover();
             update();
             DismissWindow();   /* Esc 末级：主窗藏托盘 / 子窗关闭（参照 EscapeClearOrDismiss） */
+        }
+        ev->accept();
+        return;
+    }
+    /* 整块图表视图：列表不参与键盘导航/打开/勾选（搜索框与全局键照常）；
+       自绘页可滚动时方向键/翻页/Home/End 滚动页面。F2 不吞：落到下面通用重命名分支，
+       由 StartRenameFor → StartRenameAskFor 弹宿主的窗内重命名输入卡。 */
+    if (ChartListActive() && !m_win.SearchFocused()
+        && (key == Qt::Key_Up || key == Qt::Key_Down || key == Qt::Key_Home || key == Qt::Key_End
+            || key == Qt::Key_PageUp || key == Qt::Key_PageDown || key == Qt::Key_Return
+            || key == Qt::Key_Enter || key == Qt::Key_Space
+            || key == Qt::Key_Menu || (key == Qt::Key_F10 && (mod & Qt::ShiftModifier)))) {
+        if (m_win.ChartScrollable()) {
+            const qreal page = m_win.CurrentLayout().list.height() * 0.9;
+            const qreal cur = m_win.ChartScrollY();
+            if (key == Qt::Key_Up) ApplyChartScroll(cur - 48);
+            else if (key == Qt::Key_Down) ApplyChartScroll(cur + 48);
+            else if (key == Qt::Key_PageUp) ApplyChartScroll(cur - page);
+            else if (key == Qt::Key_PageDown) ApplyChartScroll(cur + page);
+            else if (key == Qt::Key_Home) ApplyChartScroll(0);
+            else if (key == Qt::Key_End) ApplyChartScroll(m_win.ChartMaxScroll());
         }
         ev->accept();
         return;
@@ -4358,6 +4468,7 @@ void XjsHostWindow::NavGo(int dir) {
 /* ==================== 行内重命名触发收口 ==================== */
 
 bool XjsHostWindow::StartRenameFor(int idx) {
+    if (ChartListActive()) return StartRenameAskFor(idx);
     if (m_renBlinkTimerId) { killTimer(m_renBlinkTimerId); m_renBlinkTimerId = 0; }
     if (!m_win.RenameStart(idx)) return false;
     FocusSearch(false);   /* 键盘/光标归编辑框（参照 XjsRenameStart 内 XjsSearchFocus(false)） */
@@ -4366,6 +4477,39 @@ bool XjsHostWindow::StartRenameFor(int idx) {
        与参照 WM_SETCURSOR 同义，不等下一次 mouseMove。 */
     ApplyHoverCursorAt(ContentPos(mapFromGlobal(QCursor::pos())));
     m_renBlinkTimerId = startTimer(500);   /* 光标闪烁（参照 XjsCaretBlink 绑定主窗口径） */
+    update();
+    return true;
+}
+
+bool XjsHostWindow::StartRenameAskFor(int idx) {
+    if (ModalOverlayActive()) return false;
+    if (idx < 0 || idx >= m_win.RowCount()) return false;
+    const int fileId = m_win.IdAt(idx);
+    if (fileId < 0) return false;
+    const RowInfo rd = m_win.Eng().Row(fileId);
+    if (!rd.valid || rd.path.isEmpty() || rd.name.isEmpty() || rd.isDrive) return false;
+    FocusSearch(false);
+    m_win.SetCaretActive(false);
+    SyncCaretBlink();
+    if (m_alias.BlinkTimer()) killTimer(m_alias.BlinkTimer());
+    m_alias.Open(2, Tr(QStringLiteral("右键菜单.重命名")), QString(), {fileId}, rd.name,
+                 XjsBlurBackdrop(CaptureModalBackdrop()), m_win.WidthDip(), m_win.HeightDip());
+    /* 与行内重命名一致：默认全选；文件把选区收到最后一个扩展名点之前（保留扩展名），
+       目录/无扩展名保持全选。 */
+    m_alias.Edit().selStart = 0;
+    m_alias.Edit().selEnd = rd.name.size();
+    m_alias.Edit().caret = rd.name.size();
+    if (!rd.isDir) {
+        const int dot = rd.name.lastIndexOf(QLatin1Char('.'));
+        if (dot > 0) {
+            m_alias.Edit().selEnd = dot;
+            m_alias.Edit().caret = dot;
+        }
+    }
+    AliasEnsureCaretVisible();
+    m_alias.SetBlinkTimer(startTimer(500));
+    if (QInputMethod* im = QGuiApplication::inputMethod()) im->update(Qt::ImQueryAll);
+    ApplyHoverCursorAt(ContentPos(mapFromGlobal(QCursor::pos())));
     update();
     return true;
 }
@@ -4968,6 +5112,14 @@ void XjsHostWindow::ApplyHoverCursorAt(const QPointF& posDip) {
         setCursor(Qt::SizeHorCursor);
         return;
     }
+    /* 搜索框路径面包屑：段与「...」可点给手型，其余空白给普通箭头 (不给工字, 点空白仍可聚焦编辑) */
+    {
+        const int bcHit = m_win.PathBarHitAt(posDip);
+        if (bcHit != -3) {
+            setCursor((bcHit >= 0 || bcHit == -2) ? Qt::PointingHandCursor : Qt::ArrowCursor);
+            return;
+        }
+    }
     /* 分类栏：横条/按钮/箭头都是可点区，统一手型；空白处保持箭头 */
     if (L.filterBar.height() > 0 && L.filterBar.contains(posDip)) {
         bool hand = L.filterScrollable &&
@@ -5189,6 +5341,7 @@ void XjsHostWindow::FilterScrollRelease() {
    只在“左键已不在按下状态”时调用；没有任何挂起态时各分支早退，不产生重绘。 */
 void XjsHostWindow::CancelDeadGestures() {
     bool changed = false;
+    if (m_pathBarPressed != -99) { m_pathBarPressed = -99; changed = true; }
 
     /* 列表纵横滚动条：拖动 + 轨道连发 */
     if (m_scrollbar.Active() || m_sbTrack.isActive()) { ScrollbarRelease(); changed = true; }
@@ -5225,6 +5378,7 @@ void XjsHostWindow::CancelDeadGestures() {
     /* 标题栏按下态 / 搜索框按下待定 / 插件面板按下 / 胶囊按下：都会在下一次松开时误结账 */
     if (m_pressed != HitKind::None) { m_pressed = HitKind::None; changed = true; }
     if (m_win.SetPressedHit(HitKind::None)) changed = true;
+    if (m_previewPressed) { m_previewPressed = false; m_previewPressButton = 0; }
     m_searchDragPending = false;
     m_pluginPanelPressed = false;
     if (m_tagPress.Tag() >= 0) { m_tagPress.Clear(); changed = true; }
@@ -5280,6 +5434,45 @@ void XjsHostWindow::mousePressEvent(QMouseEvent* ev) {
         setCursor(Qt::ArrowCursor);
         ev->accept();
         return;
+    }
+    /* list.paint: 整块图表视图把列表区指针事件交给插件；普通列表行旁路通知 (不消费宿主行为) */
+    {
+        const QPointF cp = ContentPos(ev->position());
+        const QRectF lr = m_win.CurrentLayout().list;
+        const bool inside = lr.contains(cp);
+        if (ChartListActive()) {
+            if (inside) {
+                if (ev->button() == Qt::LeftButton && ChartScrollbarPress(cp)) {
+                    ev->accept();
+                    return;
+                }
+                const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT
+                              : ev->button() == Qt::MiddleButton ? XJS_LIST_BUTTON_MIDDLE
+                                                                 : XJS_LIST_BUTTON_LEFT;
+                /* 自绘页指针事件坐标: 视口点 (+ 滚动偏移, 仅传统内容坐标整页; 视口虚拟长页保持本地坐标) */
+                const QPointF cpt = ChartBlockPoint(cp, lr);
+                SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_DOWN : XJS_LIST_INPUT_DOWN,
+                              XJS_PAINT_SCOPE_BLOCK, -1, -1, cpt, btn, 0, ev->modifiers());
+                m_listPressedInList = true;
+                m_listPressButton = btn;
+                m_listPressRowMode = false;
+                ev->accept();
+                return;
+            }
+        } else if (inside && PluginHost::Instance().HasListInput()) {
+            const int hr = m_win.RowAtPoint(cp);
+            if (hr >= 0) {
+                const QRectF rr = m_win.RowRectForIndex(hr);
+                const int fid = m_win.RowFileIdAt(hr);
+                const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT : XJS_LIST_BUTTON_LEFT;
+                SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_DOWN : XJS_LIST_INPUT_DOWN,
+                              XJS_PAINT_SCOPE_ROW, hr, fid, cp - rr.topLeft(), btn, 0, ev->modifiers());
+                m_listPressedInList = true;
+                m_listPressButton = btn;
+                m_listPressRowMode = true;
+                m_listPressRow = hr;
+            }
+        }
     }
     {
         int px = 0, py = 0;
@@ -5539,6 +5732,13 @@ void XjsHostWindow::mousePressEvent(QMouseEvent* ev) {
         return;
     }
     const HitKind hit = m_win.HitTest(ContentPos(ev->position()));
+    /* 路径面包屑：只在松开触发跳转，按下记待定值并吞掉事件（不落入搜索框聚焦/列表框选/拖窗） */
+    if (hit == HitKind::PathBar) {
+        if (ev->button() == Qt::LeftButton) m_pathBarPressed = m_win.PathBarHitAt(ContentPos(ev->position()));
+        m_pressed = HitKind::None;
+        ev->accept();
+        return;
+    }
     /* 滚动条先于列表行与标题栏：横轨压在行区底部，不能让它落到“打开待定” */
     if (FilterScrollPress(ContentPos(ev->position()))) {
         m_pressed = HitKind::None;
@@ -5572,6 +5772,11 @@ void XjsHostWindow::mousePressEvent(QMouseEvent* ev) {
         const QPointF p = ContentPos(ev->position());
         const Layout& L = m_win.CurrentLayout();
         if (ev->button() == Qt::LeftButton && L.listHead.contains(p)) {
+            if (ChartListActive()) {   /* 图表视图: 表头带归插件画布 (只展示), 不触发列拖宽/排序 */
+                m_pressed = HitKind::None;
+                ev->accept();
+                return;
+            }
             FocusSearch(false);
             FlushHistory();
             if (m_win.ColumnResizeStart(p)) {
@@ -5634,6 +5839,26 @@ void XjsHostWindow::mousePressEvent(QMouseEvent* ev) {
         setCursor(Qt::SizeHorCursor);
     } else if (hit == HitKind::PreviewArea) {
         const QPointF pp = ContentPos(ev->position());
+        /* 预览内容区被插件接管 (list.paint PREVIEW scope)：画布内所有指针事件归插件；
+           标题栏仍由宿主处理，面板分隔条由 PreviewResizer 分支处理。 */
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        if (!pvCanvas.isEmpty() && pvCanvas.contains(pp) &&
+            (ev->button() == Qt::LeftButton || ev->button() == Qt::RightButton)) {
+            const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT : XJS_LIST_BUTTON_LEFT;
+            const QPointF local = pp - pvCanvas.topLeft();
+            if (!m_previewPointerIn) {
+                m_previewPointerIn = true;
+                SendListInput(XJS_LIST_INPUT_ENTER, XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, 0, 0,
+                              ev->modifiers());
+            }
+            SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_DOWN : XJS_LIST_INPUT_DOWN,
+                          XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, btn, 0, ev->modifiers());
+            m_previewPressed = true;
+            m_previewPressButton = btn;
+            m_pressed = HitKind::None;
+            ev->accept();
+            return;
+        }
         const int pvTrackDir = m_win.PreviewScrollbarTrackDir(pp);
         if (ev->button() == Qt::LeftButton && m_win.PreviewScrollbarPress(pp)) {
             if (pvTrackDir) {
@@ -5739,6 +5964,20 @@ void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
        否则滚动条与分隔条跟着指针走、行待定在下一次松开时误选旧行。
        侧栏拖拽 / 表头手势 / 最大化拖动各自在分支里判按键，这里统一收口其余的。 */
     if (!(ev->buttons() & Qt::LeftButton)) CancelDeadGestures();
+    /* 分隔条悬停高亮统一跟随真实指针位置：放在所有提前 return 分支（引导/模态卡/@ 图表列表区/
+       插件面板等）之前独立同步。原先只有走到函数后部 m_win.UpdateHover 才更新分隔条悬停，
+       一旦中途 return（尤其 @图表 整块自绘页在列表区内直接 return，而分隔条命中带向列表区外扩
+       3px），之前拖动/悬停留下的 PreviewResizerHover 就会残留常亮。分隔条拖动中由 dragging 标志保持高亮。 */
+    if (!m_splitter.Active()) {
+        const QPointF hp = ContentPos(ev->position());
+        const bool pvH = m_win.PreviewVisible() && m_win.PreviewResizerHit(hp);
+        const bool sbH = m_win.SidebarResizerHit(hp);
+        if (pvH != m_win.PreviewResizerHover() || sbH != m_win.SidebarResizerHover()) {
+            m_win.SetPreviewResizerHover(pvH);
+            m_win.SetSidebarResizerHover(sbH);
+            update();
+        }
+    }
     if (m_win.GuideActive()) {
         if (m_win.GuideMouseMove(ContentPos(ev->position()))) update();   /* 只有悬停目标变化才标脏 */
         setCursor(Qt::ArrowCursor);
@@ -5752,6 +5991,17 @@ void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
         setCursor(m_props.HandAt(pt) ? Qt::PointingHandCursor : Qt::ArrowCursor);
         ev->accept();
         return;
+    }
+    /* 路径面包屑悬停跟随：条内段/「...」变化即刷新（放在列表手势与框选之前） */
+    {
+        const int bcHit = m_win.PathBarHitAt(ContentPos(ev->position()));
+        if (bcHit != -3 || m_win.PathBarHover() != -1) {
+            const int newHover = (bcHit == -3) ? -1 : bcHit;
+            if (m_win.PathBarHover() != newHover) {
+                m_win.SetPathBarHover(newHover);
+                update();
+            }
+        }
     }
     if (m_modeDlg.Active()) {
         const QPointF pt = ContentPos(ev->position());
@@ -5815,6 +6065,30 @@ void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
         }
         if (m_pluginPanelPressed)
             PluginHost::Instance().PanelEvent(PluginToken(), XJS_PANEL_MOUSE_MOVE, -1, -1);
+        /* 插件接管的预览内容区：指针进入/移动/离开按 PREVIEW scope 转发；
+           画布内不再走宿主原生悬停（标题栏与分隔条在画布外，宿主照常处理）。 */
+        const QPointF mp = ContentPos(ev->position());
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        const bool inCanvas = !pvCanvas.isEmpty() && pvCanvas.contains(mp);
+        if (inCanvas) {
+            const QPointF local = mp - pvCanvas.topLeft();
+            if (!m_previewPointerIn) {
+                m_previewPointerIn = true;
+                m_win.UpdateHover(QPointF(-10000.0, -10000.0));
+                setCursor(Qt::ArrowCursor);
+                SendListInput(XJS_LIST_INPUT_ENTER, XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, 0, 0,
+                              ev->modifiers());
+                update();
+            }
+            SendListInput(XJS_LIST_INPUT_MOVE, XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, 0, 0,
+                          ev->modifiers());
+            ev->accept();
+            return;
+        }
+        if (m_previewPointerIn) {
+            m_previewPointerIn = false;
+            SendListInput(XJS_LIST_INPUT_LEAVE, XJS_PAINT_SCOPE_PREVIEW, -1, -1, QPointF());
+        }
     }
     if (m_splitter.Sidebar()) {
         /* 侧栏宽 = 指针 x（客户区左缘起算），上下限由 SetSidebarWidth 统一钳制 */
@@ -6079,7 +6353,7 @@ void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
        光标统一交给 ApplyHoverCursorAt（手柄 / 重命名框 / 搜索框文本区 / 边角）。 */
     {
         const QPointF hp = ContentPos(ev->position());
-        const int ch = m_win.CurrentLayout().listHead.contains(hp)
+        const int ch = (!ChartListActive() && m_win.CurrentLayout().listHead.contains(hp))
                            ? m_win.ColumnHandleAt(hp) : -1;
         if (ch != m_win.ColumnHover()) {
             m_win.SetColumnHover(ch);
@@ -6087,12 +6361,70 @@ void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
         }
         ApplyHoverCursorAt(hp);
     }
+    if (ChartListActive() && m_chartSbDrag) {
+        ChartScrollbarMove(ContentPos(ev->position()));
+        ev->accept();
+        return;
+    }
+    if (ChartListActive()) {
+        const QPointF cp = ContentPos(ev->position());
+        const QRectF lr = m_win.CurrentLayout().list;
+        if (lr.contains(cp)) {
+            UpdateChartScrollbarHover(cp);
+            /* 自绘页指针事件：传统整页给内容坐标，视口虚拟长页给视口本地坐标 */
+            const QPointF cpt = ChartBlockPoint(cp, lr);
+            if (!m_listPointerInList) {
+                m_listPointerInList = true;
+                SendListInput(XJS_LIST_INPUT_ENTER, XJS_PAINT_SCOPE_BLOCK, -1, -1,
+                              cpt, 0, 0, ev->modifiers());
+            }
+            SendListInput(XJS_LIST_INPUT_MOVE, XJS_PAINT_SCOPE_BLOCK, -1, -1,
+                          cpt, 0, 0, ev->modifiers());
+            /* 整块图表视图：列表区不做行悬停/表头手柄高亮 */
+            if (m_win.HoverRow() >= 0 || m_win.ColumnHover() >= 0) {
+                m_win.SetHoverRow(-1);
+                m_win.SetColumnHover(-1);
+                update();
+            }
+            setCursor(Qt::ArrowCursor);
+            ev->accept();
+            return;
+        }
+        if (m_listPointerInList) {
+            m_listPointerInList = false;
+            SendListInput(XJS_LIST_INPUT_LEAVE, XJS_PAINT_SCOPE_BLOCK, -1, -1, QPointF(),
+                          0, 0, ev->modifiers());
+        }
+        if (m_win.SetChartScrollbarActive(false, m_chartSbDrag)) update();
+    }
     const QPointF hoverPt = ContentPos(ev->position());
     if (m_win.PreviewScrollbarDragging()) {
         m_win.PreviewScrollbarDrag(hoverPt);
         update();
     }
     if (m_win.UpdateHover(hoverPt)) update();
+    /* 普通列表行: 旁路通知插件 hover 进入/离开行与行内移动 (不消费宿主悬停/选择) */
+    if (!ChartListActive() && PluginHost::Instance().HasListInput()) {
+        const QRectF lr = m_win.CurrentLayout().list;
+        const int hr = lr.contains(hoverPt) ? m_win.RowAtPoint(hoverPt) : -1;
+        if (hr != m_listPointerRow) {
+            if (m_listPointerRow >= 0)
+                SendListInput(XJS_LIST_INPUT_LEAVE, XJS_PAINT_SCOPE_ROW, m_listPointerRow,
+                              m_listPointerFileId, QPointF(), 0, 0, ev->modifiers());
+            m_listPointerRow = hr;
+            m_listPointerFileId = hr >= 0 ? m_win.RowFileIdAt(hr) : -1;
+            if (hr >= 0) {
+                const QRectF rr = m_win.RowRectForIndex(hr);
+                SendListInput(XJS_LIST_INPUT_ENTER, XJS_PAINT_SCOPE_ROW, hr, m_listPointerFileId,
+                              hoverPt - rr.topLeft(), 0, 0, ev->modifiers());
+            }
+        }
+        if (hr >= 0) {
+            const QRectF rr = m_win.RowRectForIndex(hr);
+            SendListInput(XJS_LIST_INPUT_MOVE, XJS_PAINT_SCOPE_ROW, hr, m_listPointerFileId,
+                          hoverPt - rr.topLeft(), 0, 0, ev->modifiers());
+        }
+    }
     UpdateModeSourceHoverTimer();
     if (m_hoverFadeTimerId == 0 && m_win.HoverFadeTick()) m_hoverFadeTimerId = startTimer(30);
     QWidget::mouseMoveEvent(ev);
@@ -6168,6 +6500,87 @@ void XjsHostWindow::mouseReleaseEvent(QMouseEvent* ev) {
         ev->accept();
         return;
     }
+    /* 预览插件画布：松开配对按下；仍在画布内才补 CLICK / RIGHT_CLICK */
+    if (m_previewPressed) {
+        const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT
+                      : ev->button() == Qt::LeftButton ? XJS_LIST_BUTTON_LEFT : -1;
+        if (btn >= 0 && btn == m_previewPressButton) {
+            const QPointF cp = ContentPos(ev->position());
+            const QRectF pvCanvas = PreviewPluginCanvasRect();
+            const bool inside = !pvCanvas.isEmpty() && pvCanvas.contains(cp);
+            const QPointF local = inside ? cp - pvCanvas.topLeft() : QPointF();
+            SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_UP : XJS_LIST_INPUT_UP,
+                          XJS_PAINT_SCOPE_PREVIEW, -1, -1, inside ? local : QPointF(), btn, 0,
+                          ev->modifiers());
+            if (inside) {
+                SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_CLICK : XJS_LIST_INPUT_CLICK,
+                              XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, btn, 0, ev->modifiers());
+            } else {
+                m_previewPointerIn = false;
+            }
+            m_previewPressed = false;
+            m_previewPressButton = 0;
+            ev->accept();
+            return;
+        }
+    }
+    /* 路径面包屑松开配对：先取走清零（不跨笔残留），同一目标才触发 */
+    if (m_pathBarPressed != -99) {
+        const int pressedVal = m_pathBarPressed;
+        m_pathBarPressed = -99;
+        if (ev->button() == Qt::LeftButton) {
+            const int nowVal = m_win.PathBarHitAt(ContentPos(ev->position()));
+            if (nowVal == pressedVal && (pressedVal == -2 || pressedVal >= 0)) {
+                PathBarActivate(pressedVal, ev->globalPosition().toPoint());
+            }
+            setCursor(Qt::PointingHandCursor);
+            ev->accept();
+            return;
+        }
+    }
+    {
+        const QPointF cp = ContentPos(ev->position());
+        const QRectF lr = m_win.CurrentLayout().list;
+        const bool inside = lr.contains(cp);
+        if (ChartListActive()) {
+            if (m_chartSbDrag && ev->button() == Qt::LeftButton) {
+                ChartScrollbarRelease();
+                ev->accept();
+                return;
+            }
+            if (inside) {
+                const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT
+                              : ev->button() == Qt::MiddleButton ? XJS_LIST_BUTTON_MIDDLE
+                                                                 : XJS_LIST_BUTTON_LEFT;
+                const QPointF cpt = ChartBlockPoint(cp, lr);
+                SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_UP : XJS_LIST_INPUT_UP,
+                              XJS_PAINT_SCOPE_BLOCK, -1, -1, cpt, btn, 0, ev->modifiers());
+                if (m_listPressedInList && !m_listPressRowMode && m_listPressButton == btn)
+                    SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_CLICK : XJS_LIST_INPUT_CLICK,
+                                  XJS_PAINT_SCOPE_BLOCK, -1, -1, cpt, btn, 0, ev->modifiers());
+                m_listPressedInList = false;
+                ev->accept();
+                return;
+            }
+            m_listPressedInList = false;
+        } else if (m_listPressedInList && m_listPressRowMode && PluginHost::Instance().HasListInput()) {
+            if (inside) {
+                const int hr = m_win.RowAtPoint(cp);
+                if (hr >= 0 && hr == m_listPressRow) {
+                    const QRectF rr = m_win.RowRectForIndex(hr);
+                    const int fid = m_win.RowFileIdAt(hr);
+                    const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT : XJS_LIST_BUTTON_LEFT;
+                    SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_UP : XJS_LIST_INPUT_UP,
+                                  XJS_PAINT_SCOPE_ROW, hr, fid, cp - rr.topLeft(), btn, 0, ev->modifiers());
+                    if (m_listPressButton == btn)
+                        SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_CLICK : XJS_LIST_INPUT_CLICK,
+                                      XJS_PAINT_SCOPE_ROW, hr, fid, cp - rr.topLeft(), btn, 0, ev->modifiers());
+                }
+            }
+            m_listPressedInList = false;
+            m_listPressRowMode = false;
+        }
+    }
     if (!m_splitter.Preview()) {
         int px = 0, py = 0;
         const bool inside = PluginPanelPoint(ContentPos(ev->position()), &px, &py);
@@ -6233,7 +6646,37 @@ void XjsHostWindow::mouseReleaseEvent(QMouseEvent* ev) {
     if (m_win.EmptyScopePress()) {
         const bool hit = ev->button() == Qt::LeftButton && m_win.EmptyScopeHit(ContentPos(ev->position()));
         m_win.SetEmptyScopePress(false);
-        if (hit) OpenSettingsWindow(5, true);   /* 设置-搜索匹配并滚到搜索范围卡 */
+        if (hit) {
+            QString exclRoot;
+            const QString unindexed = m_win.UnindexedScopeDir(&exclRoot);
+            if (!unindexed.isEmpty() && exclRoot.isEmpty()) {
+                /* 一键增量纳入索引：只重扫该目录根，其它盘保留；WatchScan 接管进度并在扫描完成自动重搜 */
+                QString err;
+                if (m_win.Eng().ScanFolderRoot(unindexed, &err)) {
+                    WatchScan();
+                    m_win.SetStatusText(QStringLiteral("已开始将此目录加入索引，扫描完成后自动刷新…"));
+                } else {
+                    m_win.SetStatusText(QStringLiteral("加入索引失败：") + err);
+                }
+            } else if (!unindexed.isEmpty() &&
+                       exclRoot.compare(unindexed, XjsPathCaseSensitivity()) == 0) {
+                /* 目录自身被直接排除：先移出这条排除规则再增量扫描（上级排除不擅动，走设置页） */
+                QString err;
+                if (!m_win.Eng().RemoveExcludedDir(unindexed, &err)) {
+                    m_win.SetStatusText(QStringLiteral("移出排除失败：") + err);
+                } else if (!m_win.Eng().ScanFolderRoot(unindexed, &err)) {
+                    m_win.SetStatusText(QStringLiteral("加入索引失败：") + err);
+                    OpenSettingsWindow(8);   /* 移出排除成功但扫描失败：给索引设置页手动处理 */
+                } else {
+                    WatchScan();
+                    m_win.SetStatusText(QStringLiteral("已移出排除并开始索引此目录，完成后自动刷新…"));
+                }
+            } else if (!unindexed.isEmpty()) {
+                OpenSettingsWindow(8);   /* 上级排除目录命中：打开设置-索引页由用户决定排除规则 */
+            } else {
+                OpenSettingsWindow(5, true);   /* 设置-搜索匹配并滚到搜索范围卡 */
+            }
+        }
         update();
         ev->accept();
         return;
@@ -6525,6 +6968,38 @@ void XjsHostWindow::mouseDoubleClickEvent(QMouseEvent* ev) {
         ev->accept();
         return;
     }
+    /* 预览插件画布：双击转给插件 PREVIEW scope */
+    if (ev->button() == Qt::LeftButton) {
+        const QPointF cp = ContentPos(ev->position());
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        if (!pvCanvas.isEmpty() && pvCanvas.contains(cp)) {
+            SendListInput(XJS_LIST_INPUT_DBLCLICK, XJS_PAINT_SCOPE_PREVIEW, -1, -1,
+                          cp - pvCanvas.topLeft(), XJS_LIST_BUTTON_LEFT, 0, ev->modifiers());
+            ev->accept();
+            return;
+        }
+    }
+    {
+        const QPointF cp = ContentPos(ev->position());
+        const QRectF lr = m_win.CurrentLayout().list;
+        if (lr.contains(cp)) {
+            if (ChartListActive()) {
+                const QPointF cpt = ChartBlockPoint(cp, lr);
+                SendListInput(XJS_LIST_INPUT_DBLCLICK, XJS_PAINT_SCOPE_BLOCK, -1, -1,
+                              cpt, 0, 0, ev->modifiers());
+                ev->accept();
+                return;
+            }
+            if (PluginHost::Instance().HasListInput()) {
+                const int hr = m_win.RowAtPoint(cp);
+                if (hr >= 0) {
+                    const QRectF rr = m_win.RowRectForIndex(hr);
+                    SendListInput(XJS_LIST_INPUT_DBLCLICK, XJS_PAINT_SCOPE_ROW, hr,
+                                  m_win.RowFileIdAt(hr), cp - rr.topLeft(), 0, 0, ev->modifiers());
+                }
+            }
+        }
+    }
     if (ev->button() != Qt::LeftButton) {
         QWidget::mouseDoubleClickEvent(ev);
         return;
@@ -6554,6 +7029,7 @@ void XjsHostWindow::mouseDoubleClickEvent(QMouseEvent* ev) {
     /* 表头双击：手柄 = 按内容自适应列宽；普通列 = 第二击同单击“按下待定、松开翻转排序”
        （DblClick 不再走 mousePressEvent，不补一次按下表头连点两次只会翻转一次）。 */
     if (DL.listHead.contains(dp)) {
+        if (ChartListActive()) { ev->accept(); return; }   /* 图表视图: 表头带归插件画布 */
         const int h = m_win.ColumnHandleAt(dp);
         m_win.ColumnCancelGesture();
         if (h >= 0) {
@@ -6644,6 +7120,41 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
         update();
         ev->accept();
         return;
+    }
+    /* 预览插件画布：滚轮事件交给插件（画布内不滚动宿主页面/不缩放列表） */
+    {
+        const QPointF cp = ContentPos(ev->position());
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        if (!pvCanvas.isEmpty() && pvCanvas.contains(cp)) {
+            SendListInput(XJS_LIST_INPUT_WHEEL, XJS_PAINT_SCOPE_PREVIEW, -1, -1,
+                          cp - pvCanvas.topLeft(), 0, ev->angleDelta().y(), ev->modifiers());
+            ev->accept();
+            return;
+        }
+    }
+    /* 整块图表视图：脚本声明了内容高且超出视口 → 滚轮滚动自绘页 (并通知插件 scroll 事件);
+       不可滚动时照旧把 WHEEL 转给插件 (脚本自己处理)。行滚动/视图缩放都不作用到隐藏的行列。 */
+    if (ChartListActive()) {
+        const QPointF cp = ContentPos(ev->position());
+        const QRectF lr = m_win.CurrentLayout().list;
+        if (lr.contains(cp)) {
+            const QPointF cpt = ChartBlockPoint(cp, lr);
+            if (m_win.ChartScrollable()) {
+                const int ay = ev->angleDelta().y();
+                const int pd = ev->pixelDelta().y();
+                const qreal dy = ay != 0 ? -qreal(ay) / 120.0 * 72.0
+                                         : (pd != 0 ? -qreal(pd) : 0.0);
+                if (dy != 0.0) {
+                    ApplyChartScroll(m_win.ChartScrollY() + dy);
+                    ev->accept();
+                    return;
+                }
+            }
+            SendListInput(XJS_LIST_INPUT_WHEEL, XJS_PAINT_SCOPE_BLOCK, -1, -1,
+                          cpt, 0, ev->angleDelta().y(), ev->modifiers());
+            ev->accept();
+            return;
+        }
     }
     {
         int px = 0, py = 0;
@@ -6789,9 +7300,54 @@ void XjsHostWindow::StartUpdateCheck() {
         ShowToast(Tr(QStringLiteral("更新.检查中")));
 }
 
+/* 路径面包屑跳转：目录胶囊链 = 先摘旧路径胶囊再设单目录新值（保留其它筛选胶囊与尾词）；
+   裸路径文本链 = 直接替换尾词路径文本。最后统一重搜。 */
+void XjsHostWindow::PathBarGoTo(const QString& targetDir) {
+    const QString target = targetDir.trimmed();
+    if (target.isEmpty()) return;
+    bool hadPathTag = false;
+    for (int i = m_win.Tags().items.size() - 1; i >= 0; --i) {
+        if (m_win.Tags().items[i].dim == TD_PATH) {
+            m_win.RemoveTagRange(i, i + 1);
+            hadPathTag = true;
+        }
+    }
+    if (hadPathTag) {
+        TagsRemoved(0, INT_MAX);
+        m_win.SetPathTags(QStringList{ target });
+    } else {
+        m_win.SetTailText(target);
+    }
+    StartSearch(true);
+    update();
+}
+
+void XjsHostWindow::PathBarActivate(int hitVal, const QPoint& anchorGlobal) {
+    if (hitVal >= 0) {
+        const QString target = m_win.PathBarSegPathAt(hitVal);
+        PathBarGoTo(target);
+        return;
+    }
+    if (hitVal != -2 || m_win.PathBarHiddenPaths().isEmpty()) return;
+    QVector<MenuItem> items;
+    items.reserve(m_win.PathBarHiddenPaths().size());
+    for (int i = 0; i < m_win.PathBarHiddenPaths().size(); ++i) {
+        items.push_back({i + 1, m_win.PathBarHiddenLabels().value(i), QString(), false, false, false, false, MenuIcon::Folder});
+    }
+    const QVector<QString> paths = m_win.PathBarHiddenPaths();
+    auto* m = XjsMenu::Show(this, anchorGlobal, items, 180);
+    m_lastMenu = m;
+    m->onActivate = [this, paths](int id) {
+        const int idx = id - 1;
+        if (idx >= 0 && idx < paths.size()) PathBarGoTo(paths.at(idx));
+    };
+}
+
 /* 搜索口径变更后重跑当前词（现有版改设置后立即按新口径刷新结果） */
 void XjsHostWindow::RequeryNow() {
-    if (m_win.Text().isEmpty() && !m_win.HasTags()) { update(); return; }
+    /* 空词也走 StartSearch：emptyShowsAll 开关双向切换都要当场清列表或跑全量；
+       StartSearch 内部自判未启用空词显示全部时不发查询。 */
+    const LangScope ls(m_session.Cfg().language);
     StartSearch(true, false);   /* 设置变更后的程序重跑，不进历史 */
     update();
 }
@@ -6836,11 +7392,15 @@ void XjsHostWindow::ApplyProfileName(const QString& name) {
 
 void XjsHostWindow::PersistConfig() {
     m_session.PersistConfig(m_win.Text());   /* 参照 XjsCfgSaveProfiles：保存时采集当前输入词 */
+    /* 进程默认种子/镜像始终跟主窗当前档案走；子窗档案落盘不碰 winCfg，互不串扰。 */
+    if (m_session.ProfileId() == QLatin1String("main"))
+        App::Get().winCfg = m_session.Cfg();
 }
 
 void XjsHostWindow::ApplySidebarVisible(bool on) {
     Cfg().showSidebar = on;
-    App::Get().winCfg.showSidebar = on;   /* 新窗口以最后一次设置值为种子 */
+    if (m_session.ProfileId() == QLatin1String("main"))
+        App::Get().winCfg.showSidebar = on;   /* 仅主窗镜像更新进程默认种子 */
     m_win.SetShowSidebar(on);
     PersistConfig();
     update();
@@ -6871,8 +7431,81 @@ void XjsHostWindow::ApplyUiZoom(int tenths) {
     update();
 }
 
+void XjsHostWindow::LoadProfileSkin() {
+    const QString path = FindSkinFile(m_session.Cfg().skinName);
+    Skin pal;
+    QString err;
+    if (!path.isEmpty() && LoadSkin(path, &pal, &err)) m_win.SetSkin(pal);
+    QPalette qp = palette();
+    qp.setColor(QPalette::Window, m_win.SkinColors().bg1);
+    setPalette(qp);
+    m_frameValid = false;
+}
+
+void XjsHostWindow::SyncGlobalSkinMirror() {
+    App::Get().skin = m_win.SkinColors();
+    App::Get().skinName = m_session.Cfg().skinName;
+}
+
+bool XjsHostWindow::ApplySkinByName(const QString& name) {
+    const QString path = FindSkinFile(name);
+    if (path.isEmpty()) return false;
+    Skin pal;
+    QString err;
+    if (!LoadSkin(path, &pal, &err)) return false;   /* 解析失败 = 皮肤不动 */
+
+    m_win.SetSkin(pal);
+    m_session.Cfg().skinName = name;
+    QPalette qp = palette();
+    qp.setColor(QPalette::Window, pal.bg1);
+    setPalette(qp);
+    m_win.RefreshPreviewSkin();   /* 预览 Markdown 用本窗新皮肤色重排（不重读磁盘） */
+    m_frameValid = false;         /* 作废背缓冲局部贴回快路径，下一帧整窗重画 */
+    PersistConfig();              /* 只写本窗档案（qt_windows.json 对应条目） */
+
+    /* 全局 App::skin 仅是“当前前台窗皮肤”的镜像（供顶层菜单等未自绑定弹层取色）：
+       只有本窗或本窗的设置窗在前台时才更新它；其它窗口色板自持，永不受此影响。 */
+    QWidget* active = QApplication::activeWindow();
+    QWidget* sw = SettingsWindowService::Instance().VisibleWidget();
+    if (isActiveWindow() || (sw && active == sw &&
+                             SettingsWindowService::Instance().IsVisibleForOwner(this)))
+        SyncGlobalSkinMirror();
+
+    if (m_atMenu) m_atMenu->SetSkin(m_win.SkinColors());
+    if (m_listInputs) m_listInputs->RefreshSkin();
+    if (m_toast.Visible()) SyncToastOverlay();
+    NotifyPluginSkinChanged();    /* EVT_SKIN 携带本窗令牌，插件按所属窗取色 */
+    SettingsWindowService::Instance().RefreshIfOwner(this);
+    update();
+    return true;
+}
+
+bool XjsHostWindow::ApplyLanguageByName(const QString& lang) {
+    QString err;
+    /* 每窗语言只进共享语言包缓存，不替换进程默认表；语言包不可用 = 不改。 */
+    if (!EnsureLanguagePack(lang, &err)) return false;
+    const QString norm = lang.trimmed().isEmpty() ? QStringLiteral("auto") : lang.trimmed();
+    m_session.Cfg().language = norm;
+    setProperty("xjsLanguage", norm);
+    PersistConfig();   /* 只写本窗档案（qt_windows.json 对应条目） */
+    if (m_session.ProfileId() == QLatin1String("main")) {
+        /* 主窗额外认领进程默认语言表与原生菜单栏，供未绑定窗口的进程级文案读取；
+           子窗换语言不碰全局，别的窗口仍按各自档案解析。 */
+        App::Get().winCfg.language = norm;
+        const QString lp = FindLanguageFile(EffectiveLanguageCode(norm));
+        QString lerr;
+        if (!lp.isEmpty()) LoadLanguage(lp, &lerr);
+        const LangScope ls(norm);
+        RefreshNativeMenuBar();
+    }
+    RefreshStatusText();   /* 内部带本窗 LangScope，缓存文字按新语言重算 */
+    if (m_atMenu) m_atMenu->update();
+    update();
+    return true;
+}
+
 void XjsHostWindow::NotifyPluginSkinChanged() {
-    PluginHost::Instance().NotifySkinChanged();
+    PluginHost::Instance().NotifySkinChanged(m_pluginToken);
 }
 
 QPointF XjsHostWindow::ContentPos(const QPointF& clientDip) const {
@@ -6982,6 +7615,7 @@ void XjsHostWindow::ClearHostHover() {
     m_win.SetColumnHover(-1);
     m_win.ClearHover();
     StopPreviewScrollbarTrack();
+    ResetPreviewPointerState(true);
     if (m_modeDlg.Active()) m_modeDlg.ClearSbHover();
     if (m_props.Active()) m_props.ClearHover();
     update();
@@ -6992,13 +7626,15 @@ void XjsHostWindow::ClearHostHover() {
    进入与移动事件，在指针落到子控件时清掉宿主悬停态，不依赖各插件自己回传。 */
 bool XjsHostWindow::eventFilter(QObject* obj, QEvent* ev) {
     /* 模态覆盖层可见期间：插件面板内任何子控件 show/调层序，都把原生覆盖子窗重新 raise 回最顶 */
-    if (m_modalOverlay && m_modalOverlay->isVisible() && m_pluginPanelWidget &&
-        obj && obj->isWidgetType()) {
+    if (m_pluginPanelWidget && obj && obj->isWidgetType()) {
         const QEvent::Type t = ev->type();
         if (t == QEvent::Show || t == QEvent::ZOrderChange) {
             for (QObject* p = obj; p && p != this; p = p->parent()) {
                 if (p == m_pluginPanelWidget) {
-                    QTimer::singleShot(0, this, [this]() { RaiseModalOverlay(); });
+                    QTimer::singleShot(0, this, [this]() {
+                        if (m_dimOverlay && m_dimOverlay->isVisible()) RaiseHostOverlays();
+                        else if (m_modalOverlay && m_modalOverlay->isVisible()) RaiseModalOverlay();
+                    });
                     break;
                 }
             }
@@ -7019,6 +7655,7 @@ bool XjsHostWindow::eventFilter(QObject* obj, QEvent* ev) {
 }
 
 void XjsHostWindow::leaveEvent(QEvent* ev) {
+    if (m_win.PathBarHover() != -1) { m_win.SetPathBarHover(-1); update(); }
     if (m_toast.ClearHover() && m_toastOverlay && m_toastOverlay->isVisible())
         m_toastOverlay->update();
     ClearHostHover();
@@ -7034,6 +7671,7 @@ void XjsHostWindow::resizeEvent(QResizeEvent* ev) {
         PluginHost::Instance().PanelEvent(PluginToken(), XJS_PANEL_RESIZE, 0, 0);
     }
     SyncModalOverlay();   /* 覆盖层铺满整窗：几何跟着客户区走 */
+    SyncDimOverlay();     /* 失焦暗化叠层同样铺满客户区 */
     AtMenuPlace();
     QWidget::resizeEvent(ev);
 }
@@ -7101,18 +7739,9 @@ void XjsHostWindow::changeEvent(QEvent* ev) {
         /* 失活时鼠标松开可能收不到：所有拖动/待定统一收口，避免回到前台后继续跟手或误结账 */
         if (!active) CancelDeadGestures();
         if (active) {
-            /* 参照 XjsSearchWindow::Enter/SyncSkin：每窗皮肤真值在 m_session.Cfg().skinName；
-               激活时若全局镜像不同，载入本窗皮肤并只重绘本窗（弹窗/菜单取当前窗色）。 */
-            if (m_session.Cfg().skinName != App::Get().skinName) {
-                const QString sk = FindSkinFile(m_session.Cfg().skinName);
-                QString skErr;
-                if (!sk.isEmpty() && LoadSkin(sk, &App::Get().skin, &skErr)) {
-                    App::Get().skinName = m_session.Cfg().skinName;
-                    update();
-                    if (m_toast.Visible()) SyncToastOverlay();
-                    SettingsWindowService::Instance().RefreshIfOwner(this);
-                }
-            }
+            /* 本窗色板 m_win 自持，激活不重载本窗皮肤；只把当前激活窗的皮肤同步进全局镜像
+               （供顶层菜单等未自绑定弹层取色），后台窗口颜色不变。 */
+            SyncGlobalSkinMirror();
             m_win.SetCaretOn(true);
         }
         /* 设置窗是主窗的 owned 窗（参照口径）：主窗被点回来时 owned 窗仍要在上面。
@@ -7121,6 +7750,7 @@ void XjsHostWindow::changeEvent(QEvent* ev) {
         if (active) {
             SettingsWindowService::Instance().RaiseIfOwner(this);
         }
+        SyncDimOverlay();
     }
 #ifdef Q_OS_WIN
     /* Qt 在状态切换时会用自身 flags 重设原生窗口，补回的置顶位可能被清掉；
@@ -7171,6 +7801,9 @@ void XjsHostWindow::FocusLostAction() {
    - 前台落在本进程另一扇窗（设置窗/模式框/主窗/对话框）属应用内切换，
      Qt 的 ActivationChange 可靠送达，由 changeEvent 收口，这里不重复判。 */
 void XjsHostWindow::ForegroundWatchTick() {
+    /* 失焦暗化叠层兜底对拍：popup 菜单（含 WA_ShowWithoutActivating 不发焦点切换的）开关翻转
+       DimInactiveNow() 判据时，保证最多一拍内收敛，整窗要么统一暗、要么统一不暗。 */
+    if ((m_dimOverlay && m_dimOverlay->isVisible()) != DimInactiveNow()) SyncDimOverlay();
     if (isMinimized()) { m_fgWatch.stop(); return; }   /* 最小化自停：前台兜底拍没有意义 */
 #ifdef Q_OS_WIN
     if (m_exitState.BlurClosing() || m_exitState.QuitRequested()) return;
@@ -7216,6 +7849,7 @@ void XjsHostWindow::showEvent(QShowEvent* ev) {
     /* 前台兜底拍随可见期起停；“这一轮有没有真拿到过前台”在 show 时清零重记 */
     m_fgSeen = false;
     if (!m_fgWatch.isActive()) m_fgWatch.start();
+    SyncDimOverlay();
     QWidget::showEvent(ev);
 #if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
     /* 平台外观原语：Windows = DWM 圆角/投影，macOS = contentView 层圆角裁剪。 */
@@ -7506,7 +8140,7 @@ void XjsHostWindow::PropertiesKey(QKeyEvent* ev) {
 }
 
 void XjsHostWindow::RenderPropertiesCard(QPainter& p) {
-    m_props.Paint(p, m_win.WidthDip(), m_win.HeightDip());
+    m_props.Paint(p, m_win.WidthDip(), m_win.HeightDip(), m_win.SkinColors());
 }
 
 void XjsHostWindow::PropertiesRunAction(PropsCard::Action action) {
@@ -7597,21 +8231,10 @@ void XjsHostWindow::ShowCrashPrompt(const QString& path) {
         return;
     }
     m_ask.Begin(ConfirmAskKind::CrashPrompt);
-    m_ask.SetCrash(path, text);
+    m_ask.SetCrash(path);
     m_confirm.Open(Tr(QStringLiteral("崩溃.提示标题")),
                    Fmt(Tr(QStringLiteral("崩溃.提示说明")), {QFileInfo(path).fileName()}),
-                   Tr(QStringLiteral("崩溃.查看发送")), Tr(QStringLiteral("崩溃.暂不发送")), true,
-                   XjsConfirmDialog::WideAccentStyle(), XjsBlurBackdrop(CaptureModalBackdrop()));
-    update();
-}
-
-void XjsHostWindow::ShowCrashReview(const QString& path, const QString& text) {
-    if (path.isEmpty() || m_confirm.Active()) return;
-    m_ask.Begin(ConfirmAskKind::CrashReview);
-    m_ask.SetCrash(path, text);
-    const QString shown = CrashReportService::FormatReportForDisplay(text, 1400);
-    m_confirm.Open(Tr(QStringLiteral("崩溃.内容标题")), shown,
-                   Tr(QStringLiteral("崩溃.发送")), Tr(QStringLiteral("崩溃.不发送")), true,
+                   Tr(QStringLiteral("崩溃.发送")), Tr(QStringLiteral("崩溃.暂不发送")), true,
                    XjsConfirmDialog::WideAccentStyle(), XjsBlurBackdrop(CaptureModalBackdrop()));
     update();
 }
@@ -7641,7 +8264,7 @@ void XjsHostWindow::CloseConfirmAsk() {
 }
 
 void XjsHostWindow::RenderConfirmAsk(QPainter& p) {
-    m_confirm.Paint(p, m_win.WidthDip(), m_win.HeightDip());
+    m_confirm.Paint(p, m_win.WidthDip(), m_win.HeightDip(), m_win.SkinColors());
 }
 
 void XjsHostWindow::ConfirmAskHoverAt(const QPointF& pt) {
@@ -7662,7 +8285,7 @@ bool XjsHostWindow::ConfirmAskRelease(const QPointF& pt) {
     if (action == 1) ConfirmAskCommit();
     else if (action == 2) {
         const ConfirmAskKind kind = m_ask.Kind();
-        if (kind == ConfirmAskKind::CrashPrompt || kind == ConfirmAskKind::CrashReview)
+        if (kind == ConfirmAskKind::CrashPrompt)
             SkipCrashReport(m_ask.CrashPath());
         CloseConfirmAsk();
     }
@@ -7679,7 +8302,6 @@ void XjsHostWindow::ConfirmAskCommit() {
     const QString fbkSentence = m_ask.Sentence();
     const QString fbkChain = m_ask.Chain();
     const QString crashPath = m_ask.CrashPath();
-    const QString crashText = m_ask.CrashText();
     CloseConfirmAsk();
     if (kind == ConfirmAskKind::OpenMulti) {
         for (int id : ids) OpenFileId(id);
@@ -7695,8 +8317,6 @@ void XjsHostWindow::ConfirmAskCommit() {
     } else if (kind == ConfirmAskKind::UrlRun) {
         if (!askPath.isEmpty()) OpenUrlRunTarget(askPath);
     } else if (kind == ConfirmAskKind::CrashPrompt) {
-        ShowCrashReview(crashPath, crashText);
-    } else if (kind == ConfirmAskKind::CrashReview) {
         SendCrashReport(crashPath);
     }
 }
@@ -7786,11 +8406,18 @@ void XjsHostWindow::AliasDeleteSelection() {
         m_alias.Edit().selStart = m_alias.Edit().selEnd = -1;
         return;
     }
+    AliasClearError();
     TextEditOps::DeleteSelection(m_alias.Edit());
     AliasEnsureCaretVisible();
 }
 
+void XjsHostWindow::AliasClearError() {
+    if (!m_alias.ErrorShowing()) return;
+    m_alias.ClearError(m_win.WidthDip(), m_win.HeightDip());
+}
+
 void XjsHostWindow::AliasInputText(const QString& t) {
+    AliasClearError();
     AliasDeleteSelection();
     TextEditOps::Insert(m_alias.Edit(), t, false);
     m_alias.Edit().preedit.clear();
@@ -7948,6 +8575,7 @@ bool XjsHostWindow::AliasKey(QKeyEvent* ev) {
     if (key == Qt::Key_Home) { AliasCaretTo(0, shift); return true; }
     if (key == Qt::Key_End) { AliasCaretTo(m_alias.Edit().text.size(), shift); return true; }
     if (key == Qt::Key_Backspace) {
+        AliasClearError();
         TextEditOps::DeleteBackward(m_alias.Edit());
         m_alias.Edit().preedit.clear();
         m_alias.Edit().caretOn = true;
@@ -7956,6 +8584,7 @@ bool XjsHostWindow::AliasKey(QKeyEvent* ev) {
         return true;
     }
     if (key == Qt::Key_Delete) {
+        AliasClearError();
         TextEditOps::DeleteForward(m_alias.Edit());
         m_alias.Edit().preedit.clear();
         m_alias.Edit().caretOn = true;
@@ -7970,6 +8599,10 @@ bool XjsHostWindow::AliasKey(QKeyEvent* ev) {
 
 void XjsHostWindow::AliasAskCommit() {
     if (!m_alias.Active()) return;
+    if (m_alias.Purpose() == 2) {
+        CommitRenameAsk();
+        return;
+    }
     if (m_alias.Purpose() == 1) {
         /* 添加到收藏的回执（参照 main.cpp 的 WM_INPUT_DONE + TAGCFG_FAV）：空内容与取消同义；
            同句已在收藏里也要有回声，不然用户以为收上了 */
@@ -8004,8 +8637,23 @@ void XjsHostWindow::AliasAskCommit() {
     update();
 }
 
+void XjsHostWindow::CommitRenameAsk() {
+    if (!m_alias.Active() || m_alias.Purpose() != 2) return;
+    const int fileId = m_alias.Ids().value(0, -1);
+    QString why;
+    if (fileId >= 0 && m_win.RenameApply(fileId, m_alias.Edit().text, &why)) {
+        CloseAliasAsk();
+        return;
+    }
+    if (why.isEmpty()) why = Fmt(Tr(QStringLiteral("状态栏.重命名失败")), { QStringLiteral("?") });
+    m_alias.SetError(why, m_win.WidthDip(), m_win.HeightDip());
+    m_alias.Edit().caretOn = true;
+    AliasEnsureCaretVisible();
+    update();
+}
+
 void XjsHostWindow::RenderAliasAsk(QPainter& p) {
-    m_alias.Paint(p, m_win.WidthDip(), m_win.HeightDip());
+    m_alias.Paint(p, m_win.WidthDip(), m_win.HeightDip(), m_win.SkinColors());
 }
 
 void XjsHostWindow::AliasAskHoverAt(const QPointF& pt) {
@@ -8332,7 +8980,7 @@ void XjsHostWindow::ModeDlgSave() {
 }
 
 void XjsHostWindow::RenderModeDlg(QPainter& p) {
-    m_modeDlg.Paint(p, m_win.WidthDip(), m_win.HeightDip());
+    m_modeDlg.Paint(p, m_win.WidthDip(), m_win.HeightDip(), m_win.SkinColors());
 }
 
 void XjsHostWindow::DevDeleteAskKey(int key, bool shift) {
@@ -8342,7 +8990,7 @@ void XjsHostWindow::DevDeleteAskKey(int key, bool shift) {
 }
 
 void XjsHostWindow::RenderDeleteAsk(QPainter& p) {
-    m_del.Paint(p, m_win.WidthDip(), m_win.HeightDip());
+    m_del.Paint(p, m_win.WidthDip(), m_win.HeightDip(), m_win.SkinColors());
 }
 void XjsHostWindow::DeleteAskHoverAt(const QPointF& pt) {
     bool changed = false;
@@ -8417,6 +9065,8 @@ void XjsHostWindow::GuideStart() {
    菜单是独立的 Qt::Popup 顶层窗，部分平台会把 owner 标成失活；那不算"切到别的程序"，
    否则一拉菜单整窗就变暗。 */
 bool XjsHostWindow::DimInactiveNow() const {
+    if (m_dimPreviewMode > 0) return isVisible();
+    if (m_dimPreviewMode < 0) return false;
     if (!m_session.Cfg().dimInactive) return false;
     if (isActiveWindow()) return false;
     if (QApplication::activePopupWidget()) return false;
@@ -8452,7 +9102,9 @@ void XjsHostWindow::PrepareFirstFrame() {
     if (!m_canvas.P().isActive()) return;
     const bool caretWasOn = m_win.CaretOn();
     m_win.SetCaretOn(false);
+    PluginHost::Instance().BeginListPaintFrame(m_pluginToken);
     m_win.Paint(m_canvas);
+    PluginHost::Instance().EndListPaintFrame(m_pluginToken);
     m_win.SetCaretOn(caretWasOn);
     m_canvas.End();
     m_frameValid = true;
@@ -8490,7 +9142,14 @@ void XjsHostWindow::ScheduleRevealAfterFirstFrame() {
     });
 }
 
+bool XjsHostWindow::event(QEvent* ev) {
+    /* 事件内构建的菜单项/提示/状态文案统一按本窗语言解析；退出作用域自动恢复。 */
+    const LangScope ls(m_session.Cfg().language);
+    return QWidget::event(ev);
+}
+
 void XjsHostWindow::paintEvent(QPaintEvent* ev) {
+    NotifyListAreaResizeIfNeeded();
     /* D-453：局部失效（光标相位、状态栏数字、Toast 等）不必整窗重画。
        背缓冲里已有同尺寸整帧时，直接把它按裁剪区贴回 —— 一次 blit 代替 7ms 全量重绘。 */
     const QRect dirty = ev->rect();
@@ -8502,8 +9161,6 @@ void XjsHostWindow::paintEvent(QPaintEvent* ev) {
         {
             QPainter fast(this);
             fast.drawImage(0, 0, m_canvas.Image());
-            if (DimInactiveNow())
-                fast.fillRect(rect(), QColor(0, 0, 0, dims::kInactiveDimAlpha));
             PaintSearchCaret(fast);
         }
         if (m_win.PreviewPending() && !m_previewPoll.isActive()) m_previewPoll.start();
@@ -8511,9 +9168,9 @@ void XjsHostWindow::paintEvent(QPaintEvent* ev) {
         return;
     }
     m_warmFirstFrame = false;
-    /* 背缓冲只含“画布内”内容：灯箱 / 失焦暗化 / 各模态卡 / 引导都在覆盖子控件或窗口表面叠层，
-       不进背缓冲，所以局部贴回快路径不受它们影响。 */
-    if (sameCanvas && dirty != rect() && !DimInactiveNow()) {
+    /* 背缓冲只含“画布内”内容：失焦暗化与灯箱 / 各模态卡 / Toast / 引导都在独立覆盖子控件上，
+       不进背缓冲，因此任何局部 update（状态栏、滚动条窄带、光标等）都不会把暗化擦掉。 */
+    if (sameCanvas && dirty != rect()) {
         QPainter fast(this);
         fast.setClipRect(dirty);
         fast.drawImage(0, 0, m_canvas.Image());
@@ -8532,33 +9189,73 @@ void XjsHostWindow::paintEvent(QPaintEvent* ev) {
        否则背缓冲里会烫一条旧光标，闪烁时还得为它整窗重绘。 */
     const bool caretWasOn = m_win.CaretOn();
     m_win.SetCaretOn(false);
+    PluginHost::Instance().BeginListPaintFrame(m_pluginToken);
     m_win.Paint(m_canvas);
+    PluginHost::Instance().EndListPaintFrame(m_pluginToken);
     m_win.SetCaretOn(caretWasOn);
     if (m_sideDrag.Dragging() && m_sideDrag.Active()) {
         const int dropIndex = SidebarGroupDropIndex(
             m_win.CurrentLayout(), m_win.PluginSidebar(), m_win.SidebarScroll(),
             m_sideDrag.Point(), m_sideDrag.Key());
-        SidebarGroupDragRender(m_canvas.P(), m_win.CurrentLayout(), App::Get().skin,
+        SidebarGroupDragRender(m_canvas.P(), m_win.CurrentLayout(), m_win.SkinColors(),
                                m_win.PluginSidebar(), m_sideDrag.Key(), dropIndex,
                                m_win.SidebarScroll(), m_sideDrag.Point());
     }
     if (m_win.PreviewPending() && !m_previewPoll.isActive()) m_previewPoll.start();
     m_canvas.End();
-
     QPainter p(this);
     p.drawImage(0, 0, m_canvas.Image());
     m_frameValid = true;      /* 这一帧已完整落在背缓冲里，后续局部失效直接贴回 */
     SnapshotVisibleRows();
-    /* 失焦暗化：macOS 原生窗口切到后台时整体压暗（设置-窗口-窗口行为可关）。
-       叠在内容之上、Toast 与灯箱之下——短提示与放大查看仍保持清晰。 */
-    if (DimInactiveNow())
-        p.fillRect(rect(), QColor(0, 0, 0, dims::kInactiveDimAlpha));
+    /* 失焦暗化不在窗口表面上画：统一由铺满客户区的 m_dimOverlay 覆盖子控件承载（见 SyncDimOverlay）。 */
     PaintSearchCaret(p);      /* 光标按本帧现算几何补画；失活时 CaretRectInWindow 自回空 */
     /* 首帧已经画进窗口表面；SQL 分组数组（全盘 58 万组约 12–19ms 的释放）和
        路径树图表 12–16ms 都放到下一帧呈现之后，不再挡这一帧的呈现。 */
     if (m_sqlReleasePending || m_aggChartPending)
         QTimer::singleShot(16, this, [this]() { FlushSqlRelease(); });
     ScheduleRevealAfterFirstFrame();
+}
+
+namespace {
+
+/* 整窗失焦暗化叠层：挂在主窗下（非 native 透明子控件），统一盖在画布与插件面板之上
+   （Toast / 灯箱 / 模态层除外）。鼠标事件完全透传，失焦点击照常落到主窗完成激活。 */
+class DimOverlayWidget : public QWidget {
+public:
+    explicit DimOverlayWidget(QWidget* parent) : QWidget(parent) {
+        setObjectName(QStringLiteral("xjsDimOverlay"));
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setFocusPolicy(Qt::NoFocus);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.fillRect(rect(), QColor(0, 0, 0, dims::kInactiveDimAlpha));
+    }
+};
+
+} // namespace
+
+void XjsHostWindow::SyncDimOverlay() {
+    if (!DimInactiveNow()) {
+        if (m_dimOverlay && m_dimOverlay->isVisible()) m_dimOverlay->hide();
+        return;
+    }
+    if (!m_dimOverlay) m_dimOverlay = new DimOverlayWidget(this);
+    if (m_dimOverlay->geometry() != rect()) m_dimOverlay->setGeometry(rect());
+    if (!m_dimOverlay->isVisible()) m_dimOverlay->show();
+    /* Z 序统一走 RaiseHostOverlays 收口：暗化层在插件面板/候选浮层之上、模态与 Toast 之下。
+       只此一层：不要另加面板内叠层，否则同一区域叠两次 alpha=56 会明显比别处暗。 */
+    RaiseHostOverlays();
+}
+
+void XjsHostWindow::DevSetDimMode(int mode) {
+    m_dimPreviewMode = mode;
+    SyncDimOverlay();
+    update();
 }
 
 void XjsHostWindow::PluginPanelEnd() {
@@ -8582,6 +9279,7 @@ QWidget* XjsHostWindow::EnsurePluginPanelWidget() {
     SyncPluginPanelWidgetGeometry();
     m_pluginPanelWidget->show();
     m_pluginPanelWidget->raise();
+    SyncDimOverlay();
     RaiseModalOverlay();
     /* 面板打开常发生在布局刚被预览可见性改写的那一拍：此时 CurrentLayout 可能仍是
        旧宽度，直接摆会压在列表上。排队到事件返回后再对一次，保证容器贴住最终预览矩形。 */
@@ -8595,6 +9293,7 @@ void XjsHostWindow::DestroyPluginPanelWidget() {
     m_pluginPanelWidget->hide();
     delete m_pluginPanelWidget;
     m_pluginPanelWidget = nullptr;
+    SyncDimOverlay();
 }
 
 void XjsHostWindow::SyncPluginPanelWidgetGeometry() {
@@ -8618,7 +9317,8 @@ void XjsHostWindow::SyncPluginPanelWidgetGeometry() {
                                            qMax(1, qRound(body.width() * z)),
                                            qMax(1, qRound(body.height() * z))));
     m_pluginPanelWidget->show();
-    RaiseModalOverlay();   /* 模态层若在显示，重新压回面板之上（原生子窗 raise 即同级 Z 序最顶） */
+    SyncDimOverlay();
+    RaiseModalOverlay();   /* 模态层若在显示，重新压回面板与暗化层之上 */
 }
 
 /* ==================== Toast 通知（右下角卡片栈） ====================
@@ -8898,12 +9598,13 @@ QPixmap XjsHostWindow::CaptureModalBackdrop() {
 }
 
 void XjsHostWindow::PaintModalOverlay(QPainter& p) {
+    const LangScope ls(m_session.Cfg().language);
     /* 原生子窗不透明：先铺满打开前整窗快照（卡片自带模糊底，引导/灯箱叠在其上） */
     if (!m_modalBackdrop.isNull())
         p.drawPixmap(QRectF(0, 0, width(), height()), m_modalBackdrop,
                      QRectF(m_modalBackdrop.rect()));
     else
-        p.fillRect(rect(), App::Get().skin.bg1);
+        p.fillRect(rect(), m_win.SkinColors().bg1);
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setRenderHint(QPainter::TextAntialiasing, true);
@@ -8913,10 +9614,10 @@ void XjsHostWindow::PaintModalOverlay(QPainter& p) {
         || m_props.Active() || m_win.GuideActive()) {
         p.save();
         p.scale(z, z);
-        if (m_del.Active()) m_del.Paint(p, W, H);
-        if (m_confirm.Active()) m_confirm.Paint(p, W, H);
-        if (m_alias.Active()) m_alias.Paint(p, W, H);
-        if (m_modeDlg.Active()) m_modeDlg.Paint(p, W, H);
+        if (m_del.Active()) m_del.Paint(p, W, H, m_win.SkinColors());
+        if (m_confirm.Active()) m_confirm.Paint(p, W, H, m_win.SkinColors());
+        if (m_alias.Active()) m_alias.Paint(p, W, H, m_win.SkinColors());
+        if (m_modeDlg.Active()) m_modeDlg.Paint(p, W, H, m_win.SkinColors());
         if (m_props.Active()) RenderPropertiesCard(p);
         if (m_win.GuideActive()) m_win.GuideRender(p);
         p.restore();
@@ -9151,7 +9852,8 @@ void XjsHostWindow::SetFileClipboard(const QStringList& paths, bool cut) {
 
 void XjsHostWindow::PaintToast(QPainter& p) {
     if (!m_toast.Visible()) return;
-    const Skin& s = App::Get().skin;
+    const LangScope ls(m_session.Cfg().language);
+    const Skin& s = m_win.SkinColors();
     const QFont tf = App::Get().UiFont(12.5, QFont::Normal);
     const QVector<ToastGeom> geoms = ToastGeoms();
     if (geoms.size() != m_toast.Count()) return;
@@ -9299,7 +10001,7 @@ void XjsHostWindow::LightboxRun(int cmd) {
 }
 
 void XjsHostWindow::PaintLightbox(QPainter& p) {
-    m_lb.Paint(p, UiZoom(), m_win.WidthDip(), m_win.HeightDip());
+    m_lb.Paint(p, UiZoom(), m_win.WidthDip(), m_win.HeightDip(), m_win.SkinColors());
 }
 
 bool XjsHostWindow::LightboxMousePress(const QPointF& pt) {
@@ -9473,6 +10175,29 @@ void XjsHostWindow::ShowAppMenu() {
                      m_win.ShowSidebar(), false, false, false, MenuIcon::None});
     items.push_back({mid::PreviewPanel, Tr(QStringLiteral("菜单.预览面板")), QStringLiteral("F4"),
                      m_win.PreviewVisible(), false, false, false, MenuIcon::None});
+    /* 整块图表视图：有 list.paint 插件注册回调才出现（插件禁用/卸载后自动消失）。
+       子菜单列出全部可用脚本，点一项写 @图表:脚本名 胶囊（不落默认文件名，视图由胶囊同步） */
+    if (PluginHost::Instance().HasListPaint()) {
+        MenuItem cv;
+        cv.title = Tr(QStringLiteral("菜单.图表视图"));
+        const QStringList scripts = PluginHost::Instance().PluginScriptNames(QStringLiteral("lua-chart"));
+        const QString cur = m_win.ChartView() ? ChartCapsuleScript() : QString();
+        if (scripts.isEmpty()) {
+            MenuItem none;
+            none.title = Tr(QStringLiteral("菜单.暂无图表脚本"));
+            none.disabled = true;
+            cv.children.push_back(none);
+        } else {
+            for (int i = 0; i < scripts.size() && i < 100; ++i) {
+                MenuItem si;
+                si.id = mid::ChartScriptBase + i;
+                si.title = scripts[i];
+                si.checked = !cur.isEmpty() && cur == scripts[i];
+                cv.children.push_back(si);
+            }
+        }
+        items.push_back(cv);
+    }
     items.push_back({0, QString(), QString(), false, false, true, false, MenuIcon::None});
     items.push_back({mid::Settings, Tr(QStringLiteral("菜单.设置")), QString(), false, false, false, false, MenuIcon::None});
     items.push_back({mid::Market, Tr(QStringLiteral("菜单.插件商城")), QString(), false, false, false, false, MenuIcon::None});
@@ -9927,6 +10652,7 @@ void XjsHostWindow::ShowAtMenu() {
 
     if (!m_atMenu) {
         m_atMenu = new AtMenuOverlay(this);
+        m_atMenu->SetSkin(m_win.SkinColors());
     }
     m_atMenu->onActivate = [this](const AtMenuRow& row) { OnAtMenuActivate(row); };
     m_atMenu->SetRows(rows);
@@ -10259,6 +10985,11 @@ QVector<TagOption> XjsHostWindow::TagOptionsFor(const InputTag& t) const {
             if (!dup) out.push_back({path, Tr(QString::fromUtf8(r.key)), sec, path});
         }
     }
+    if (t.dim == TD_CHART) {
+        /* @图表 胶囊的脚本下拉：列出 lua-chart 插件 data/scripts/*.lua（未启用/空目录 = 无候选） */
+        const QStringList scripts = PluginHost::Instance().PluginScriptNames(QStringLiteral("lua-chart"));
+        for (const QString& name : scripts) out.push_back({name, name});
+    }
     if (t.dim == TD_PLUGIN && !t.pluginId.isEmpty() && !t.tagId.isEmpty()) {
         const QVector<HostedTagOption> more =
             PluginHost::Instance().TagCandidates(t.pluginId, t.tagId);
@@ -10501,7 +11232,10 @@ void XjsHostWindow::ShowTagCandidates(int idx, bool forced) {
     }
     if (rows.isEmpty()) { AtMenuClose(); return; }
 
-    if (!m_atMenu) m_atMenu = new AtMenuOverlay(this);
+    if (!m_atMenu) {
+        m_atMenu = new AtMenuOverlay(this);
+        m_atMenu->SetSkin(m_win.SkinColors());
+    }
     m_atMenu->onActivate = [this](const AtMenuRow& row) { OnAtMenuActivate(row); };
     /* 历史行 ✕：删该条并按当前值重建候选（删空 = 浮层自然收起） */
     m_atMenu->onDelete = [this](const AtMenuRow& row) {
@@ -11574,7 +12308,287 @@ bool XjsHostWindow::ActivateContextMenuCommand(int id) {
     }
 }
 
+/* 整块图表视图 (list.paint 插件)：列表区点击/导航短路的判据。
+   插件被禁用/卸载 (HasListPaint 变假) 后自动回落正常列表，不会卡在空白页。 */
+bool XjsHostWindow::ChartListActive() const {
+    return m_win.ChartView() && PluginHost::Instance().HasListPaint();
+}
+
+/* ☰ 图表视图子菜单点脚本：写/改 @图表:脚本名 胶囊并重搜 —— 视图开关由 SyncChartCapsule 按胶囊同步，
+   不再拿配置里的默认脚本直接开图（没有胶囊就不跑任何脚本）。 */
+void XjsHostWindow::ApplyChartScript(const QString& script) {
+    const QString name = script.trimmed();
+    if (name.isEmpty()) return;
+    if (m_win.IsEditingTag()) {
+        const TagStrip& tse = m_win.Tags();
+        const bool chartEdit = tse.editIndex >= 0 && tse.editIndex < tse.items.size()
+                               && tse.items[tse.editIndex].dim == TD_CHART;
+        m_win.CloseTagEdit(chartEdit);   /* 正在改 @图表 胶囊 = 半句作废由菜单值覆盖；别的胶囊照常收口提交 */
+    }
+    if (m_atMenu && m_atMenu->isVisible()) AtMenuClose();
+    TagStrip& ts = m_win.Tags();
+    int at = -1;
+    for (int i = 0; i < ts.items.size(); ++i)
+        if (ts.items[i].dim == TD_CHART) { at = i; break; }
+    if (at >= 0) {
+        for (int i = ts.items.size() - 1; i > at; --i)
+            if (ts.items[i].dim == TD_CHART) ts.Remove(i);   /* 历史数据/外部注入残留的多颗图表胶囊收敛成一颗 */
+        InputTag& t = ts.items[at];
+        t.value = name;
+        t.bad = false;
+        TagClearDisplayOverride(t);
+        TagHistoryRemember(t, name, TagEffectiveMatch(t, m_win.Mode()));
+        m_win.RefreshTagsLayout();
+        m_win.UndoRecord();
+    } else {
+        m_win.AddTag(TD_CHART, name);   /* 链尾追加一颗 @图表:脚本名 */
+        if (!m_win.Tags().items.isEmpty()) {
+            InputTag& t = m_win.Tags().items.last();
+            TagHistoryRemember(t, name, TagEffectiveMatch(t, m_win.Mode()));
+        }
+    }
+    m_win.SetChartScrollY(0);
+    m_chartCapsuleScript.clear();   /* 切视图/换页统一交给 SyncChartCapsule 按新胶囊判定 */
+    StartSearch(true);
+    FocusSearch(true);
+    update();
+}
+
+/* @图表:<脚本> 胶囊：已收口且值非空才算数；正在就地编辑的那颗不生效（收口后才进页） */
+QString XjsHostWindow::ChartCapsuleScript() const {
+    const TagStrip& ts = m_win.Tags();
+    for (int i = 0; i < ts.items.size(); ++i) {
+        const InputTag& t = ts.items[i];
+        if (t.dim != TD_CHART || i == ts.editIndex) continue;
+        const QString v = t.value.trimmed();
+        if (!v.isEmpty()) return v;
+    }
+    return QString();
+}
+
+bool XjsHostWindow::HasChartCapsule() const {
+    for (const InputTag& t : m_win.Tags().items)
+        if (t.dim == TD_CHART) return true;
+    return false;
+}
+
+void XjsHostWindow::SyncChartCapsule() {
+    const QString script = ChartCapsuleScript();
+    if (script == m_chartCapsuleScript) return;
+    const bool had = !m_chartCapsuleScript.isEmpty();
+    m_chartCapsuleScript = script;
+    if (!script.isEmpty()) {
+        /* 胶囊进来 = 整块自绘页（插件没在位时 ChartListActive 自然回落普通列表） */
+        if (PluginHost::Instance().HasListPaint() && !m_win.ChartView())
+            SetPluginBlockMode(true);
+    } else if (had && m_win.ChartView()) {
+        /* 胶囊被摘掉 / 改成空 = 退出自绘页 */
+        SetPluginBlockMode(false);
+    }
+}
+
+void XjsHostWindow::RemoveChartCapsulesQuiet() {
+    TagStrip& ts = m_win.Tags();
+    bool any = false;
+    for (const InputTag& t : ts.items)
+        if (t.dim == TD_CHART) { any = true; break; }
+    if (!any) {
+        m_chartCapsuleScript.clear();
+        return;
+    }
+    if (m_win.IsEditingTag() && ts.editIndex >= 0 && ts.editIndex < ts.items.size()
+        && ts.items[ts.editIndex].dim == TD_CHART)
+        m_win.CloseTagEdit(true);
+    for (int i = ts.items.size() - 1; i >= 0; --i)
+        if (i < ts.items.size() && ts.items[i].dim == TD_CHART) m_win.RemoveTag(i);
+    TagsRemoved(0, INT_MAX);
+    m_chartCapsuleScript.clear();
+    /* 胶囊摘了但结果没换：给插件一次 SEARCH_COMPLETE，没有图表脚本就清掉旧图快照回到普通列表 */
+    if (xjs_result* r = m_win.Eng().ResultHandle())
+        PluginHost::Instance().DispatchEvent(XJS_PLUGIN_EVT_SEARCH_COMPLETE, PluginToken(), r);
+}
+
+void XjsHostWindow::SchedulePluginListInputs(const QVector<PluginListInputSpec>& specs) {
+    if (!m_listInputs) return;
+    QTimer::singleShot(0, this, [this, specs] {
+        if (m_listInputs) m_listInputs->Sync(specs);
+        RaiseHostOverlays();
+    });
+}
+
+/* 通用层序: list.paint 控件只是宿主普通子控件, 不参与抢顶层; 在显示的宿主浮层按固定顺序
+   re-raise 压在控件之上 (与创建先后无关, 每帧 Sync 后调一次即可保持)。 */
+void XjsHostWindow::RaiseHostOverlays() {
+    if (m_pluginPanelWidget && m_pluginPanelWidget->isVisible()) m_pluginPanelWidget->raise();
+    if (m_atMenu && m_atMenu->isVisible()) m_atMenu->raise();
+    /* 失焦暗化层在插件面板/@ 候选之上、模态层与 Toast 之下；每次 list.paint 控件同步后随本表复抬，
+       防止面板 raise 后盖住失焦暗化。Windows 分层 HWND 同时在 native 同级 Z 序中随 raise 置顶。 */
+    if (m_dimOverlay && m_dimOverlay->isVisible()) m_dimOverlay->raise();
+    if (m_modalOverlay && m_modalOverlay->isVisible()) m_modalOverlay->raise();
+    if (m_toastOverlay && m_toastOverlay->isVisible()) m_toastOverlay->raise();
+}
+
+void XjsHostWindow::SetPluginBlockMode(bool on) {
+    if (on && !PluginHost::Instance().HasListPaint()) return;
+    if (m_win.ChartView() == on) return;
+    m_win.SetChartView(on);
+    m_win.ClearHover();
+    if (!on) ResetListPointerState(true);
+    update();
+}
+
+bool XjsHostWindow::PluginBlockMode() const { return m_win.ChartView(); }
+
+QPointF XjsHostWindow::ChartBlockPoint(const QPointF& cp, const QRectF& listRect) const {
+    const QPointF local(cp.x() - listRect.left(), cp.y() - listRect.top());
+    if (m_win.ChartViewportLocal()) return local;
+    return QPointF(local.x(), local.y() + m_win.ChartScrollY());
+}
+
+void XjsHostWindow::SendListInput(int kind, int scope, int rowIndex, int rowFileId,
+                                  const QPointF& canvasPt, int button, int wheelDelta,
+                                  Qt::KeyboardModifiers mods) {
+    if (!PluginHost::Instance().HasListInput()) return;
+    XjsListInputEvent ev{};
+    ev.kind = kind;
+    ev.scope = scope;
+    ev.rowIndex = rowIndex;
+    ev.rowFileId = rowFileId;
+    ev.x = float(canvasPt.x());
+    ev.y = float(canvasPt.y());
+    ev.button = button;
+    ev.wheelDelta = wheelDelta;
+    int m = 0;
+    if (mods & Qt::ShiftModifier) m |= XJS_LIST_MOD_SHIFT;
+    if (mods & Qt::ControlModifier) m |= XJS_LIST_MOD_CTRL;
+    if (mods & Qt::AltModifier) m |= XJS_LIST_MOD_ALT;
+    if (mods & Qt::MetaModifier) m |= XJS_LIST_MOD_META;
+    ev.mods = m;
+    ev.scrollY = float(m_win.ChartScrollY());
+    ev.contentH = float(m_win.ChartContentH());
+    ev.index = -1;
+    ev.checked = -1;
+    PluginHost::Instance().DispatchListInput(m_pluginToken, ev);
+}
+
+void XjsHostWindow::ResetListPointerState(bool sendLeave) {
+    ResetPreviewPointerState(sendLeave);
+    if (sendLeave) {
+        if (m_listPointerInList)
+            SendListInput(XJS_LIST_INPUT_LEAVE, XJS_PAINT_SCOPE_BLOCK, -1, -1, QPointF());
+        if (m_listPointerRow >= 0)
+            SendListInput(XJS_LIST_INPUT_LEAVE, XJS_PAINT_SCOPE_ROW, m_listPointerRow,
+                          m_listPointerFileId, QPointF());
+    }
+    m_listPointerInList = false;
+    m_listPointerRow = -1;
+    m_listPointerFileId = -1;
+    m_listPressedInList = false;
+    m_listPressButton = 0;
+    m_listPressRowMode = false;
+    m_listPressRow = -1;
+    m_chartSbDrag = false;
+    m_chartSbGrabY = 0;
+    m_win.SetChartScrollbarActive(false, false);
+}
+
+/* 插件接管预览内容区时的画布矩形：与 PreviewPanelView::Render 传入 PaintPluginScope 的
+   bounds 完全一致 (面板左侧 3px 热区之外、标题栏下方 body)。 */
+QRectF XjsHostWindow::PreviewPluginCanvasRect() const {
+    if (!m_win.PreviewVisible() || m_win.PluginPanelActive() || !m_win.PluginPreviewPainted())
+        return QRectF();
+    const Layout& L = m_win.CurrentLayout();
+    if (!L.previewVisible) return QRectF();
+    const qreal w = L.preview.width() - dims::kPreviewResizerW;
+    const qreal h = L.preview.height() - dims::kPreviewHeadH;
+    if (w <= 0 || h <= 0) return QRectF();
+    return QRectF(L.preview.left() + dims::kPreviewResizerW,
+                  L.preview.top() + dims::kPreviewHeadH, w, h);
+}
+
+void XjsHostWindow::ResetPreviewPointerState(bool sendLeave) {
+    if (sendLeave && m_previewPointerIn)
+        SendListInput(XJS_LIST_INPUT_LEAVE, XJS_PAINT_SCOPE_PREVIEW, -1, -1, QPointF());
+    m_previewPointerIn = false;
+    m_previewPressed = false;
+    m_previewPressButton = 0;
+}
+
+/* ---- 整块自绘页滚动条 / 滚动动作 (list.paint BLOCK, 脚本声明内容高时) ---- */
+bool XjsHostWindow::ChartScrollbarPress(const QPointF& pt) {
+    XjsSearchWindow::ScrollGeom g;
+    if (!m_win.ChartScrollGeom(&g)) return false;
+    if (g.thumb.contains(pt)) {
+        m_chartSbDrag = true;
+        m_chartSbGrabY = pt.y() - g.thumb.top();
+        m_win.SetChartScrollbarActive(true, true);
+        update();
+        return true;
+    }
+    if (g.track.adjusted(-2, 0, 2, 0).contains(pt)) {
+        const qreal page = m_win.CurrentLayout().list.height() * 0.9;
+        ApplyChartScroll(m_win.ChartScrollY() + (pt.y() < g.thumb.center().y() ? -page : page));
+        return true;
+    }
+    return false;
+}
+
+bool XjsHostWindow::ChartScrollbarMove(const QPointF& pt) {
+    if (!m_chartSbDrag) return false;
+    XjsSearchWindow::ScrollGeom g;
+    if (!m_win.ChartScrollGeom(&g)) return false;
+    const qreal denom = g.track.height() - g.thumb.height();
+    if (denom <= 0) return false;
+    const qreal frac = qBound<qreal>(0.0, (pt.y() - m_chartSbGrabY - g.track.top()) / denom, 1.0);
+    ApplyChartScroll(frac * g.maxScroll);
+    return true;
+}
+
+void XjsHostWindow::ChartScrollbarRelease() {
+    if (!m_chartSbDrag) return;
+    m_chartSbDrag = false;
+    m_win.SetChartScrollbarActive(m_win.ChartScrollbarHover(), false);
+    update();
+}
+
+void XjsHostWindow::ApplyChartScroll(qreal y) {
+    const qreal old = m_win.ChartScrollY();
+    m_win.SetChartScrollY(y);
+    const qreal now = m_win.ChartScrollY();
+    if (qAbs(now - old) < 0.01) return;
+    SendListInput(XJS_LIST_INPUT_SCROLL, XJS_PAINT_SCOPE_BLOCK, -1, -1, QPointF(),
+                  0, int(qRound(now - old)), {});
+    update();
+}
+
+void XjsHostWindow::NotifyListAreaResizeIfNeeded() {
+    const QRectF nowRect = m_win.CurrentLayout().list;
+    if (m_listResizeNotifyPending || nowRect == m_lastNotifiedListRect) return;
+    m_listResizeNotifyPending = true;
+    /* 延后到本轮绘制结束后发送: 保证 CurrentLayout 已刷新且不在 Paint 回放栈内 (DispatchListInput 禁 Paint 内回调) */
+    QTimer::singleShot(0, this, [this]() {
+        m_listResizeNotifyPending = false;
+        const QRectF r = m_win.CurrentLayout().list;
+        if (r == m_lastNotifiedListRect || r.width() <= 0 || r.height() <= 0) return;
+        m_lastNotifiedListRect = r;
+        SendListInput(XJS_LIST_INPUT_RESIZE, XJS_PAINT_SCOPE_BLOCK, -1, -1, QPointF());
+    });
+}
+
+void XjsHostWindow::UpdateChartScrollbarHover(const QPointF& pt) {
+    XjsSearchWindow::ScrollGeom g;
+    const bool over = m_win.ChartScrollGeom(&g) && g.track.adjusted(-2, 0, 2, 0).contains(pt);
+    if (m_win.SetChartScrollbarActive(over, m_chartSbDrag)) update();
+}
+
 bool XjsHostWindow::ActivateNavigationMenuCommand(int id) {
+    /* ☰ 图表视图子菜单：下标 → 当前脚本列表（与 ShowAppMenu 同源 PluginScriptNames） */
+    if (id >= mid::ChartScriptBase && id < mid::ChartScriptBase + 100) {
+        const int idx = id - mid::ChartScriptBase;
+        const QStringList scripts = PluginHost::Instance().PluginScriptNames(QStringLiteral("lua-chart"));
+        if (idx >= 0 && idx < scripts.size()) ApplyChartScript(scripts[idx]);
+        return true;
+    }
     switch (id) {
     case mid::NewWindow:
         OpenNewWindow();
@@ -12070,6 +13084,20 @@ void XjsHostWindow::contextMenuEvent(QContextMenuEvent* ev) {
         ev->accept();
         return;
     }
+    /* 预览插件画布：右键事件已转发给插件 (RIGHT_CLICK)，宿主不再落原生文件菜单 */
+    {
+        const QPointF cp = ContentPos(ev->pos());
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        if (!pvCanvas.isEmpty() && pvCanvas.contains(cp)) {
+            ev->accept();
+            return;
+        }
+    }
+    /* 整块图表视图：列表区不弹文件菜单/列菜单 */
+    if (ChartListActive() && m_win.CurrentLayout().list.contains(ContentPos(ev->pos()))) {
+        ev->accept();
+        return;
+    }
     /* 键盘菜单键 / Shift+F10：Qt 在 QWidget::event 里已把这两种键合成 Keyboard 原因的上下文菜单事件，
        keyPressEvent 收不到——这里必须接，搜索框焦点走编辑菜单，列表焦点走行菜单。 */
     if (ev->reason() == QContextMenuEvent::Keyboard) {
@@ -12154,7 +13182,7 @@ void XjsHostWindow::contextMenuEvent(QContextMenuEvent* ev) {
         return;
     }
     if (m_win.CurrentLayout().listHead.contains(p)) {
-        ShowColumnMenu(ev->globalPos());
+        if (!ChartListActive()) ShowColumnMenu(ev->globalPos());
         ev->accept();
         return;
     }
@@ -12289,6 +13317,7 @@ bool XjsHostWindow::PluginSetSearchText(const QString& text, const QString& mode
         m_win.CommitInlineTags();
         StartSearch(true);
     } else {
+        SyncChartCapsule();   /* SetText 清链后 @图表 胶囊没了：同步退出整块自绘页 */
         update();
     }
     return true;
@@ -12313,6 +13342,7 @@ bool XjsHostWindow::PluginSetChainText(const QString& chain, const QString& mode
     /* 用 SetTailText：SetText 会二次清空胶囊链（TagStrip 注释已写明），
        刚 CommitInline 落下的 @档 会在下一行被抹掉。 */
     m_win.SetTailText(body);
+    SyncChartCapsule();   /* @图表 胶囊可能刚被置入/摘掉/换脚本：execute=0 也要同步自绘页开关 */
     if (execute) StartSearch(true);
     else update();
     return true;
@@ -12778,6 +13808,28 @@ bool XjsHostWindow::PluginSelectIds(const QVector<int>& fileIds, const QString& 
     NotifySelectionChanged();
     update();
     if (hitOut && primary >= 0) *hitOut << primary;
+    return true;
+}
+
+bool XjsHostWindow::PluginShowFileMenu(int fileId, float x, float y, int* rowOut, QString* err) {
+    if (!ChartListActive()) {
+        if (err) *err = QStringLiteral("当前不在插件自绘整页");
+        return false;
+    }
+    const int row = m_win.RowOfFileId(fileId);
+    if (row < 0) {
+        if (err) *err = QStringLiteral("文件不在当前结果中");
+        return false;
+    }
+    /* 与原生列表右键完全同形：点在未选中的行先单选该行，点已选中项保留现有选中集。 */
+    if (!m_win.IsRowSelected(row)) SelectRow(row, false);
+    /* 事件坐标 = 画布局部 DIP（draw.content 页含 scrollY，减回去得视口本地）。 */
+    QPointF local(x, y);
+    if (!m_win.ChartViewportLocal()) local.setY(local.y() - m_win.ChartScrollY());
+    const Layout& L = m_win.CurrentLayout();
+    const QPointF cp(L.list.left() + local.x(), L.list.top() + local.y());
+    ShowContextMenu(ContentToGlobal(cp), row);
+    if (rowOut) *rowOut = row;
     return true;
 }
 

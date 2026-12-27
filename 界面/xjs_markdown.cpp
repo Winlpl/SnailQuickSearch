@@ -594,9 +594,9 @@ bool IsTableSep(const QString& raw) {
 } // namespace
 
 qreal BuildMarkdown(const QStringList& src, qreal contentW, QVector<MdLine>& out,
-                    QVector<MdBlockBg>& bgs) {
+                    QVector<MdBlockBg>& bgs, const Skin& skin) {
     App& app = App::Get();
-    const Skin& sk = app.skin;
+    const Skin& sk = skin;
     out.clear();
     bgs.clear();
     const QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);

@@ -108,6 +108,8 @@ void* PluginRuntime::ResolveQueryApi(const QByteArray& name) const {
         &pluginapi::WindowQueries,
         &pluginapi::SearchQueries,
         &pluginapi::StorageQueries,
+        &pluginapi::PaintQueries,
+        &pluginapi::DataQueries,
     };
     for (auto resolve : resolvers) {
         int count = 0;

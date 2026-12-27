@@ -130,6 +130,8 @@ XjsApiAppSaveDatabase  g_fnSaveDb = nullptr;      /* 2026-12-10: 立即落盘 */
 XjsApiAppRebuildIndex  g_fnRebuild = nullptr;     /* 2026-12-10: 重建索引 */
 XjsApiAppProcessInfo   g_fnProcInfo = nullptr;    /* 2026-12-10: 进程体检 */
 XjsApiWindowInput      g_fnWinInput = nullptr;    /* 2026-11-30: 搜索窗内部事件注入 (测试) */
+XjsApiUiMenu           g_fnUiMenu = nullptr;      /* 2026-12-27: 活动菜单结构化读取/操作 */
+XjsApiUiVirtualMouse   g_fnVirtMouse = nullptr;   /* 2026-12-27: 宿主通用虚拟鼠标 */
 XjsApiPluginWindows    g_fnPluginWins = nullptr;  /* 2026-11-30: 插件自建窗口清单/截帧/注入 */
 XjsApiPluginWindowCapture g_fnPluginWinCap = nullptr;
 XjsApiPluginWindowInput   g_fnPluginWinInput = nullptr;
@@ -496,6 +498,7 @@ static const struct { const char* cn; const char* en; } kAliasTable[] = {
     { "文件", "files" },                 /* 插件窗 drop 的文件数组 */
     { "键", "key" },                     /* 插件窗 key 注入 */
     { "键鼠", "button" },                /* 插件窗 click/down/up/drag 按键 */
+    { "按钮", "button" },                /* ui_menu 行内按钮选择 */
     { "双击", "double" },                /* 插件窗 click 双击 */
     { "按住", "held" },                  /* 插件窗 move 按住 */
     { "步数", "steps" },                 /* 插件窗 drag 步数 */
@@ -533,6 +536,12 @@ static const struct { const char* cn; const char* en; } kAliasTable[] = {
     { "种类", "kind" },
     { "起始时间", "since" },
     { "结束时间", "until" },
+    /* virtual_mouse (2026-12-27) */
+    { "坐标", "space" },
+    { "从x", "from_x" },
+    { "从y", "from_y" },
+    { "时长", "duration_ms" },
+    { "等待", "wait" },
 };
 
 static void AddAliases(const std::string& cn, std::vector<std::string>& into)
@@ -1204,6 +1213,8 @@ void ResolveHostApis()
     RESOLVE(g_fnMkCap, XJS_API_MARKET_CAPTURE);
     RESOLVE(g_fnWinLayout, XJS_API_WINDOW_LAYOUT);
     RESOLVE(g_fnWinInput, XJS_API_WINDOW_INPUT);
+    RESOLVE(g_fnUiMenu, XJS_API_UI_MENU);
+    RESOLVE(g_fnVirtMouse, XJS_API_UI_VIRTUAL_MOUSE);
     RESOLVE(g_fnPluginWins, XJS_API_PLUGIN_WINDOWS);
     RESOLVE(g_fnPluginWinCap, XJS_API_PLUGIN_CAPTURE);
     RESOLVE(g_fnPluginWinInput, XJS_API_PLUGIN_INPUT);
@@ -1249,6 +1260,8 @@ std::string MissingApiText(const OpDef* op, const Args& a)
     if (n == "set_plugin_config") return need((const void*)g_fnPluginsCfgSet, "plugins.configSet");
     if (n == "market_window") return need((const void*)g_fnMkWin, "market.window");
     if (n == "window_input") return need((const void*)g_fnWinInput, "window.input");
+    if (n == "ui_menu") return need((const void*)g_fnUiMenu, "ui.menu");
+    if (n == "virtual_mouse") return need((const void*)g_fnVirtMouse, "ui.virtualMouse");
     if (n == "plugin_windows") return need((const void*)g_fnPluginWins, "pluginwindow.list");
     if (n == "plugin_window_capture") return need((const void*)g_fnPluginWinCap, "pluginwindow.capture");
     if (n == "plugin_window_input") return need((const void*)g_fnPluginWinInput, "pluginwindow.input");

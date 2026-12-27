@@ -706,9 +706,9 @@ void ModeDlgCard::SetCaretOnAll(bool on) {
     for (Field& f : m_f) f.edit.caretOn = on;
 }
 
-void ModeDlgCard::Paint(QPainter& p, qreal W, qreal H) {
+void ModeDlgCard::Paint(QPainter& p, qreal W, qreal H, const Skin& skin) {
     if (!m_open) return;
-    const Skin& s = App::Get().skin;
+    const Skin& s = skin;
     if (!m_backdrop.isNull())
         p.drawPixmap(QRectF(0, 0, W, H), m_backdrop, m_backdrop.rect());
     p.fillRect(QRectF(0, 0, W, H), QColor(15, 18, 26, 115));

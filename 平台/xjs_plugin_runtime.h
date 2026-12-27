@@ -15,12 +15,15 @@
  *   xjs_plugin_api_*.cpp      按域的宿主函数表（文件/界面/窗口/搜索/预览/存储）
  */
 #include <QByteArray>
+#include <QCoreApplication>
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSharedPointer>
 #include <QString>
 #include <QVector>
+#include "xjs_app.h"   /* DataRoot() */
 
 #include "xjs_plugin_types.h"
 
@@ -141,6 +144,35 @@ QJsonObject MergeConfig(const QJsonObject& defaults, const QJsonObject& saved);
 int ModeIndex(const QString& name);
 
 QString SafeStoragePath(const QString& dataDir, const QString& key);
+/* 插件包目录双根口径（2026-12-25）：
+   - 内置插件根 = exeDir/plugins（随包插件；便携模式下的插件根）
+   - 可写插件根 = DataRoot()/plugins（便携模式下 DataRoot==exeDir，两根相同 = 与旧行为完全一致；
+     安装到 Program Files 等只读位置时 DataRoot 回退用户数据目录，新装/更新插件落这里不再写失败）
+   加载扫描先扫可写根再扫内置根并跳过同 id（用户目录新版优先覆盖内置旧版）。 */
+inline QString BuiltinPluginsRoot() {
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/plugins");
+}
+inline QString WritablePluginsRoot() {
+    return DataRoot() + QStringLiteral("/plugins");
+}
+
+/* 扫描一个插件目录生成清单条目（只读目录与 manifest，不加载动态库）。
+   Startup 与 InstallFromZip 共用，避免"启动扫描"和"安装登记"长出两套字段解析。 */
+QSharedPointer<PluginEntry> ScanPluginDirectory(const QFileInfo& dirInfo,
+                                                const QJsonObject& enabledTable);
+
+/* 卸载插件（实现于 xjs_plugin_lifecycle.cpp）：通知插件退出并卸载动态库，再把插件目录
+   整体移入 plugins/.trash/<标识>[_n]。movedTo 非空时返回实际移动到的目录路径
+   （热更新换入失败时据此回滚）；失败返回 false 并写 err。 */
+bool UninstallPlugin(const QString& id, QString* movedTo, QString* err = nullptr);
+
+/* 只读内置根插件（如 Program Files/plugins 下）热更新前的摘除：
+   停止/卸载旧插件并从运行时条目注销，但不移动或改动磁盘上的旧目录（目录可能无写权限）。
+   返回旧条目的 dataDir，供新版安装到可写根后迁移用户数据；失败返回 false 并写 err。
+   成功后若换入失败，可重新 ScanPluginDirectory(oldDir) 登记并 SetEnabled 回滚。 */
+bool DetachReadOnlyBuiltinForReplace(const QString& id, QString* oldDataDir,
+                                     QString* err = nullptr);
+
 /* 插件清单里的相对资源路径归一：必须落在插件目录内且真实存在。 */
 QString ResolveInsidePlugin(const QString& pluginDir, const QString& raw);
 
@@ -175,6 +207,8 @@ const QueryBinding* UiQueries(int* count);
 const QueryBinding* WindowQueries(int* count);
 const QueryBinding* SearchQueries(int* count);
 const QueryBinding* StorageQueries(int* count);
+const QueryBinding* PaintQueries(int* count);
+const QueryBinding* DataQueries(int* count);
 
 } // namespace pluginapi
 

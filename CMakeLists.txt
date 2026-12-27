@@ -498,6 +498,57 @@ xjs_add_portable_plugin(sql-generator "${CMAKE_CURRENT_SOURCE_DIR}/插件/sql-ge
 xjs_add_portable_plugin(batch-rename "${CMAKE_CURRENT_SOURCE_DIR}/插件/batch-rename/batch_rename.cpp")
 target_sources(batch-rename PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/插件/batch-rename/nl_rename.cpp")
 
+# Lua 图表插件（跨平台）：内嵌 Lua 5.4.7（third_party/lua），脚本统计 + list.paint 列表绘制。
+# 纯 C 可移植，不依赖 Qt/Win32 界面；绘制函数由宿主经 list.paint 的 ops 交给插件。
+set(LUA_CHART_DIR "${CMAKE_CURRENT_SOURCE_DIR}/插件/lua-chart")
+file(GLOB LUA_THIRD_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/*.c")
+# Lua 解释器核静态库：插件与种子语法检查测试共用一份（POSITION_INDEPENDENT_CODE 供 DLL 链接）
+add_library(lua54_embed STATIC ${LUA_THIRD_SRCS})
+target_include_directories(lua54_embed PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua")
+set_target_properties(lua54_embed PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+    # Lua 官方源码按 C89 风格写，不参与宿主 /W4 口径（第三方件只压该组源文件）。
+    target_compile_options(lua54_embed PRIVATE /W0)
+endif()
+if(NOT MSVC)
+    target_link_libraries(lua54_embed PUBLIC ${CMAKE_DL_LIBS} m)
+endif()
+
+# 内置种子脚本外置在 scripts/*.lua（方便直接阅读/维护），构建时原样嵌入 DLL
+set(LUA_CHART_SEED_NAMES
+    统计面板.lua 时间线.lua 文件卡片.lua 目录透视.lua 大小分布.lua 文件表格.lua
+    搜索语法速查.lua API参考.lua 极光驾驶舱.lua 琥珀编目.lua 琉璃画廊.lua 家庭媒体库.lua
+    地图空间.lua)
+set(LUA_CHART_SEED_FILES "")
+foreach(name IN LISTS LUA_CHART_SEED_NAMES)
+    list(APPEND LUA_CHART_SEED_FILES "${LUA_CHART_DIR}/scripts/${name}")
+endforeach()
+string(REPLACE ";" "|" LUA_CHART_SEED_NAMES_PIPE "${LUA_CHART_SEED_NAMES}")
+set(LUA_CHART_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/lua-chart-gen")
+file(MAKE_DIRECTORY "${LUA_CHART_GEN_DIR}")
+add_custom_command(
+    OUTPUT "${LUA_CHART_GEN_DIR}/lua_chart_seeds_gen.h"
+    COMMAND ${CMAKE_COMMAND} -DSEED_DIR=${LUA_CHART_DIR}/scripts
+            -DSEED_NAMES=${LUA_CHART_SEED_NAMES_PIPE}
+            -DOUT=${LUA_CHART_GEN_DIR}/lua_chart_seeds_gen.h
+            -P ${LUA_CHART_DIR}/embed_seeds.cmake
+    DEPENDS ${LUA_CHART_SEED_FILES} "${LUA_CHART_DIR}/embed_seeds.cmake"
+    COMMENT "嵌入 lua-chart 内置种子脚本"
+    VERBATIM)
+
+add_custom_target(lua_chart_seeds_gen DEPENDS "${LUA_CHART_GEN_DIR}/lua_chart_seeds_gen.h")
+
+xjs_add_portable_plugin(lua-chart "${LUA_CHART_DIR}/lua_chart.cpp")
+target_sources(lua-chart PRIVATE "${LUA_CHART_DIR}/lua_vm.cpp")
+add_dependencies(lua-chart lua_chart_seeds_gen)
+target_include_directories(lua-chart PRIVATE "${LUA_CHART_GEN_DIR}")
+target_link_libraries(lua-chart PRIVATE lua54_embed)
+
+# 种子脚本语法检查（只 luaL_loadbuffer 编译不执行）：ctest -R Lua种子语法检查
+add_executable(lua_seeds_syntax_test 测试/lua_seeds_syntax_test.cpp)
+target_link_libraries(lua_seeds_syntax_test PRIVATE lua54_embed)
+add_test(NAME Lua种子语法检查 COMMAND lua_seeds_syntax_test ${LUA_CHART_SEED_FILES})
+
 # 媒体预览插件（跨平台）：预览面板内播放视频/音频。Windows 走系统 Media Foundation，
 # Linux/macOS 走系统 ffmpeg/ffplay/ffprobe；原生 Qt 控件挂宿主 panel.widget 容器。
 set(MEDIA_PREVIEW_DIR "${CMAKE_CURRENT_SOURCE_DIR}/插件/media-preview")
@@ -525,9 +576,9 @@ if(WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
-# AI 助手（第一方插件）：原生 Qt 面板，不再使用 WebView2。
+# AI 助手（第一方插件）：原生 Qt 面板，无浏览器运行时依赖。
 # 源码位于 插件/ai-assistant/，由 CMake 直接编译；
-# 第三方 md4c / WinToast / WebView2 头位于 third_party/。
+# 第三方 md4c / WinToast 头位于 third_party/。
 # 由本目标用宿主同一套 Qt 6.8.3 与同一 CRT 编译，避免跨模块 QWidget/CRT 边界。
 # 仅 Windows：AI 后端仍用 WinHTTP / Win32 文件与消息窗，跨平台后端未迁移。
 # ---------------------------------------------------------------------------
@@ -538,11 +589,12 @@ if(WIN32)
         "${AI_PLUGIN_DIR}/ai_core.cpp"
         "${AI_PLUGIN_DIR}/ai_agent.cpp"
         "${AI_PLUGIN_DIR}/ai_session.cpp"
-        "${AI_PLUGIN_DIR}/ai_web.cpp"
+        "${AI_PLUGIN_DIR}/ai_bridge.cpp"
         "${AI_PLUGIN_DIR}/ai_plugin.cpp"
         "${AI_PLUGIN_DIR}/ai_file.cpp"
         "${AI_PLUGIN_DIR}/ai_net.cpp"
         "${AI_PLUGIN_DIR}/ai_panel_qt.cpp"
+        "${AI_PLUGIN_DIR}/ai_mermaid.cpp"
         "${XJS_THIRD_PARTY_DIR}/md4c/md4c.c"
         "${XJS_THIRD_PARTY_DIR}/WinToast/wintoastlib.cpp")
     target_include_directories(ai-assistant PRIVATE
@@ -550,7 +602,6 @@ if(WIN32)
         "${CMAKE_CURRENT_SOURCE_DIR}/核心"
         "${XJS_ENGINE_DIR}"
         "${XJS_PLUGIN_COMMON}"
-        "${XJS_THIRD_PARTY_DIR}/webview2/include"
         "${XJS_THIRD_PARTY_DIR}/md4c"
         "${XJS_THIRD_PARTY_DIR}/WinToast")
     target_compile_definitions(ai-assistant PRIVATE AI_QT_PANEL=1)

@@ -6,6 +6,7 @@
  */
 #include "xjs_plugin_runtime.h"
 
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -16,6 +17,7 @@
 
 #include "xjs_app.h"
 #include "xjs_i18n.h"
+#include "xjs_path.h"
 #include "xunjieso.h"
 
 namespace xjs {
@@ -55,7 +57,7 @@ QJsonArray PluginHost::ListJson() const {
         o.insert(QStringLiteral("简介"), e->desc);
         o.insert(QStringLiteral("类型"), e->type);
         o.insert(QStringLiteral("启用"), e->enabled);
-        o.insert(QStringLiteral("已加载"), e->loaded);
+        o.insert(QStringLiteral("已加载"), e->loaded.load());
         o.insert(QStringLiteral("错误"), e->error);
         o.insert(QStringLiteral("能力"), e->capabilities);
         a.append(o);
@@ -69,7 +71,7 @@ QJsonObject PluginHost::StateJson(const QString& id) const {
         QJsonObject o;
         o.insert(QStringLiteral("存在"), true);
         o.insert(QStringLiteral("启用"), e->enabled);
-        o.insert(QStringLiteral("已加载"), e->loaded);
+        o.insert(QStringLiteral("已加载"), e->loaded.load());
         o.insert(QStringLiteral("名称"), e->name);
         o.insert(QStringLiteral("版本"), e->version);
         o.insert(QStringLiteral("作者"), e->author);
@@ -106,13 +108,54 @@ bool PluginHost::HasCapability(const QString& id, const QString& cap) const {
     }
     return false;
 }
+QJsonObject PluginHost::DynamicConfig(const QString& id, const QJsonObject& request, bool* ok) const {
+    if (ok) *ok = false;
+    for (const auto& e : Runtime().Entries()) {
+        if (e->id != id || !e->enabled || !e->loaded || !e->fnDynamicConfig) continue;
+        const QByteArray in = QJsonDocument(request).toJson(QJsonDocument::Compact);
+        int cap = 4096;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            QByteArray buf(cap, '\0');
+            const int got = e->fnDynamicConfig(e->ctx, in.constData(), buf.data(), int(buf.size()));
+            if (got <= 0) return {};
+            if (got > int(buf.size())) {
+                cap = got + 1;
+                continue;
+            }
+            QJsonParseError pe;
+            const QJsonDocument doc = QJsonDocument::fromJson(QByteArray(buf.constData(), got), &pe);
+            if (pe.error != QJsonParseError::NoError || !doc.isObject()) return {};
+            if (ok) *ok = true;
+            return doc.object();
+        }
+        return {};
+    }
+    return {};
+}
+
 QJsonObject PluginHost::ConfigValues(const QString& id) const {
-    for (const auto& e : Runtime().Entries()) if (e->id == id) return e->ConfigCopy();
+    for (const auto& e : Runtime().Entries()) {
+        if (e->id != id) continue;
+        QJsonObject out = e->ConfigCopy();
+        const QJsonObject dyn = DynamicConfig(id, QJsonObject{{QStringLiteral("动作"), QStringLiteral("读取")}});
+        const QJsonObject dv = dyn.value(QStringLiteral("值")).toObject();
+        for (auto it = dv.begin(); it != dv.end(); ++it) out.insert(it.key(), it.value());
+        return out;
+    }
     return {};
 }
 
 QJsonArray PluginHost::ConfigSchema(const QString& id) const {
-    for (const auto& e : Runtime().Entries()) if (e->id == id) return e->configSchema;
+    for (const auto& e : Runtime().Entries()) {
+        if (e->id != id) continue;
+        QJsonArray out = e->configSchema;
+        const QJsonObject dyn = DynamicConfig(id, QJsonObject{{QStringLiteral("动作"), QStringLiteral("读取")}});
+        const QJsonArray extra = dyn.value(QStringLiteral("配置")).toArray();
+        for (const QJsonValue& v : extra) {
+            if (v.isObject()) out.append(v);
+        }
+        return out;
+    }
     return {};
 }
 QVector<PluginStatusBarItem> PluginHost::StatusBarItems() const {
@@ -337,6 +380,19 @@ QVector<HostedTagOption> PluginHost::TagCandidates(const QString& pluginId,
     }
     return tag->options;
 }
+
+QStringList PluginHost::PluginScriptNames(const QString& pluginId) const {
+    for (const auto& e : Runtime().Entries()) {
+        if (e->id != pluginId) continue;
+        if (!e->enabled || !e->loaded || !e->manifestOk) return {};
+        const QDir dir(XjsPathJoin(e->dataDir, QStringLiteral("scripts")));
+        if (!dir.exists()) return {};
+        return dir.entryList(QStringList{QStringLiteral("*.lua")}, QDir::Files,
+                             QDir::Name | QDir::IgnoreCase);
+    }
+    return {};
+}
+
 QVector<PluginIconInfo> PluginHost::CategoryIcons() const {
     QVector<PluginIconInfo> out;
     for (const auto& e : Runtime().Entries()) {

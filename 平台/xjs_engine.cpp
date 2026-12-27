@@ -689,6 +689,31 @@ bool Engine::ScanSingleDrive(const QString& root, QString* err) {
     return ok;
 }
 
+/* 增量扫描指定文件夹根（xjs_db_ScanPath 非空 pathjson 只清/重扫列出的根，其它盘与目录保留；
+   引擎自动为文件夹根登记监听。失败带引擎最近错误文本，如管理员权限不足/引擎忙） */
+bool Engine::ScanFolderRoot(const QString& dir, QString* err) {
+    if (err) err->clear();
+    if (!m_e) {
+        if (err) *err = QStringLiteral("引擎未就绪");
+        return false;
+    }
+    QString norm = dir.trimmed();
+    if (norm.isEmpty()) {
+        if (err) *err = QStringLiteral("目录为空");
+        return false;
+    }
+#ifdef Q_OS_WIN
+    norm.replace(QLatin1Char('/'), QLatin1Char('\\'));
+    while (norm.size() > 3 && norm.endsWith(QLatin1Char('\\'))) norm.chop(1);
+#endif
+    QJsonArray a;
+    a.append(norm);
+    const QByteArray json = QJsonDocument(a).toJson(QJsonDocument::Compact);
+    const bool ok = ::xjs_db_ScanPath(m_e, json.constData(), TRUE) != FALSE;
+    if (!ok && err) *err = QString::fromUtf8(::xjs_GetLastErrorMsg(m_e));
+    return ok;
+}
+
 /* 拔盘清索引：传盘符根，RemovePath 删目录时子项一并删；syncResult=TRUE 让各搜索结果
    同步收缩并触发变化事件。返回实际删除 ID 数（0 = 路径本就不存在/引擎忙）。 */
 int Engine::RemoveDriveIndex(const QString& root) {
@@ -1251,6 +1276,31 @@ bool Engine::SetSearchSettings(const QString& jsonUtf8) {
 }
 
 void Engine::SetScopeFilter(const QString& jsonUtf8) { m_scopeFilter = jsonUtf8; }
+
+void Engine::SetScopeFilter(const AppWindowConfig& cfg) {
+    QJsonObject root;
+    if (cfg.scopeDefined && cfg.scopeOn && !cfg.scope.isEmpty())
+        root.insert(QStringLiteral("搜索范围"), cfg.scope);
+    SetScopeFilter(root.isEmpty()
+                       ? QString()
+                       : QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
+}
+
+bool Engine::ApplyMatchConfig(const SearchMatchConfig& m) {
+    QJsonObject o;
+    o.insert(QStringLiteral("支持首拼"), m.initialPinyin);
+    o.insert(QStringLiteral("支持全拼"), m.fullPinyin);
+    o.insert(QStringLiteral("拼音完整匹配"), m.pinyinExact);
+    o.insert(QStringLiteral("支持星号"), m.star);
+    o.insert(QStringLiteral("支持问号"), m.question);
+    o.insert(QStringLiteral("匹配全角"), m.fullWidth);
+    o.insert(QStringLiteral("区分大小写"), m.caseSensitive);
+    o.insert(QStringLiteral("搜索词为空时显示所有文件"), m.emptyShowsAll);
+    o.insert(QStringLiteral("简繁互搜"), m.simpTrad);
+    o.insert(QStringLiteral("英文混合缩写"), m.englishAbbr);
+    o.insert(QStringLiteral("同音别字容错"), m.homophone);
+    return SetSearchSettings(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
+}
 
 bool Engine::ApplyFilterJson(const QString& jsonUtf8) {
     if (!m_e || jsonUtf8.isEmpty()) return false;
@@ -2236,46 +2286,8 @@ bool App::Load(QString* err) {
     /* --- 引擎（含数据库副本加载）--- */
     if (!engine.Open(err)) return false;
 
-    /* 现有版每窗档案里的搜索设置，启动即下发（字段名与引擎 Get/SetSearchSettings 一致） */
-    {
-        const SearchMatchConfig& m = winCfg.match;
-        QJsonObject o;
-        o.insert("支持首拼", m.initialPinyin);
-        o.insert("支持全拼", m.fullPinyin);
-        o.insert("拼音完整匹配", m.pinyinExact);
-        o.insert("支持星号", m.star);
-        o.insert("支持问号", m.question);
-        o.insert("匹配全角", m.fullWidth);
-        o.insert("区分大小写", m.caseSensitive);
-        o.insert("搜索词为空时显示所有文件", m.emptyShowsAll);
-        o.insert("简繁互搜", m.simpTrad);
-        o.insert("英文混合缩写", m.englishAbbr);
-        o.insert("同音别字容错", m.homophone);
-        engine.SetSearchSettings(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
-    }
-
-    /* 搜索范围（设置窗落盘 → 启动即生效；未启用/空列表 = 不限定） */
-    {
-        const QJsonObject o = App::Get().config.ReadAll();
-        if (o.value(QStringLiteral("搜索范围启用")).toBool()) {
-            const QJsonArray paths = o.value(QStringLiteral("搜索范围路径")).toArray();
-            const QJsonArray recs = o.value(QStringLiteral("搜索范围递归")).toArray();
-            QJsonArray arr;
-            for (int i = 0; i < paths.size(); ++i) {
-                const QString p = paths.at(i).toString();
-                if (p.isEmpty()) continue;
-                QJsonObject e;
-                e.insert("路径", p);
-                e.insert("递归子目录", i < recs.size() ? recs.at(i).toBool() : true);
-                arr.push_back(e);
-            }
-            if (!arr.isEmpty()) {
-                QJsonObject root;
-                root.insert("搜索范围", arr);
-                engine.SetScopeFilter(QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
-            }
-        }
-    }
+    /* 每窗 match / 搜索范围由 XjsHostWindow 构造时按各自档案下发到本窗 Engine：
+       这里不再从进程默认 winCfg 或顶层 qt_settings 预设范围，避免顶层残留覆盖主窗档案。 */
 
     qInfo().noquote() << "皮肤:" << skinPath;
     qInfo().noquote() << "语言:" << langPath;

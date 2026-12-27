@@ -424,6 +424,145 @@ bool ScaleBgraToRgb(const std::vector<uint8_t>& src, int sw, int sh,
     return ok;
 }
 
+/* ---- 虚拟鼠标叠层 (宿主 ui.virtualMouse 快照; 任意线程可读) ----
+   覆盖窗是独立置顶窗, PrintWindow 抓目标窗时不会带进它; 每帧向宿主读一次当前光标 RGBA 快照,
+   按覆盖窗物理屏幕矩形与目标窗 GetWindowRect 换算到输出帧并做 alpha 混合。
+   顺序固定: 抓帧缩放 → 打码 → 叠虚拟鼠标 → 去重/量化 —— 光标不会破坏打码, 也不会让去重误判画面没变。 */
+bool DecodeBase64(const std::string& in, std::vector<uint8_t>* out)
+{
+    out->clear();
+    out->reserve(in.size() * 3 / 4 + 3);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        if (c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
+        int v = -1;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+') v = 62;
+        else if (c == '/') v = 63;
+        if (v < 0) return false;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out->push_back((uint8_t)((acc >> bits) & 0xFF));
+        }
+    }
+    return true;
+}
+
+bool JArr4(const picojson::object& o, const char* key, double* v)
+{
+    auto it = o.find(key);
+    if (it == o.end() || !it->second.is<picojson::array>()) return false;
+    const auto& a = it->second.get<picojson::array>();
+    if (a.size() < 4) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (!a[(size_t)i].is<double>()) return false;
+        v[i] = a[(size_t)i].get<double>();
+    }
+    return true;
+}
+
+void CompositeVirtualMouse(std::vector<uint8_t>& rgb, int outW, int outH,
+                           int sw, int sh, HWND hwnd)
+{
+    if (!g_fnVirtMouse || !g_ctx || rgb.empty() || sw <= 0 || sh <= 0 || !IsWindow(hwnd)) return;
+    thread_local std::vector<char> buf(1u << 20, 0);
+    buf[0] = '\0';
+    const int code = g_fnVirtMouse(g_ctx, "{\"op\":\"snapshot\"}", buf.data(), (int)buf.size());
+    if (code <= 0) return;
+    picojson::value v;
+    const std::string text(buf.data(), (size_t)code);
+    if (!picojson::parse(v, text).empty() || !v.is<picojson::object>()) return;
+    const auto& o = v.get<picojson::object>();
+    auto vis = o.find("可见");
+    if (vis == o.end() || !vis->second.is<bool>() || !vis->second.get<bool>()) return;
+    double rect[4] = {0, 0, 0, 0};
+    if (!JArr4(o, "物理矩形", rect) || rect[2] <= 0.0 || rect[3] <= 0.0) return;
+    auto iwIt = o.find("宽");
+    auto ihIt = o.find("高");
+    auto pxIt = o.find("像素");
+    if (iwIt == o.end() || ihIt == o.end() || pxIt == o.end() ||
+        !iwIt->second.is<double>() || !ihIt->second.is<double>() || !pxIt->second.is<std::string>())
+        return;
+    const int iw = (int)iwIt->second.get<double>();
+    const int ih = (int)ihIt->second.get<double>();
+    if (iw <= 0 || ih <= 0) return;
+    thread_local std::vector<uint8_t> pix;
+    if (!DecodeBase64(pxIt->second.get<std::string>(), &pix) ||
+        pix.size() < (size_t)iw * (size_t)ih * 4)
+        return;
+
+    RECT tgt;
+    if (!GetWindowRect(hwnd, &tgt)) return;
+    const double sx = (double)outW / (double)sw;
+    const double sy = (double)outH / (double)sh;
+    const double ox = (rect[0] - (double)tgt.left) * sx;
+    const double oy = (rect[1] - (double)tgt.top) * sy;
+    const double dw = rect[2] * sx;
+    const double dh = rect[3] * sy;
+    if (dw <= 0.5 || dh <= 0.5) return;
+    const int x0 = std::max(0, (int)std::floor(ox));
+    const int y0 = std::max(0, (int)std::floor(oy));
+    const int x1 = std::min(outW, (int)std::ceil(ox + dw));
+    const int y1 = std::min(outH, (int)std::ceil(oy + dh));
+    if (x1 <= x0 || y1 <= y0) return;
+
+    for (int y = y0; y < y1; ++y) {
+        const double vv = ((double)y + 0.5 - oy) / dh * (double)ih - 0.5;
+        const int v0 = (int)std::floor(vv);
+        const double fv = vv - (double)v0;
+        const int r0 = std::clamp(v0, 0, ih - 1);
+        const int r1 = std::clamp(v0 + 1, 0, ih - 1);
+        for (int x = x0; x < x1; ++x) {
+            const double uu = ((double)x + 0.5 - ox) / dw * (double)iw - 0.5;
+            const int u0 = (int)std::floor(uu);
+            const double fu = uu - (double)u0;
+            const int c0 = std::clamp(u0, 0, iw - 1);
+            const int c1 = std::clamp(u0 + 1, 0, iw - 1);
+            const double w00 = (1.0 - fu) * (1.0 - fv);
+            const double w10 = fu * (1.0 - fv);
+            const double w01 = (1.0 - fu) * fv;
+            const double w11 = fu * fv;
+            const uint8_t* p00 = pix.data() + ((size_t)r0 * (size_t)iw + (size_t)c0) * 4;
+            const uint8_t* p10 = pix.data() + ((size_t)r0 * (size_t)iw + (size_t)c1) * 4;
+            const uint8_t* p01 = pix.data() + ((size_t)r1 * (size_t)iw + (size_t)c0) * 4;
+            const uint8_t* p11 = pix.data() + ((size_t)r1 * (size_t)iw + (size_t)c1) * 4;
+            const double a00 = (double)p00[3] / 255.0;
+            const double a10 = (double)p10[3] / 255.0;
+            const double a01 = (double)p01[3] / 255.0;
+            const double a11 = (double)p11[3] / 255.0;
+            const double a = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
+            if (a <= 0.001) continue;
+            /* 直通 alpha 图像先按 alpha 预乘再插值 (避免透明边缘发黑/发白), 最后与目标帧混合。 */
+            const double pr = (w00 * ((double)p00[0] / 255.0) * a00 +
+                               w10 * ((double)p10[0] / 255.0) * a10 +
+                               w01 * ((double)p01[0] / 255.0) * a01 +
+                               w11 * ((double)p11[0] / 255.0) * a11);
+            const double pg = (w00 * ((double)p00[1] / 255.0) * a00 +
+                               w10 * ((double)p10[1] / 255.0) * a10 +
+                               w01 * ((double)p01[1] / 255.0) * a01 +
+                               w11 * ((double)p11[1] / 255.0) * a11);
+            const double pb = (w00 * ((double)p00[2] / 255.0) * a00 +
+                               w10 * ((double)p10[2] / 255.0) * a10 +
+                               w01 * ((double)p01[2] / 255.0) * a01 +
+                               w11 * ((double)p11[2] / 255.0) * a11);
+            uint8_t* dst = rgb.data() + ((size_t)y * (size_t)outW + (size_t)x) * 3;
+            const double keep = 1.0 - a;
+            const double rr = pr + ((double)dst[0] / 255.0) * keep;
+            const double gg = pg + ((double)dst[1] / 255.0) * keep;
+            const double bb = pb + ((double)dst[2] / 255.0) * keep;
+            dst[0] = (uint8_t)std::clamp((int)std::lround(rr * 255.0), 0, 255);
+            dst[1] = (uint8_t)std::clamp((int)std::lround(gg * 255.0), 0, 255);
+            dst[2] = (uint8_t)std::clamp((int)std::lround(bb * 255.0), 0, 255);
+        }
+    }
+}
+
 /* ---- 会话状态 ---- */
 struct GifResult {
     bool valid = false;
@@ -571,6 +710,9 @@ void RecorderMain(GifSession* s)
                     MaskApplyPixels(cur.data(), s->outW, s->outH, 3, s->mask);
                 }
             }
+
+            /* 虚拟鼠标: 独立覆盖窗不在目标窗的 PrintWindow 帧里, 每帧单独合成 (排在打码之后、去重之前)。 */
+            CompositeVirtualMouse(cur, s->outW, s->outH, sw, sh, s->hwnd);
 
             /* 与上一帧缩放后 RGB 逐像素比对: 完全一致 = 不写新帧,
                把本帧间隔累加到上一帧的延迟上 (文件不增长, 大小跟着变化次数走) */

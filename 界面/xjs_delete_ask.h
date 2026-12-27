@@ -14,6 +14,8 @@ class QPainter;
 
 namespace xjs {
 
+struct Skin;
+
 class XjsDeleteAsk {
 public:
     void Open(const QVector<int>& ids, bool permanentDefault, const QPixmap& backdrop);
@@ -28,7 +30,7 @@ public:
     int Focus() const { return m_focus; }
     void SetFocus(int focus) { m_focus = focus; }
 
-    void Paint(QPainter& p, qreal widthDip, qreal heightDip);
+    void Paint(QPainter& p, qreal widthDip, qreal heightDip, const Skin& skin);
     int HoverAt(const QPointF& pt, bool* changed);
     bool Press(const QPointF& pt);
     /* action: 0 = 无动作，1 = 确认删除，2 = 取消，3 = 切换永久删除。 */

@@ -268,15 +268,17 @@ int XjsSearchWindow::AggChartPieGroupAt(const QPointF& pt) const {
 }
 
 void PreviewPanelView::Render(QPainter& p, const Layout& L, const Skin& s, XjsSearchWindow& w) {
+    w.SetPluginPreviewPainted(false);
     if (!L.previewVisible) return;
     const QRectF pv = L.preview;
     const QRectF body(pv.left() + kPreviewResizerW, pv.top(), pv.width() - kPreviewResizerW, pv.height());
 
-    /* 3px 分隔条：悬停/拖动都走 accent，悬停亮线可发现“这里能拖” */
-    p.fillRect(QRectF(pv.left(), pv.top(), kPreviewResizerW, pv.height()),
-               (w.PreviewDragging() || w.PreviewResizerHover()) ? s.accent : s.border);
-    p.fillRect(body, s.panel);
-    p.fillRect(QRectF(body.left(), body.top(), 1, body.height()), s.border);
+    /* 预览面板紧贴列表右缘：常态只画 1px 分隔线（与左侧栏/列表的 1px 竖线一致，不再露出 3px 粗带空槽）；
+       悬停/拖动分隔条时整条 3px 热区亮 accent，保留“这里能拖”的反馈。 */
+    p.fillRect(pv, s.panel);
+    const bool rsActive = w.PreviewDragging() || w.PreviewResizerHover();
+    p.fillRect(QRectF(pv.left(), pv.top(), rsActive ? kPreviewResizerW : 1, pv.height()),
+               rsActive ? s.accent : s.border);
 
     /* SDK v4：插件接管面板时整块 body（含头部带）由插件位图决定，宿主不画内置
        标题/关闭钮/宽窄/锁定；位图未到的那一帧保持面板底色。 */
@@ -318,6 +320,15 @@ void PreviewPanelView::Render(QPainter& p, const Layout& L, const Skin& s, XjsSe
                 w.PreviewWidth() >= PreviewWidthMaxDip(int(L.w)), w.PreviewHover() == 2, s);
     HeaderGlyph(p, QRectF(body.right() - 40, ty, 24, 24), 2, s.textDim, false, w.PreviewHover() == 1, s);
     p.fillRect(QRectF(body.left(), pv.top() + kPreviewHeadH, body.width(), 1), s.border);
+
+    /* list.paint scope=3 (XJS_PAINT_SCOPE_PREVIEW): 预览面板内容区 = 标题栏下方 body。
+       有插件画了内容 (返回非 0) 即整块接管 body, 不再画内置预览; 全返回 0 保持原生预览。
+       标题栏/关闭钮/宽窄钮仍由宿主绘制, 面板头始终可见。 */
+    const bool previewPainted =
+        w.PaintPluginScope(p, 3, QRectF(body.left(), pv.top() + kPreviewHeadH, body.width(),
+                                        pv.height() - kPreviewHeadH)) > 0;
+    w.SetPluginPreviewPainted(previewPainted);
+    if (previewPainted) return;
 
     /* ---- 分组图表（无单文件可预览时；现有版 XjsPreviewAggChartRender） ---- */
     if (aggChart) {

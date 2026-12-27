@@ -67,8 +67,11 @@ class QJsonObject;
 #include "xjs_dir_tree.h"
 #include "xjs_lightbox.h"
 #include "xjs_plugin_host.h"
+#include "xjs_plugin_window_port.h"
 #include "xjs_profile_window_service.h"
 #include "xjs_settings_host_port.h"
+
+class XjsListInputOverlay;   /* 平台/xjs_list_input_overlay.h (全局命名空间) */
 
 namespace xjs {
 
@@ -171,6 +174,10 @@ public:
 
     /* 页面缩放：改每窗 uiZoom（十分之一档 5..20），重排内容并落盘 */
     void ApplyUiZoom(int tenths);
+    /* 每窗皮肤：色板真值在 m_win.SkinColors()，全局 App::skin 仅是当前激活窗/菜单的镜像 */
+    const Skin& SkinColors() const override { return m_win.SkinColors(); }
+    bool ApplySkinByName(const QString& name) override;
+    bool ApplyLanguageByName(const QString& lang) override;
     /* 设置窗换肤后转发插件皮肤事件（xjs_ui 经 SettingsHostPort 调用，不直接依赖平台插件宿主）。 */
     void NotifyPluginSkinChanged();
     qreal UiZoom() const { return m_win.UiZoom(); }
@@ -270,6 +277,10 @@ public:
     bool PluginSelectIds(const QVector<int>& fileIds, const QString& op, int row, int rowTo,
                          int step, int jump, int flags, QVector<int>* hitOut,
                          int* missOut = nullptr);
+    /* 自绘整页里的文件右键菜单：x/y 是画布局部坐标（与 on_event ev.x/ev.y 同口径）。
+       与原生列表右键一致：未选中先单选目标，再弹 ShowContextMenu；rowOut 回列表当前行号。 */
+    bool PluginShowFileMenu(int fileId, float x, float y, int* rowOut = nullptr,
+                            QString* err = nullptr);
     QString PluginProfileSlotText() const; /* 档案槽号（只读展示） */
     QStringList PluginLastDragPaths() const;
     unsigned long PluginLastDragEndTick() const;
@@ -290,6 +301,8 @@ public:
     /* SDK v4 插件面板：插件接管预览 body；宿主只负责让出绘制与给矩形 */
     void PluginPanelBegin() { m_win.PluginPanelBegin(); update(); }
     void PluginPanelEnd();
+    /* 抓帧调试：按指定模式渲染失焦暗化（1=强制按失焦态、-1=强制关闭、0=正常判定），不落盘。 */
+    void DevSetDimMode(int mode);
     /* 第一方 Qt 面板：每窗一个宿主容器，插件把 QWidget 子树挂进来；几何随预览布局同步。 */
     QWidget* EnsurePluginPanelWidget();
     void DestroyPluginPanelWidget();
@@ -304,6 +317,7 @@ public:
     bool PluginPreviewDeliverText(int requestId, const QString& text);
 
 protected:
+    bool event(QEvent* ev) override;   /* 绑定本窗语言作用域（事件内构建的菜单/文案按本窗语言） */
     void paintEvent(QPaintEvent* ev) override;
     void mousePressEvent(QMouseEvent* ev) override;
     void mouseMoveEvent(QMouseEvent* ev) override;
@@ -359,6 +373,11 @@ private:
     void Activate(HitKind hit, const QPointF& pos = QPointF());
     /* 失焦暗化是否生效：开关 + 真失活 + 无自绘弹层（菜单开着不算失焦） */
     bool DimInactiveNow() const;
+    /* 失焦暗化唯一入口：用铺满主窗客户区的独立覆盖子控件承载（透传鼠标），盖住宿主画布
+       （含列表/竖滚动条/底部状态栏）以及插件面板、列表输入浮层等所有原生子控件，不再往
+       paintEvent 的 QPainter 里 fillRect（会受局部 update 脏区与 popup 豁免翻转影响，出现
+       底部/滚动条窄带局部亮带）。Toast/灯箱/模态层保持在它上面清晰。 */
+    void SyncDimOverlay();
     /* 隐藏到托盘/最小化后释放宿主侧大块内存（背缓冲/图标缓存/预览内容）并压缩工作集 */
     void TrimMemoryNow();
     void SyncCaretBlink();                   /* 光标闪烁只在“窗口激活且编辑权在搜索框”时跑，失活/弹卡停表 */
@@ -419,6 +438,8 @@ private:
     /* 文件同步逐条变化（引擎 XJS_EVENT_SYNC_AFTER 广播，UI 线程）：新建/修改/重命名
        在结果对象里没有事件，只置脏标记；由 m_syncPoll 按「范围查询可重跑」消费。 */
     void OnSyncAfter(const QString& json);
+    /* 窗口侧只接受已过滤好的新建/修改/重命名路径（UI 线程合并排空后广播）。 */
+    void OnSyncPath(const QString& path);
     /* 盘变化（18 到达 / 17 移除，UI 线程）：引擎只报盘符，删索引/扫单盘按设置页策略。 */
     void OnDriveChange(int kind, const QString& drive);
     void SyncPollTick();                     /* 150ms：数量比对 + 脏标记消费（参照 XjsSyncWatchTick） */
@@ -439,6 +460,9 @@ private:
     void OnSearchCompleteEvent(int fingerprint);
     void OnSearchPartialEvent();
     void RefreshStatus();
+    /* 皮肤：载入本窗档案皮肤到 m_win；SyncGlobalSkinMirror 仅把本窗皮肤镜像给全局（菜单/弹窗用） */
+    void LoadProfileSkin();
+    void SyncGlobalSkinMirror();
 
     void SelectRow(int idx, bool scrollIntoView);
     /* Shift 锚点唯一写入口：行号连同那一刻的文件ID一起记（结果重排后按ID找回原文件） */
@@ -463,6 +487,9 @@ private:
     void DragOutTagText(const QString& text);
     /* 行内重命名触发收口（启动成功挂 500ms 光标闪烁表；驱动器/组行自拒由窗口类判） */
     bool StartRenameFor(int idx);
+    /* 整块自绘页（list.paint BLOCK）没有原生行几何：改用宿主的窗内输入卡，
+       键盘/IME/光标/错误提示仍走同一套模态卡，提交仍走 XjsSearchWindow::RenameApply */
+    bool StartRenameAskFor(int idx);
     /* 框选（现有版 XjsMarquee* 同构）：矩形随点更新 + 选区按 y-span 下发 + 边缘自动滚动 */
     void ListMarqueeTrackTo(const QPointF& pt);
     void ApplyMarqueeSelection(double y0c, double y1c, double rx1, double rx2);
@@ -511,6 +538,60 @@ private:
     void PopupCtxMenu(const QPoint& globalPos, const QVector<MenuItem>& items,
                       const QStringList& 系统路径, std::function<void(int)> onActivate);
     void OnMenuAction(int id);
+    /* 整块图表视图 (list.paint 插件): 选定脚本 → 胶囊 @图表:脚本名 + 切视图 + 重搜; 列表区命中短路判定 */
+    void ApplyChartScript(const QString& script);
+    bool ChartListActive() const;
+    public:
+    /* list.paint 扩展 (2026-12-24): 输入框浮层按帧同步 / 整块视图开关 (插件 API 用) */
+    void SchedulePluginListInputs(const QVector<PluginListInputSpec>& specs);
+    void SetPluginBlockMode(bool on);
+    bool PluginBlockMode() const;
+    /* @图表:<脚本> 胶囊当前值 (已收口且非空; 插件经 window.state「图表脚本」读取) */
+    QString ChartCapsuleScript() const;
+    private:
+    /* 胶囊 ↔ 整块图表视图同步：胶囊进来切视图，胶囊摘掉/改空退出 */
+    void SyncChartCapsule();
+    bool HasChartCapsule() const;
+    /* 退出图表视图时顺手摘掉 @图表 胶囊 (不重搜; 胶囊不参与查询, 结果本来就对得上) */
+    void RemoveChartCapsulesQuiet();
+    QString m_chartCapsuleScript;    /* 上一次生效的 @图表 胶囊脚本 (空 = 无胶囊驱动) */
+    /* list.paint 交互事件: 组装 XjsListInputEvent 并转发给已注册插件 (窗口坐标已由调用方换算成画布 DIP) */
+    void SendListInput(int kind, int scope, int rowIndex, int rowFileId, const QPointF& canvasPt,
+                       int button = 0, int wheelDelta = 0, Qt::KeyboardModifiers mods = {});
+    /* 整块自绘页指针点换算: 普通整页 = 视口点 + 滚动偏移 (内容坐标); 视口虚拟长页 = 视口本地坐标 */
+    QPointF ChartBlockPoint(const QPointF& cp, const QRectF& listRect) const;
+    /* 清掉指针进入/按下跟踪; sendLeave=true 时补发 LEAVE (退出图表视图/离开列表区) */
+    void ResetListPointerState(bool sendLeave);
+    /* 预览内容区被插件接管 (list.paint PREVIEW scope) 时的画布矩形 (窗口 DIP); 未接管返回空矩形 */
+    QRectF PreviewPluginCanvasRect() const;
+    void ResetPreviewPointerState(bool sendLeave);
+    /* 宿主浮层统一层级: 插件面板 < @候选 < 模态 < Toast; list.paint 控件 Sync 后调一次,
+       保证控件永远垫在宿主浮层下面 (不把弹层改成独立组件)。 */
+    void RaiseHostOverlays();
+    /* list.paint 整块自绘页滚动 (脚本 SetContentHeight > 视口高): 滚动条命中/拖动 + 滚轮/翻页键。
+       偏移变更经 Host::ApplyChartScroll 通知插件 SCROLL 事件并重绘。 */
+    bool ChartScrollbarPress(const QPointF& pt);
+    bool ChartScrollbarMove(const QPointF& pt);
+    void ChartScrollbarRelease();
+    void ApplyChartScroll(qreal y);
+    void UpdateChartScrollbarHover(const QPointF& pt);
+    /* list.paint 行区尺寸变化检测 (窗口缩放/侧栏/预览/缩放档): 变化时合并一轮后派发 RESIZE 事件 */
+    void NotifyListAreaResizeIfNeeded();
+    QRectF m_lastNotifiedListRect;
+    bool m_listResizeNotifyPending = false;
+    bool m_chartSbDrag = false;
+    qreal m_chartSbGrabY = 0;
+    int m_listPointerRow = -1;       /* ROW 模式当前悬停行 (-1 = 无) */
+    int m_listPointerFileId = -1;
+    bool m_listPointerInList = false; /* BLOCK 模式指针是否在列表画布内 */
+    bool m_listPressedInList = false;
+    int m_listPressButton = 0;
+    bool m_listPressRowMode = false;
+    int m_listPressRow = -1;
+    bool m_previewPointerIn = false; /* 预览画布 (插件 PREVIEW scope) 指针是否在内 */
+    bool m_previewPressed = false;
+    int m_previewPressButton = 0;
+    std::unique_ptr<XjsListInputOverlay> m_listInputs;
     bool ActivateIndexedMenuCommand(int id);   /* 收藏/自定义模式/插件模式等动态下标命令；命中=true */
     bool ActivateContextMenuCommand(int id);   /* 选中项打开/定位/复制/删除/重命名；命中=true */
     bool ActivateNavigationMenuCommand(int id);   /* 视图/侧栏/预览/设置/商城/更新/窗口动作；命中=true */
@@ -551,9 +632,8 @@ private:
     void PropertiesRunAction(PropsCard::Action action);
     void RenderPropertiesCard(QPainter& p);
     void PostFeedback(const QString& sentence, const QString& chain);      /* POST /api/feedback */
-    /* 崩溃诊断：先确认/查看内容，用户点发送才上传；取消即归档为 skipped。 */
+    /* 崩溃诊断：启动弹简短确认，点发送直接上传完整报告；暂不发送/关闭即归档为 skipped。 */
     void ShowCrashPrompt(const QString& path);
-    void ShowCrashReview(const QString& path, const QString& text);
     void SkipCrashReport(const QString& path);
     void SendCrashReport(const QString& path);
     void CloseConfirmAsk();
@@ -572,6 +652,8 @@ private:
     bool AliasAskPress(const QPointF& pt, bool shift);
     bool AliasAskRelease(const QPointF& pt);
     void AliasAskCommit();
+    void CommitRenameAsk();   /* 重命名输入卡（purpose=2）确认：校验/落盘失败把提示写回卡内红字 */
+    void AliasClearError();   /* 重命名卡用户继续编辑时清掉上一次红字并按空说明重排 */
     bool AliasKey(QKeyEvent* ev);
     void AliasInputText(const QString& t);
     void AliasSetPreedit(const QString& t);
@@ -678,6 +760,9 @@ private:
     /* 列表点击待定：慢速二击/单击打开/聚合组行折叠；动作仍由宿主执行 */
     ListClickController m_listClick;
     bool             m_editPress = false;    /* 搜索框按下待拖选（move=拖选，release=收尾） */
+    int              m_pathBarPressed = -99; /* 路径面包屑按下目标：>=0 段下标 / -2 「...」 / -99 无按下（UP 取走清零） */
+    void             PathBarGoTo(const QString& targetDir);
+    void             PathBarActivate(int hitVal, const QPoint& anchorGlobal);
     /* 搜索框未聚焦按下：原地松开 = 聚焦+定位，越 6px = 系统拖窗（现有版 s_searchDragPending） */
     bool             m_searchDragPending = false;
     QPointF          m_searchDragPress;
@@ -701,6 +786,8 @@ private:
     SplitterDrag     m_splitter;            /* 预览分隔条 / 侧栏右缘拖宽二选一 */
     bool             m_pluginPanelPressed = false;  /* 插件面板按下中：松手在面板外也要补 LUP/RUP */
     QWidget*         m_pluginPanelWidget = nullptr; /* 第一方 Qt 面板容器（每窗一个；面板 CLOSE 销毁） */
+    QWidget*         m_dimOverlay = nullptr;        /* 主窗画布失焦暗化叠层（挂在主窗上，铺满客户区） */
+    int              m_dimPreviewMode = 0;          /* 仅抓帧调试用：1 强制失焦态 / -1 强制关闭 / 0 正常 */
     PreviewTakeover  m_previewTakeover;     /* 预览插件接管：当前 fileId 与请求世代 */
     /* 列表滚动条：thumb 拖动/轨道连发态；几何、翻页、hover、定时器仍由宿主执行 */
     ListScrollbarGesture m_scrollbar;

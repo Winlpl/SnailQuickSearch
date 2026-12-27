@@ -16,9 +16,13 @@
 #include <QString>
 #include <QVector>
 
+#include <functional>
+
 #include "xjs_layout.h"
 #include "xjs_sidebar_model.h"
 #include "xjs_skin.h"
+
+struct xjs_result;
 
 namespace xjs {
 
@@ -37,7 +41,11 @@ class XjsSearchWindow;
    **不进缓存**，真图标就绪经 DRAW_ICON→广播重绘的下一帧落缓存。
    tag = "row:<px>" / "grid:<px>" / "preview:<px>"，供异步闸门区分请求来源；
    itemIndex = 结果表项号（行号/网格格号/预览选中行）。 */
-QPixmap CachedIcon(const Engine& eng, int itemIndex, int fileId, int px, const char* tag, qreal scale);
+QPixmap CachedIcon(const Engine& eng, int itemIndex, int fileId, int px, const char* tag, qreal scale,
+                   bool allowFetch = true);
+/* 同上缓存，但直接吃 xjs_result*（供插件列表绘制等拿不到 Engine& 的路径复用同一份进程级图标缓存；
+   搜索未完成或图标仍排队时只返回占位图不落缓存，等 DRAW_ICON/完成广播重绘后再缓存真图）。 */
+QPixmap CachedIconRaw(::xjs_result* result, int itemIndex, int fileId, int reqPx, const char* tag);
 /* 当前帧的图标请求倍率 = Canvas 的 DPR × 页面缩放；直接取自 QPainter 变换，避免各调用点重算。 */
 qreal IconRequestScale(const QPainter& p);
 /* 释放图标缓存（隐藏到托盘/最小化时调用，下次显示重新按需取图） */
@@ -193,7 +201,8 @@ void ColumnsRenderEmpty(QPainter& p, Layout& L, const Skin& s,
                         bool showScopeCta = false, bool scopeHover = false,
                         bool scopePress = false,
                         bool searchProgress = false, qreal progressFrac = 0.18,
-                        bool suppressWelcome = false);
+                        bool suppressWelcome = false,
+                        const QString& ctaTextOverride = QString());
 
 /* 结果行（xjs_rows.cpp）：只画可见区间 + 纵向滚动条；行数据走 XjsSearchWindow::RowData
    的每窗缓存（参照 XjsEnsureRowData/g_rowCache），可见行 ≤ 60 时不再逐帧读引擎。 */struct RowViewState {
@@ -209,6 +218,11 @@ void ColumnsRenderEmpty(QPainter& p, Layout& L, const Skin& s,
     int  driveBar = 1;                     /* 0 禁用 / 1 跟随名称列 / 2 铺满（参照 driveBarMode） */
     bool vscrollVisible = false;
     bool contentSearch = false;            /* 内容搜索：行底多一条 22px 片段带 */
+    /* 局部重画带（窗口 DIP，空 = 整行视口）：列表滚动只补画露出的一条时，
+       把它裁到该带并只遍历带内行（图标可见区间仍按整视口记）。 */
+    QRectF bandClip;
+    /* 行画完后的外部叠加绘制 (插件 list.paint, scope=ROW): (painter, 行号, fileId, 行矩形) */
+    std::function<void(QPainter&, int, int, const QRectF&)> onRowPaint;
 };
 void RowsRender(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g, const RowViewState& st);
 void GridRender(QPainter& p, const Layout& L, const Skin& s, const RowViewState& st);

@@ -21,6 +21,8 @@
 
 #include <functional>
 
+#include "xjs_skin.h"
+
 namespace xjs {
 
 struct AtMenuRow {
@@ -59,6 +61,8 @@ public:
     bool SetFilter(const QString& fragment, const QString& dropExact = QString());
     void Place(const QPointF& topLeft, qreal hostWidth, qreal hostBottom);
     void SetZoom(qreal zoom);
+    /* 所属搜索窗皮肤：由宿主在创建/换肤时注入，浮层不读全局皮肤镜像 */
+    void SetSkin(const Skin& s) { m_skin = s; }
     void Close();
     /* 双击第二击穿透保护：首击已接受并收起浮层时，系统把第二击派给底下列表，
        命中「刚刚点过浮层」的时间/位置窗口就吞掉这一击（参照 XjsAtMenuDblClick）。 */
@@ -122,6 +126,7 @@ private:
     qreal              m_panelW = 190;
     qreal              m_panelH = 0;
     qreal              m_zoom = 1.0;   /* 页面缩放：面板逻辑尺寸 × zoom = 子窗口实际 DIP */
+    Skin               m_skin;         /* 所属搜索窗皮肤副本（宿主换肤时同步） */
     int                m_shown = 0;
 };
 

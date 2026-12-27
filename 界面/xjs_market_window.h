@@ -97,7 +97,12 @@ private:
         QString caps;
         bool enabled = false;
         bool loaded = false;
-        bool demo = false;   /* 市场源未接入的样式演示卡：只展示“安装”按钮 */
+        bool remote = false;      /* 插件商城远程条目（未安装）：展示「安装」按钮，下载解压后才进本机列表 */
+        bool updateAvailable = false; /* 本机条目：插件商城有更新版本，展示「更新」按钮 */
+        QString updateVersion;    /* 商城最新版本（仅 updateAvailable 时有效） */
+        bool installing = false;  /* 条目正在下载/安装（远程条目）或热更新（本机条目） */
+        QString installPhase;     /* download / verify / extract */
+        int installPercent = -1;  /* 0..100；-1 = 总量未知 */
         QColor tile;
     };
 
@@ -117,6 +122,10 @@ private:
         QString kind;
         QString key;
         QString name;
+        QString btnText;    /* 仅按钮行：按钮上的文字（"按钮文字"，缺省 = name） */
+        QString confirmTitle;   /* 仅按钮行：可选二次确认（"确认标题"/"确认文字"/"确认说明"） */
+        QString confirmText;
+        QString confirmDetail;
         QString desc;
         QString value;
         QString linkText;   /* 说明内链：清单 "链接文字"/"链接地址"（地址白名单见 RebuildConfigRows） */

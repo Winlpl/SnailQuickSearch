@@ -81,9 +81,9 @@ int XjsDeleteAsk::Hit(const QPointF& pt) const {
     return 0;
 }
 
-void XjsDeleteAsk::Paint(QPainter& p, qreal widthDip, qreal heightDip) {
+void XjsDeleteAsk::Paint(QPainter& p, qreal widthDip, qreal heightDip, const Skin& skin) {
     if (!m_open) return;
-    const Skin& s = App::Get().skin;
+    const Skin& s = skin;
     const qreal W = widthDip, H = heightDip;
     if (!m_backdrop.isNull()) p.drawPixmap(QRectF(0, 0, W, H), m_backdrop, m_backdrop.rect());
     p.fillRect(QRectF(0, 0, W, H), QColor(15, 18, 26, 115));

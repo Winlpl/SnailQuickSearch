@@ -291,7 +291,7 @@ void XjsSearchWindow::GuideRender(QPainter& p) {
     const GuideStep& st = kGuideSteps[raw];
     QVector<QStringList> paras;
     const GuideRects R = GuideLayout(L, raw, m_guide.Index(), m_guide.Count(), &paras);
-    const Skin& sk = App::Get().skin;
+    const Skin& sk = m_skin;
     const qint64 el = QDateTime::currentMSecsSinceEpoch() - m_guide.StepStart();
     const qreal pad = 16;
 

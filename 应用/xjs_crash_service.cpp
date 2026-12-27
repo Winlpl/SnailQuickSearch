@@ -125,11 +125,6 @@ void CrashReportService::MarkHandled(const QString& path, const QString& bucket)
     QFile::rename(path, path + QLatin1Char('.') + safeBucket);
 }
 
-QString CrashReportService::FormatReportForDisplay(const QString& report, int maxChars) {
-    if (maxChars <= 0 || report.size() <= maxChars) return report;
-    return report.left(maxChars) + QStringLiteral("\n…（仅展示前 %1 字，发送时附带完整报告）").arg(maxChars);
-}
-
 bool CrashReportService::Submit(const QString& reportPath, const QString& appVersion,
                                 const QString& languageCode) {
     if (m_busy) return false;

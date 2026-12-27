@@ -46,8 +46,17 @@
  *   2026-11-08 三批表尾追加 "ui.confirm" (弹宿主询问框并同步拿到点了哪个按钮): 插件要执行不可逆动作
  *   (删/改名/移动/打开可执行文件) 前自己拦一道 —— 与 ui.input 同族, 复用同一个自绘卡片与模态泵。
  *   2026-11-09 表尾追加 "nl.sentence": 把 `@一句话:` 拆句器公开给插件 (胶囊 + 多重搜索 JSON +
- *   错误信息一次给全)。**唯一一条任意线程可调的解析型 API** —— 它是纯本地规则、不碰窗口状态,
+ *   错误信息一次给全)。**首条任意线程可调的解析型 API** —— 它是纯本地规则、不碰窗口状态,
  *   所以别套其余 API 的 UI 线程闸。同样只加名字, 结构与 ABI 号一处未动。
+ *   2026-12-26 表尾追加 "result.dirTree" (当前结果集目录层级树全量聚合, 任意线程; 同一实现经
+ *   插件/公共/xjs_result_tree.h 对原生插件开放, Lua 图表 files.tree() 也走同一宿主 API,
+ *   避免通用结果聚合能力只服务某个插件/只给脚本)。同样只加名字, 结构与 ABI 号一处未动。
+ *   2026-12-27 表尾追加 "result.dirChildren" (把目录树里折叠的 "其余" 展开为真实直属子项列表,
+ *   分页/按占用排序; 同样任意线程、所有原生插件与 Lua files.dirChildren() 共用)。
+ *   2026-12-27 表尾追加 "data.version" / "data.changesSince" (宿主统一数据变更中心游标:
+ *   引擎同步/宿主改名删除/重建清库统一 revision+epoch; 插件收到 XJS_PLUGIN_EVT_SYNC 纯信号后
+ *   按游标拉取变化详情，日志溢出或跳号自动 full=true; 任意线程可调; 所有原生插件与 Lua
+ *   files.version/changesSince 共用)。
  *
  * 形态 = 清单 + DLL 双件:
  *   plugins\<插件id>\manifest.json   声明 (能力/菜单/搜索模式…)
@@ -117,7 +126,7 @@ enum {
 enum {
     XJS_PLUGIN_EVT_SEARCH_COMPLETE = 1 << 0,   /* 搜索完成 (window/result = 所属窗口; count 自取 xjs_result_GetCount) */
     XJS_PLUGIN_EVT_SELECTION       = 1 << 1,   /* 选中变化 (window/result = 所属窗口; 选中自取 GetSelectedCount/CopySelectedFileId) */
-    XJS_PLUGIN_EVT_SYNC            = 1 << 2,   /* 文件同步变化 (进程级: window=0, result=NULL) */
+    XJS_PLUGIN_EVT_SYNC            = 1 << 2,   /* 数据变化 settled 纯信号 (进程级: window=0, result=NULL; 变化详情用 data.version/data.changesSince 拉取) */
     XJS_PLUGIN_EVT_DBSTATE         = 1 << 3,   /* 库状态 (预留; 进程级: window=0, result=NULL) */
     XJS_PLUGIN_EVT_SKIN           = 1 << 4,  /* 皮肤变化 (window = 换肤窗口令牌; 自建窗口取新皮肤重绘, 配合 GetSkinJsonOf) */
     XJS_PLUGIN_EVT_PLUGINS        = 1 << 5  /* 插件启停/注册表变化 (进程级: window=0, result=NULL;
@@ -229,8 +238,13 @@ struct XjsPluginHost {
        只收本进程窗口, 跨进程句柄 = ERR_NOTFOUND) */
     int (XJS_PLUGIN_CALL *Summon)(XjsPluginCtx*, void* hwnd);
     /* 皮肤/尺度 (仅 UI 线程): {"dpi":120,"zoom":1.25,"font":"Microsoft YaHei UI",
-       "bg1":"#14171f","bg2":"#1b2030","panel":"#…","text":"#…","dim":"#…","accent":"#…","line":"#…"}
-       供插件自建窗口画同风格 UI; 颜色 #RRGGBB */
+       "bg1":"#14171f","bg2":"#1b2030","panel":"#…","text":"#…","dim":"#…","accent":"#…","line":"#…",
+       "panel2":…, "border":…, "borderStrong":…, "textDim":…, "textFaint":…, "snippet":…,
+       "accent2":…, "accentSoft":…, "ok":…, "okSoft":…, "err":…, "errSoft":…, "warn":…,
+       "rowHover":…, "hl":…, "hlBg":…, "timeBadge":…, "menuBg":…, "driveTrack":…, "zebra":…}
+       供插件自建窗口画同风格 UI; 旧七键 (bg1/bg2/panel/text/dim/accent/line) 始终最先输出保持兼容,
+       新增键与 list.paint 语义色槽同名同源。颜色为 #RRGGBB; 皮肤中带透明度的语义底
+       (如 accentSoft/hlBg/menuBg/driveTrack/zebra) 输出 #AARRGGBB */
     int (XJS_PLUGIN_CALL *GetSkinJson)(XjsPluginCtx*, char* buf, int cap);
     /* 预览接管异步交付 (P2 preview 能力; requestId 必须来自 OnPreview 的 reqJson, 过期请求宿主静默丢弃)
        位图 = 32bpp BGRA 自上而下, stride 为字节行距 */
@@ -303,9 +317,10 @@ struct XjsPluginHost {
     void* (XJS_PLUGIN_CALL *QueryApi)(XjsPluginCtx*, const char* name);
 };
 
-/* ==================== 名称式扩展 API (host->QueryApi 按名解析; 除 nl.sentence 外仅 UI 线程) ====================
- * 唯一的线程例外 = nl.sentence (纯解析, 任意线程; 见下方它的注释)。其余每一条都摸窗口/UI 状态,
- * 错线程调 = ERR_THREAD。config.get/config.set 走任意线程闸, 但那两条只碰插件自己的配置存储。
+/* ==================== 名称式扩展 API (host->QueryApi 按名解析; 默认仅 UI 线程) ====================
+ * 线程契约以各条注释为准: 多数接口摸窗口/UI 状态, 错线程调 = ERR_THREAD;
+ * nl.sentence / result.dirTree / result.dirChildren 等只读解析或结果集查询型接口任意线程可调;
+ * config.get/config.set 走任意线程闸, 但它们只碰插件自己的配置存储。
  * 用法 (Init 里或之后任意时刻):
  *   if (host->size < offsetof(XjsPluginHost, QueryApi) + sizeof(void*)) return XJS_PLUGIN_ERR_FAIL; // 旧宿主
  *   auto settingsGet = (XjsApiSettingsGet)host->QueryApi(ctx, XJS_API_SETTINGS_GET);
@@ -476,7 +491,132 @@ typedef int (XJS_PLUGIN_CALL *XjsApiLangsList)(XjsPluginCtx*, char* buf, int cap
    自查 xjs_result_IsEffective (窗口销毁即失效, 不得长期缓存)。 */
 #define XJS_API_WINDOW_RESULT   "window.result"
 struct xjs_result;   /* 引擎结果对象 (typedef struct xjs_result xjs_result, 完整定义 xunjieso.h) */
+struct xjs_engine;
 typedef xjs_result* (XJS_PLUGIN_CALL *XjsApiWindowResult)(XjsPluginCtx*, XjsWindowToken window);
+
+/* result.dirTree: 当前结果集的目录层级树全量聚合 (2026-12-26 表尾追加; **任意线程**; 只读)
+ * ============================================================================
+ * 公平性口径: 这类"结果集目录层级/占用聚合"是通用插件能力, 不再只由 lua-chart 脚本私有实现 ——
+ *   宿主 API(result.dirTree)、插件公共实现(插件/公共/xjs_result_tree.h 的
+ *   xjs_plugin::BuildResultDirTree)与 Lua 图表的 files.tree() 共用同一份算法与输出,
+ *   任何原生插件都能直接调用, 任何 Lua 脚本都能通过 files.tree() 取到同一棵数。
+ * 输入 req (structSize 必填; 字段先校验再读):
+ *   result = xjs_result* (window.result 或事件回调拿到的结果对象句柄; 必须仍有效)
+ *   engine = xjs_engine* (可 NULL = 默认引擎)
+ *   maxNodes / maxChildren / maxDepth <=0 = 默认 2400 / 16 / 10
+ *   fullFileLimit: 结果行数 <= 此值时每目录保留全部直属文件; 0 = 默认 400; <0 = 关闭
+ *   total: >0 = 调用方给定的结果行数快照; <=0 = 从 result 读取
+ *   progress/progressUser (可空): 全量扫描期间在调用线程同步回调, 返回非 0 请求取消;
+ *      取消时本 API 返回 XJS_PLUGIN_ERR_STATE。
+ * 输出 (调用方缓冲约定; UTF-8 JSON; 空 buf/cap 只报所需字节数 —— 注意会完整扫描一次):
+ *   {"total":N,"files":N,"sum":N,"dirs":N,"tree":{...}}
+ *   目录节点 {"kind":"dir","name":"..","folder":"..","size":N,"count":N,
+ *             "restSize":N,"restCount":N,"children":[...]}
+ *   文件节点 {"kind":"file","id":N,"name":"..","size":N,"mtime":N}
+ *   每层 children + rest 恒等于节点总值(size/count); 目录/文件按占用降序。
+ * 这是只读引擎数据, 不碰窗口/UI, 工作线程可直接调用; 但全量扫描较重, 建议在插件工作线程调用。
+ * 需要结构化节点/进度取消的原生插件可直接 include 插件/公共/xjs_result_tree.h。
+ */
+typedef struct XjsDirTreeReq {
+    unsigned int structSize;             /* = sizeof(XjsDirTreeReq) */
+    struct xjs_result* result;           /* 引擎结果对象 (必填) */
+    struct xjs_engine* engine;           /* NULL = 默认引擎 */
+    int maxNodes;                        /* <=0 用默认 2400 */
+    int maxChildren;                     /* <=0 用默认 16 */
+    int maxDepth;                        /* <=0 用默认 10 */
+    int fullFileLimit;                   /* 0 用默认 400; <0 关闭小结果全文件模式 */
+    int total;                           /* <=0 从 result 读取 */
+    int flags;                           /* 保留 0 */
+    int (XJS_PLUGIN_CALL *progress)(void* user, long long done, long long total);
+    void* progressUser;
+} XjsDirTreeReq;
+#define XJS_API_RESULT_DIR_TREE "result.dirTree"
+typedef int (XJS_PLUGIN_CALL *XjsApiResultDirTree)(XjsPluginCtx*, const XjsDirTreeReq* req,
+                                                    char* buf, int cap);
+
+/* result.dirChildren: 当前结果集中某个目录的直属子项（"其余"展开；2026-12-27 表尾追加; 任意线程; 只读）
+ * ============================================================================
+ * result.dirTree 的配套公共能力: 树里因 maxChildren/maxNodes 预算折叠的 "其余" 可以点开,
+ * 用本 API 拿到真实的直接子目录与直属文件（每个都带大小/数量/文件ID），不再是一块黑洞。
+ * 同一实现经 插件/公共/xjs_result_tree.h 的 xjs_plugin::BuildResultDirChildren 对所有原生插件开放,
+ * Lua 图表的 files.dirChildren(folder[, offset, limit]) 也走同一宿主 API。
+ * 输入 req (structSize 必填):
+ *   result / engine / total / progress / progressUser 同 result.dirTree
+ *   folder = UTF-8 目标目录规范路径（目录树节点的 folder 字段；空串 = 合成根的直接一级范围）
+ *   offset = 分页起点（0 起）; limit <=0 默认 2000, 上限 20000
+ * 输出 (UTF-8 JSON):
+ *   {"total":N,"files":N,"sum":N,"count":N,"dirs":N,"offset":N,"hasMore":bool,
+ *    "items":[{"kind":"dir","name":"..","folder":"..","size":N,"count":N},
+ *             {"kind":"file","id":N,"name":"..","size":N,"mtime":N}, ...]}
+ *   items 按占用降序（同大小目录优先于文件）；count = 直属子项总数（目录+文件）。
+ * 这是只读引擎数据, 不碰窗口/UI, 工作线程可直接调用。
+ */
+typedef struct XjsDirChildrenReq {
+    unsigned int structSize;             /* = sizeof(XjsDirChildrenReq) */
+    struct xjs_result* result;           /* 引擎结果对象 (必填) */
+    struct xjs_engine* engine;           /* NULL = 默认引擎 */
+    const char* folder;                  /* 目标目录 (UTF-8, 可空串 = 合成根) */
+    int offset;                          /* 分页起点, <0 按 0 */
+    int limit;                           /* <=0 默认 2000, 上限 20000 */
+    int total;                           /* <=0 从 result 读取 */
+    int flags;                           /* 保留 0 */
+    int (XJS_PLUGIN_CALL *progress)(void* user, long long done, long long total);
+    void* progressUser;
+} XjsDirChildrenReq;
+#define XJS_API_RESULT_DIR_CHILDREN "result.dirChildren"
+typedef int (XJS_PLUGIN_CALL *XjsApiResultDirChildren)(XjsPluginCtx*,
+                                                        const XjsDirChildrenReq* req,
+                                                        char* buf, int cap);
+
+/* data.version: 宿主统一数据变更中心当前版本 (2026-12-27 表尾追加; **任意线程**; 只读)
+ * 输出 (UTF-8 JSON): {"epoch":N,"revision":N}
+ *   epoch = 整代标识（加载/重建/清库/盘清理时递增）；revision = 单调递增修订号。
+ *   两字段都为 JSON number（double 安全范围内；宿主/引擎内部用 64 位整数）。 */
+#define XJS_API_DATA_VERSION "data.version"
+typedef int (XJS_PLUGIN_CALL *XjsApiDataVersion)(XjsPluginCtx*, char* buf, int cap);
+
+/* data.changesSince: 从游标 (epoch, revision) 拉取后续变化 (2026-12-27 表尾追加; **任意线程**; 只读)
+ * 触发方式: 宿主只在插件通过 data.watch 声明了订阅域、且新变化命中该域时，按合并/节流窗口
+ *   派发 XJS_PLUGIN_EVT_SYNC 纯信号（进程级, window=0, result=NULL），不再每次文件同步都推送；
+ *   插件收到后按自己保存的游标调用本 API；不把大 JSON 塞进事件本身。
+ * 输入 req (structSize 必填):
+ *   epoch / revision = 上次保存的游标（首次传 epoch=0, revision=0 或先调 data.version 取基线）
+ *   limit <=0 默认 256, 上限 1000（按条分页，hasMore=true 时用返回的 revision 继续拉）
+ * 输出 (UTF-8 JSON):
+ *   {"epoch":N,"from":N,"revision":N,"full":bool,"hasMore":bool,
+ *    "changes":[{"rev":N,"type":"create|modify|delete|rename|reset","reason":"sync|host|gap|...",
+ *                "path":"..","oldPath":".."(rename),"isDir":bool,"subtree":bool(目录删除/重命名),
+ *                "id":N,"deletedCount":N,"deletedIds":[..](最多 256 条),"deletedIdsTruncated":bool,
+ *                "sizeBefore":N,"sizeAfter":N}, ...]}
+ *   full=true（epoch 不符 / 游标过旧已被日志覆盖 / 跳号或溢出）: changes 为空，调用方应
+ *   把所有缓存视为失效并从当前 revision 重新开始（重查结果/目录树/脚本重排）。
+ * 这是只读宿主快照，不碰窗口/UI，工作线程可直接调用。
+ */
+typedef struct XjsDataChangesReq {
+    unsigned int structSize;             /* = sizeof(XjsDataChangesReq) */
+    long long epoch;                     /* 上次保存的 epoch */
+    long long revision;                  /* 上次保存的 revision */
+    int limit;                           /* <=0 默认 256; 上限 1000 */
+    int flags;                           /* 保留 0 */
+} XjsDataChangesReq;
+#define XJS_API_DATA_CHANGES_SINCE "data.changesSince"
+typedef int (XJS_PLUGIN_CALL *XjsApiDataChangesSince)(XjsPluginCtx*,
+                                                       const XjsDataChangesReq* req,
+                                                       char* buf, int cap);
+
+/* data.watch: 声明本插件关心哪些数据变化（2026-12-27 表尾追加; **任意线程**; 覆盖式订阅）
+ * 输入 scopeJsonUtf8 (UTF-8 JSON):
+ *   NULL / "" / {"enabled":false}  = 取消订阅（宿主不再向本插件派发 SYNC）
+ *   {"all":true}                    = 关注全部变化（未声明订阅域时的缺省行为；仍受合并/节流约束）
+ *   {"paths":["D:\\dir","E:\\file"],"epoch":N,"revision":N}
+ *                                   = 只关心这些目录/文件根下的变化（含父目录整棵删除/重命名）；
+ *                                     epoch/revision 可选 = 订阅者已处理到的数据游标，
+ *                                     若游标之后已有命中变化，宿主会补一次派发（防止搜索期间漏变化）。
+ * 宿主只在“有订阅且命中”时派发 XJS_PLUGIN_EVT_SYNC，并合并短时间窗内的多条变化；
+ * 没有订阅或变化与订阅域无关时只记变更日志、不派发、不唤醒插件。
+ * 返回 XJS_PLUGIN_OK / XJS_PLUGIN_ERR_ARG。 */
+#define XJS_API_DATA_WATCH "data.watch"
+typedef int (XJS_PLUGIN_CALL *XjsApiDataWatch)(XjsPluginCtx*, const char* scopeJsonUtf8);
 
 /* drag.lastPaths: 最近一次宿主列表拖出会话的文件路径快照 (仅 UI 线程; 2026-09-29 表尾追加)
    → 返回值 = 该会话结束时刻 (GetTickCount 刻度; 0 = 宿主从未拖出过/旧宿主/插件被禁);
@@ -670,6 +810,22 @@ enum {
 typedef int (XJS_PLUGIN_CALL *XjsApiWindowSelect)(XjsPluginCtx*, XjsWindowToken window,
                                                   const XjsSelectReq* req, char* buf, int cap);
 
+/* window.fileMenu: 在插件自绘整页（list.paint 整块视图）里复刻原生列表的右键菜单。
+   落点与原生列表右键同一套：找行 → 若目标未选中先单选它（选中项本身不换选中）→ 调宿主
+   ShowContextMenu（NativeCtxMenu 开走系统 IContextMenu，关走自绘菜单，含打开/打开方式/
+   复制路径/定位/重命名/删除/属性等全部原生动作）。x/y 与 list.paint.input 的 ev.x/ev.y 同
+   坐标系（画布局部 DIP；draw.content 页含 scrollY，宿主自行换算成屏幕坐标）。
+   回包：{"文件ID":id,"行号":row,"选中数":n}；行不在当前结果里 = ERR_NOTFOUND。 */
+typedef struct XjsFileMenuReq {
+    unsigned int structSize;   /* = sizeof(XjsFileMenuReq) */
+    int   fileId;              /* 引擎 FileId，必须属于当前结果 */
+    float x, y;                /* 画布坐标（与 on_event 的 ev.x/ev.y 同一口径） */
+    int   flags;               /* 保留，传 0 */
+} XjsFileMenuReq;
+#define XJS_API_WINDOW_FILE_MENU "window.fileMenu"
+typedef int (XJS_PLUGIN_CALL *XjsApiWindowFileMenu)(XjsPluginCtx*, XjsWindowToken window,
+                                                    const XjsFileMenuReq* req, char* buf, int cap);
+
 /* clipboard.files: 把该窗**当前选中集**按"复制/剪切文件"放上剪贴板 (CF_HDROP; 仅 UI 线程;
    2026-11-08 表尾追加)。语义 = 用户按 Ctrl+C / Ctrl+X: 同一条实现, 连剪切灰显与"这一批太多,
    操作会慢"的温馨提示都在里面。粘贴进资源管理器即复制/移动 —— 目标目录归用户, 宿主不代劳。
@@ -829,7 +985,8 @@ typedef int (XJS_PLUGIN_CALL *XjsApiMarketCapture)(XjsPluginCtx*, int* wOut, int
              "行区":[l,t,r,b],                          // 行内容区 (表头之下), 打码最常用这块
              "行高":h,"首行":n,"亚行偏移":px},           // 行高含内容片段带; 首行+亚行偏移 = 滚动位置
      "列":[{"字段":"文件名","标题":"名称","矩形":[l,t,r,b]},…],   // **只含可见列**, 已裁到行区
-     "搜索框":[l,t,r,b],"侧栏":[l,t,r,b],"预览":[l,t,r,b],"状态栏":[l,t,r,b]
+     "搜索框":[l,t,r,b],"侧栏":[l,t,r,b],"预览":[l,t,r,b],"预览内容":[l,t,r,b],
+     "状态栏":[l,t,r,b]                                  // 预览内容 = 预览面板标题栏下方 body (list.paint scope 3 画布)
    }
    零矩形 = 该块此刻不存在 (预览面板关着/侧栏收起/状态栏隐藏), 调用方跳过它即可。 */
 #define XJS_API_WINDOW_LAYOUT   "window.layout"
@@ -854,6 +1011,47 @@ typedef int (XJS_PLUGIN_CALL *XjsApiWindowLayout)(XjsPluginCtx*, XjsWindowToken 
 #define XJS_API_WINDOW_INPUT    "window.input"
 typedef int (XJS_PLUGIN_CALL *XjsApiWindowInput)(XjsPluginCtx*, XjsWindowToken window,
                                                  const char* reqJsonUtf8, char* buf, int cap);
+
+/* ui.menu: 当前活动菜单的结构化读取与直接操作 (MCP/自动化; 仅 UI 线程; 全局不绑窗口)
+   覆盖全部宿主自绘菜单 (搜索窗右键/☰/模式/历史/筛选/列/胶囊/侧栏/消息条, 设置窗、商城窗、托盘等,
+   不论所属窗口) 以及 Qt QMenu 原生弹层 (原生右键菜单回退菜单、插件自己的 QMenu)。
+   无需截图识别、无需坐标点击: 按菜单项下标/标题路径定位，直接走真实激活回调。
+   reqJsonUtf8 = {
+     "op": "get"|"click"|"open"|"hover"|"close",   // 缺省 get; 中文别名 查/点击/展开/悬停/关闭 也收
+     "path": [0, "子项标题", ...],   // 从根到目标的路径: 数字=当前可见行下标(含过滤后, 与快照 下标 一致),
+                                     // 字符串=标题(精确→忽略大小写→唯一子串); 也收 "3/1" 文本路径
+     "button": "row"|"edit"|"delete" // 仅 click: 行体 / 自定义模式行尾编辑 / 删除(首击只进确认态, 再击真删)
+   }
+   快照每次新增字段: 类型("自绘"|"Qt菜单"), 每行 可点/命令(id 非 0)/行内按钮{编辑,删除}/删除待确认/
+   子菜单项(完整语义子树, 不必先展开); 打开的子菜单仍有 下级 几何。
+   → get: {"ok":true,"菜单":{...}} (无活动菜单 "菜单":null)
+   → click/open/hover: {"ok":true,"已点击"|"已展开"|"悬停":...,"菜单"?:{...}}; 失败 {"ok":false,"说明":"..."}
+   → close: {"ok":true,"已关闭":true}; 当前没有菜单 "ok":false。
+   自绘菜单操作不移动系统鼠标、不抢前台；Qt QMenu 直接 trigger 对应 QAction。 */
+#define XJS_API_UI_MENU         "ui.menu"
+typedef int (XJS_PLUGIN_CALL *XjsApiUiMenu)(XjsPluginCtx*, const char* reqJsonUtf8, char* buf, int cap);
+
+/* ui.virtualMouse: 宿主通用虚拟鼠标覆盖窗 (2026-12-27 表尾追加; 开启/关闭/移动/点击仅 UI 线程; 查询任意线程)
+   宿主维护一个置顶、透明、点击穿透、不抢焦点的进程级小窗，画一枚虚拟鼠标指针，用于自动化演示/录制
+   （真实系统指针不移动，也不会注入真实点击；实际点击请配合 window.input）。MCP 的截图与 GIF 会自动带上它。
+   reqJsonUtf8 = {
+     "op": "enable"|"disable"|"move"|"click"|"state"|"snapshot",  // 中文 开启/关闭/移动/点击/状态 也收
+     "x": n, "y": n,              // 全局屏幕逻辑像素 (DIP); enable 可选初位置; move 必填终点; click 可选瞬移点
+     "space": "screen"|"client"|"window", // 缺省 screen; client=相对 window 客户区; window=window.layout 物理坐标
+     "window": 0,                 // 仅 space=client|window 时用; 缺省 0 = 主搜索窗
+     "from_x": n, "from_y": n,    // 可选: move 的起点 (缺省取当前虚拟指针位置; 首次开启默认主屏中心)
+     "duration_ms": n,            // 可选: 贝塞尔移动时长, 缺省按距离自动 220~900ms; 0=瞬移
+     "cx1": n, "cy1": n, "cx2": n, "cy2": n, // 可选: 自定义三次贝塞尔两个控制点
+     "button": "left"|"right",    // click 缺省 left (仅视觉脉冲颜色)
+   }
+   → 状态: {"ok":true,"开启":bool,"可见":bool,"x":…,"y":…,"移动中":bool,"点击中":bool,"剩余毫秒":n,
+            "时长毫秒":n,"曲线":"bezier","起点":[x,y],"终点":[x,y],"控制点":[[x,y],[x,y]],"按钮":"left","等待毫秒":n}
+   → snapshot (任意线程): 可见时带 "物理矩形":[x,y,w,h] (屏幕物理像素)、"宽","高","格式":"rgba8888"、"像素":base64；
+     供录制线程按帧叠加, 调用方用完自行 alpha 合成。
+   失败 {"ok":false,"说明":"..."}; 非 UI 线程调写操作 = ERR_STATE。同一时刻一个虚拟鼠标；最后开启它的插件被禁用/
+   卸载时自动关闭。 */
+#define XJS_API_UI_VIRTUAL_MOUSE "ui.virtualMouse"
+typedef int (XJS_PLUGIN_CALL *XjsApiUiVirtualMouse)(XjsPluginCtx*, const char* reqJsonUtf8, char* buf, int cap);
 
 /* pluginwindow.*: 插件自建顶层窗口 (manifest 类型 "app") 的 MCP 可观测/可注入面
    (2026-11-30 表尾追加; 仅 UI 线程; 列表只读, capture 只读, input 写测试)。
@@ -883,6 +1081,262 @@ typedef int (XJS_PLUGIN_CALL *XjsApiPluginWindowOpen)(XjsPluginCtx*, XjsWindowTo
 #define XJS_API_PLUGIN_CLOSE    "pluginwindow.close"
 typedef int (XJS_PLUGIN_CALL *XjsApiPluginWindowClose)(XjsPluginCtx*, const char* tokenUtf8,
                                                        char* buf, int cap);
+
+/* list.paint: 列表区绘制扩展 (2026-12-24 表尾追加; 仅 UI 线程; 需能力位 "listPaint")
+   宿主把绘制原语交给插件: 插件在回调里只调用 ops 画图, 宿主不解释"图表/统计"语义。
+
+   回调时机 (恒 UI 线程, 在宿主列表绘制帧内 — 这是"回调禁在绘制帧内"契约的唯一例外):
+     - scope = XJS_PAINT_SCOPE_ROW  : 每个可见行调一次, 画布 = 该行矩形 (DIP),
+                                       RowIndex/RowFileId 给出该行身份; 宿主先画完内置行内容。
+     - scope = XJS_PAINT_SCOPE_BLOCK: 整块图表视图 (宿主 ☰ 菜单「图表视图」开启) 时调一次,
+                                       画布 = 列表区 (DIP), 宿主不画表头/行/选中;
+                                       整块视图期间列表的点击/框选/右键/键盘行导航一律短路。
+     - scope = XJS_PAINT_SCOPE_HEADER: 整块视图顶部原表头带 (画布 = 原列表表头矩形, DIP; 2026-12-24 表尾追加):
+                                       仅绘制不收事件, 插件可在此放标题/摘要/提示文字; 返回 0 = 未画保持空白。
+     - scope = XJS_PAINT_SCOPE_PREVIEW: 预览面板内容区 (画布 = 面板内标题栏下方 body, DIP; 2026-12-27 表尾追加):
+                                       预览面板打开时每帧调用, 宿主先画好面板头/关闭钮/宽窄钮;
+                                       任一插件返回非 0 = 接管 body, 宿主不再画内置预览内容; 全返回 0 = 原生预览。
+                                       面板未打开/被 preview-panel 插件接管时不调用。只绘制, 不转发原始指针事件;
+                                       通过 ops->Input/Control 声明的输入控件浮层照常可用。
+     - scope = XJS_PAINT_SCOPE_SIDEBAR: 侧栏内容区 (画布 = 侧栏整条矩形, DIP; 2026-12-27 表尾追加):
+                                       侧栏展开时每帧调用; 任一插件返回非 0 = 接管侧栏内容区, 宿主不再画内置分组;
+                                       全返回 0 = 原生侧栏。只绘制, 控件浮层照常可用。
+   回调契约: 只准调 ops; 禁止 IO / 等锁 / 调其它宿主 API / 重入; 必须快速返回 (只回放缓存)。
+   返回非 0 = 本插件画了内容 (整块 scope 下宿主据此判定是否有内容; 0 = 没画, 回落正常列表)。
+
+   几何坐标一律 DIP, 原点 = 画布左上角; 颜色 0xAARRGGBB。宿主 ops 内部按窗口缩放/DPI 落地。
+   想刷新列表 (统计线程算完后) 用 XjsApiListPaint.Repaint。
+   长任务等待/进度卡: 所有插件共用 插件/公共/xjs_progress_card.h 的
+   xjs_plugin::DrawProgressCard(ops, paint, title, done, total, elapsedMs)（文案中性“任务”，
+   有进度画百分比条、无进度画已等待秒数+滑动条；lua-chart 只是普通消费者，不是脚本专属）。
+
+   ops (XjsPaintOps):
+     Rect(paint,x,y,w,h,argb,radius,borderWidth)  borderWidth<=0 = 填充; >0 = 描边(width=线宽)
+     Line(paint,x1,y1,x2,y2,argb,width)           线段
+     Polyline(paint,xy,count,argb,width,closed)   xy = 2*count 个浮点 (x0,y0,x1,y1…); closed!=0 闭合
+     Circle(paint,cx,cy,r,argb,borderWidth)       同上 (<=0 填充 / >0 描边)
+     Pie(paint,cx,cy,r,startDeg,sweepDeg,argb)    扇区 (角度制, 逆时针)
+     Text(paint,x,y,utf8,fontSlot,argb,align)     x 为对齐锚点 (left=左缘/center=中心/right=右缘),
+                                                  y = 文字行顶; fontSlot = XJS_PAINT_FONT_*
+     ClipPush/ClipPop                             裁剪栈 (save/restore + 交集裁剪)
+     ThemeColor(paint,slot)                       语义色 → 当前窗口皮肤 ARGB (slot = XJS_PAINT_COLOR_*)
+     Scope/Bounds/RowIndex/RowFileId              读上下文 (Bounds 回画布 DIP 宽高) */
+#define XJS_API_LIST_PAINT      "list.paint"
+
+enum {
+    XJS_PAINT_SCOPE_BLOCK   = 0,  /* 整块图表视图 (画布 = 列表区) */
+    XJS_PAINT_SCOPE_ROW     = 1,  /* 单个可见行 (画布 = 行矩形) */
+    XJS_PAINT_SCOPE_HEADER  = 2,  /* 整块视图顶部表头带 (画布 = 原表头矩形, 只绘制不收事件) */
+    XJS_PAINT_SCOPE_PREVIEW = 3,  /* 预览面板内容区 (画布 = 面板内标题栏下方 body, 详见下) */
+    XJS_PAINT_SCOPE_SIDEBAR = 4   /* 侧栏内容区 (画布 = 侧栏整条, 详见下) */
+};
+enum {
+    XJS_PAINT_FONT_TINY = 0,
+    XJS_PAINT_FONT_DIM  = 1,
+    XJS_PAINT_FONT_ROW  = 2
+};
+enum {
+    XJS_PAINT_ALIGN_LEFT   = 0,
+    XJS_PAINT_ALIGN_CENTER = 1,
+    XJS_PAINT_ALIGN_RIGHT  = 2
+};
+enum {
+    XJS_PAINT_COLOR_ACCENT = 0,
+    XJS_PAINT_COLOR_ACCENT2,
+    XJS_PAINT_COLOR_TEXT,
+    XJS_PAINT_COLOR_TEXT_DIM,
+    XJS_PAINT_COLOR_TEXT_FAINT,
+    XJS_PAINT_COLOR_PANEL,
+    XJS_PAINT_COLOR_PANEL2,
+    XJS_PAINT_COLOR_BORDER,
+    XJS_PAINT_COLOR_BORDER_STRONG,
+    XJS_PAINT_COLOR_OK,
+    XJS_PAINT_COLOR_ERR,
+    XJS_PAINT_COLOR_WARN,
+    XJS_PAINT_COLOR_HL,
+    XJS_PAINT_COLOR_DRIVE_TRACK,
+    XJS_PAINT_COLOR_BG1,
+    XJS_PAINT_COLOR_BG2,
+    XJS_PAINT_COLOR_ACCENT_SOFT,
+    XJS_PAINT_COLOR_ZEBRA
+};
+
+typedef struct XjsPaintOps {
+    unsigned int structSize;   /* = sizeof(XjsPaintOps) */
+    void (XJS_PLUGIN_CALL *Rect)(void* paint, float x, float y, float w, float h,
+                                 unsigned int argb, float radius, float borderWidth);
+    void (XJS_PLUGIN_CALL *Line)(void* paint, float x1, float y1, float x2, float y2,
+                                 unsigned int argb, float width);
+    void (XJS_PLUGIN_CALL *Polyline)(void* paint, const float* xy, int count,
+                                     unsigned int argb, float width, int closed);
+    void (XJS_PLUGIN_CALL *Circle)(void* paint, float cx, float cy, float r,
+                                   unsigned int argb, float borderWidth);
+    void (XJS_PLUGIN_CALL *Pie)(void* paint, float cx, float cy, float r,
+                                float startDeg, float sweepDeg, unsigned int argb);
+    void (XJS_PLUGIN_CALL *Text)(void* paint, float x, float y, const char* utf8,
+                                 int fontSlot, unsigned int argb, int align);
+    void (XJS_PLUGIN_CALL *ClipPush)(void* paint, float x, float y, float w, float h);
+    void (XJS_PLUGIN_CALL *ClipPop)(void* paint);
+    unsigned int (XJS_PLUGIN_CALL *ThemeColor)(void* paint, int slot);
+    int  (XJS_PLUGIN_CALL *Scope)(void* paint);
+    void (XJS_PLUGIN_CALL *Bounds)(void* paint, float* w, float* h);
+    int  (XJS_PLUGIN_CALL *RowIndex)(void* paint);
+    int  (XJS_PLUGIN_CALL *RowFileId)(void* paint);
+    /* 声明本帧一个宿主真实文本输入框 (画布 DIP 坐标; 宿主叠加带输入法/光标/选区/剪贴板的
+       QLineEdit 样式控件在列表上方)。idUtf8 在同一 (window, scope, rowId) 内唯一;
+       valueUtf8 = 声明值 (含空串): NULL = 脚本未声明 (仅首建默认, 之后保留用户输入);
+                   非 NULL = 显式值, 在输入框非焦点时同步 (避免打断正在输入的文本与输入法);
+       placeholderUtf8 可 NULL;
+       flags: bit0 = 只读; bit1 = 无边框透明 (宿主不画框/底色, 由脚本自己 draw.rect 画外框)。
+       本帧未再声明的输入框 -> 宿主隐藏 (文本/焦点状态保留, 再现时恢复)。 */
+    void (XJS_PLUGIN_CALL *Input)(void* paint, const char* idUtf8, float x, float y, float w, float h,
+                                  const char* valueUtf8, const char* placeholderUtf8, int flags);
+    /* 声明整块自绘页 (scope=BLOCK) 的内容总高 (DIP, >0 才生效; 2026-12-24 表尾追加):
+       超过视口高度 → 宿主在列表右侧出滚动条 (滚轮/拖动/翻页键), 绘制按 scrollY 平移并裁剪视口;
+       脚本坐标 = 内容坐标 (原点 = 内容左上), 宿主不再做视口缩放适配; 指针事件坐标也按内容坐标给。
+       不调用或传 0 = 旧行为 (整页按视口等比缩放, 无滚动条)。
+       读当前滚动偏移: window.state「图表滚动」/ 事件 ev->scrollY / 滚动事件 XJS_LIST_INPUT_SCROLL。 */
+    void (XJS_PLUGIN_CALL *SetContentHeight)(void* paint, float h);
+    /* 声明一个宿主真实表单控件 (2026-12-24 四批表尾追加; 画布 DIP 坐标, 内容坐标自动按滚动换算与裁剪):
+       kind = XJS_CONTROL_*; idUtf8 在同一 (window, scope, rowId) 内唯一;
+       valueUtf8 = 当前值/初值 (NULL = 未声明: 仅首建默认, 之后以用户操作为准;
+                   非 NULL = 显式值: 控件非焦点/下拉未展开时同步, 焦点中的控件不打断);
+       labelUtf8 = 文本标签 (复选/单选/开关可空);
+       optionsJsonUtf8 = 选项 JSON: select/radio = 字符串数组 ["A","B"];
+                         slider/spin = {"min":0,"max":100,"step":1,"decimals":0} (可 NULL 用默认);
+       flags: bit0 只读/不可改; bit1 无边框透明; bit2 禁用(灰显不响应);
+              bit3 可输入 (select 变可编辑下拉框, 否则只能下拉选); bit4 横排 (radio 组)。
+       用户操作派发 XJS_LIST_INPUT_CHANGE (带 id/value/index/checked); 本帧未声明 = 隐藏 (状态保留)。 */
+    void (XJS_PLUGIN_CALL *Control)(void* paint, int kind, const char* idUtf8,
+                                    float x, float y, float w, float h,
+                                    const char* valueUtf8, const char* labelUtf8,
+                                    const char* optionsJsonUtf8, int flags);
+    /* 声明视口虚拟长页 (scope=BLOCK, 2026-12-26 表尾追加):
+       h > 0 = 内容总高 (DIP, double, 支持数亿像素/百万行); 宿主据此出滚动条、夹紧并回传滚动偏移,
+       但【不按 scrollY 平移绘制】—— 画布坐标始终是视口坐标 (原点 = 列表区左上), 脚本按
+       view.scrollY / ev.scrollY 自行只画可见区, 避免大偏移 float 精度丢失。
+       BLOCK 指针事件坐标同样保持视口坐标; 不可与 SetContentHeight 同帧混用 (后调用者生效)。 */
+    void (XJS_PLUGIN_CALL *SetViewportHeight)(void* paint, double h);
+    /* 绘制系统文件图标 (2026-12-26 表尾追加): fileId = 引擎文件 ID, (x, y) = 图标左上角 DIP,
+       size = 宽高 DIP。宿主走引擎异步图标管线: 未就绪先出默认占位图标, 真实图标就绪后自动重绘。 */
+    void (XJS_PLUGIN_CALL *Icon)(void* paint, int fileId, float x, float y, float size);
+    /* 带命中高亮的文本 (2026-12-26 表尾追加): 与 Text 相同的位置/字号/对齐规则，但把 utf8 中出现的
+       marksUtf8[0..markCount) 任一子串 (大小写不敏感、取最长不重叠) 用 hlArgb 前景色绘制；
+       整串走同一个文本布局一次成图（不拆段，避免基线错位）；marksUtf8 = NULL / markCount<=0 等同 Text。 */
+    void (XJS_PLUGIN_CALL *TextHl)(void* paint, float x, float y, const char* utf8,
+                                   int fontSlot, unsigned int argb, int align,
+                                   const char* const* marksUtf8, int markCount, unsigned int hlArgb);
+} XjsPaintOps;
+
+/* XjsPaintOps::Control 的控件类型 (2026-12-24 四批) */
+enum {
+    XJS_CONTROL_SELECT = 1,    /* 下拉选择框 (flags bit3 = 可输入/可编辑; 否则只能选) */
+    XJS_CONTROL_CHECKBOX = 2,  /* 复选框 (value "1"/"0") */
+    XJS_CONTROL_RADIO = 3,     /* 单选组 (options 数组; value = 选中项文本; bit4 = 横排) */
+    XJS_CONTROL_TOGGLE = 4,    /* 开关 (value "1"/"0") */
+    XJS_CONTROL_SLIDER = 5,    /* 滑块 (options 对象 min/max/step; value = 数值文本) */
+    XJS_CONTROL_SPIN = 6       /* 数字框 (options 对象 min/max/step/decimals) */
+};
+
+typedef int (XJS_PLUGIN_CALL *XjsListPaintCb)(void* user, XjsWindowToken window,
+                                              void* paint, const XjsPaintOps* ops);
+
+typedef struct XjsApiListPaint {
+    unsigned int structSize;   /* = sizeof(XjsApiListPaint) */
+    /* 注册列表绘制回调; cb=NULL 注销。仅 UI 线程 (Init 里调)。 */
+    int  (XJS_PLUGIN_CALL *SetCallback)(XjsPluginCtx*, XjsListPaintCb cb, void* user);
+    /* 请求宿主重绘某窗列表 (仅 UI 线程; 回调/事件里可直接调, worker 线程经 ui.post 回来再调)。 */
+    void (XJS_PLUGIN_CALL *Repaint)(XjsPluginCtx*, XjsWindowToken window);
+} XjsApiListPaint;
+
+/* list.paint.input: 列表自绘交互输入 (2026-12-24 表尾追加; 仅 UI 线程; 需能力位 "listPaint")
+   宿主把列表区/行上的指针事件 + 输入框编辑事件转发给插件; 插件再喂给自己的脚本事件入口。
+   事件在 UI 线程回调, 回调只做"投递到队列"(必须快速返回); 失败/窗口关闭直接不发。
+   scope=BLOCK: 整块图表视图 (该区本就是自绘页): enter/leave/move/down/up/click/dblclick/
+                right_down/right_up/right_click/wheel/scroll, 坐标 = 画布 DIP;
+                声明了 SetContentHeight(>0) 的整页模式 = 内容坐标 (y 已加 scrollY, 见 scrollY/contentH 字段)。
+   scope=ROW:   普通列表行: 不拦宿主默认行为 (选中/打开/右键照常), 旁路通知:
+                enter/leave (跨行切换)、move、down/up/click/right_click/dblclick (行内坐标 DIP, 原点=行矩形左上)。
+   scope=PREVIEW: 插件接管的预览面板内容区 (list.paint scope=PREVIEW 画出内容时): 该画布完全归插件,
+                enter/leave/move/down/up/click/dblclick/right_down/right_up/right_click/wheel,
+                坐标 = 预览内容画布 DIP (原点=标题栏下方 body 左上; 标题栏/关闭钮仍归宿主, 面板分隔条不转发);
+                插件不再画内容 (原生预览恢复) 时宿主自动停止转发。
+   输入框事件 (EDIT/SUBMIT/BLUR): scope/row/id/value 给出; 来自宿主叠加的真实输入控件。
+   RESIZE: 列表行区尺寸变化 (窗口缩放/侧栏或预览显隐等), scope=BLOCK, 插件可重算布局重排。
+   返回值忽略 (BLOCK 区宿主行为本就已短路; ROW 区不消费)。 */
+#define XJS_API_LIST_PAINT_INPUT "list.paint.input"
+
+enum {
+    XJS_LIST_INPUT_ENTER = 0,
+    XJS_LIST_INPUT_LEAVE,
+    XJS_LIST_INPUT_MOVE,
+    XJS_LIST_INPUT_DOWN,
+    XJS_LIST_INPUT_UP,
+    XJS_LIST_INPUT_CLICK,
+    XJS_LIST_INPUT_DBLCLICK,
+    XJS_LIST_INPUT_RIGHT_DOWN,
+    XJS_LIST_INPUT_RIGHT_UP,
+    XJS_LIST_INPUT_RIGHT_CLICK,
+    XJS_LIST_INPUT_WHEEL,
+    XJS_LIST_INPUT_EDIT,
+    XJS_LIST_INPUT_SUBMIT,
+    XJS_LIST_INPUT_BLUR,
+    XJS_LIST_INPUT_SCROLL,  /* BLOCK 自绘页滚动偏移变了 (滚轮/拖动滚动条/翻页键; y=0, wheelDelta=本次增量 DIP, scrollY=新偏移) */
+    XJS_LIST_INPUT_CHANGE,  /* 表单控件 (ops->Control) 用户改值: id/value/index/checked 给出 (2026-12-24 四批) */
+    XJS_LIST_INPUT_RESIZE   /* 列表行区尺寸变化 (窗口缩放/侧栏/预览开关等; scope=BLOCK, 画布尺寸用 ops->Bounds 重读) */
+};
+enum {
+    XJS_LIST_BUTTON_LEFT = 0,
+    XJS_LIST_BUTTON_RIGHT = 1,
+    XJS_LIST_BUTTON_MIDDLE = 2
+};
+enum {
+    XJS_LIST_MOD_SHIFT = 1,
+    XJS_LIST_MOD_CTRL  = 2,
+    XJS_LIST_MOD_ALT   = 4,
+    XJS_LIST_MOD_META  = 8
+};
+
+typedef struct XjsListInputEvent {
+    int kind;              /* XJS_LIST_INPUT_* */
+    int scope;             /* XJS_PAINT_SCOPE_BLOCK / XJS_PAINT_SCOPE_ROW / XJS_PAINT_SCOPE_PREVIEW */
+    int rowIndex;          /* ROW: 显示行号; BLOCK: -1 */
+    int rowFileId;         /* ROW: fileId (无效行 -1); BLOCK: -1 */
+    float x, y;            /* 画布 DIP 坐标 (原点 = 画布左上角) */
+    int button;            /* XJS_LIST_BUTTON_* */
+    int wheelDelta;        /* WHEEL: Qt angleDelta().y() 同号 (120 一档) */
+    int mods;              /* XJS_LIST_MOD_* 位或 */
+    const char* inputIdUtf8;  /* EDIT/SUBMIT/BLUR: 输入框 id; 其余 NULL */
+    const char* valueUtf8;    /* EDIT/SUBMIT/BLUR: 当前文本 UTF-8; 仅回调期间有效 */
+    /* 2026-12-24 表尾追加: BLOCK 自绘页滚动信息 (ROW/普通列表 = 0)
+       scrollY = 当前滚动偏移 DIP (内容坐标 y = 视口 y + scrollY; SCROLL 事件 = 滚动后的新偏移);
+       contentH = 脚本声明的内容总高 DIP (0 = 未声明/不可滚动)。 */
+    float scrollY;
+    float contentH;
+    /* 2026-12-24 四批表尾追加: Control 控件事件附带字段 (非 CHANGE 事件 index/checked = -1)
+       index = select/radio 选项下标 (-1 不适用); checked = checkbox/toggle/radio 是否选中 (0/1)。 */
+    int index;
+    int checked;
+} XjsListInputEvent;
+
+typedef int (XJS_PLUGIN_CALL *XjsListInputCb)(void* user, XjsWindowToken window,
+                                              const XjsListInputEvent* ev);
+
+typedef struct XjsApiListPaintInput {
+    unsigned int structSize;   /* = sizeof(XjsApiListPaintInput) */
+    /* 注册交互事件回调; cb=NULL 注销 (宿主同时隐藏该窗全部输入框)。仅 UI 线程 (Init 里调)。 */
+    int (XJS_PLUGIN_CALL *SetCallback)(XjsPluginCtx*, XjsListInputCb cb, void* user);
+} XjsApiListPaintInput;
+
+/* list.paint.view: 整块图表视图开关 (2026-12-24 表尾追加; 仅 UI 线程; 需能力位 "listPaint")
+   与 ☰ 菜单「图表视图」同一开关 (每窗瞬态): 插件可把某窗切进/退出整块自绘视图
+   (例如自绘搜索小程序页)。窗口不存在 = ERR_NOTFOUND。 */
+#define XJS_API_LIST_PAINT_VIEW "list.paint.view"
+typedef struct XjsApiListPaintView {
+    unsigned int structSize;   /* = sizeof(XjsApiListPaintView) */
+    int (XJS_PLUGIN_CALL *SetBlockMode)(XjsPluginCtx*, XjsWindowToken window, int on);   /* 0/1 */
+    int (XJS_PLUGIN_CALL *GetBlockMode)(XjsPluginCtx*, XjsWindowToken window);           /* -1=无此窗, 0/1 */
+} XjsApiListPaintView;
 
 /* ==================== 插件导出面 ==================== */
 /* 固定导出 (必须三个都有, 缺一拒载) */
@@ -961,6 +1415,20 @@ extern "C" XJS_PLUGIN_EXPORT int  XJS_PLUGIN_CALL XjsPlugin_OnPluginMessage(XjsP
    "纯信号不打包载荷" 同口径。 */
 extern "C" XJS_PLUGIN_EXPORT void XJS_PLUGIN_CALL XjsPlugin_OnConfigChanged(XjsPluginCtx*,
                                                                                 const char* keysJsonUtf8);
+/* 动态配置行 (2026-12-27, 可选导出; 宿主 GetProcAddress 探测, 缺失 = 只用清单静态「配置」):
+   插件可提供随运行状态变化的配置项 (例如脚本清单 / 脚本自带设置页); 宿主在商城详情页
+   构建或刷新配置区时调用, 与清单「配置」数组同一套行模型 (类型/键/名称/说明/默认/选项/
+   最小/最大/步进/行数/按钮文字/确认标题/确认文字/确认说明…), 追加在静态项之后。
+   reqJsonUtf8 / 回包均为 UTF-8 JSON (恒 UI 线程, 不得阻塞或等待插件工作线程):
+     ① 读取: in  {"动作":"读取"}
+             out {"配置":[{…动态配置行…}], "值":{"键":"字符串值",…}}
+     ② 设值: in  {"动作":"设值","键":"<动态行键>","值":"<字符串值>"}
+             out {"成功":true} 或 {"成功":false,"错误":"<给用户看的原因>"}
+   返回值 = 写入 buf 的 UTF-8 字节数; buf==NULL/cap==0 时只报所需长度; cap 不够返回所需长度
+   (宿主扩大缓冲后重试); 负值 = 错误。动态按钮行仍走既有 OnCommand (标识/命令 = 按钮键)。 */
+extern "C" XJS_PLUGIN_EXPORT int  XJS_PLUGIN_CALL XjsPlugin_DynamicConfig(XjsPluginCtx*,
+                                                                              const char* reqJsonUtf8,
+                                                                              char* buf, int cap);
 /* 托管标签请求 (2026-10-17, 可选导出; 宿主 GetProcAddress 探测; 能力 = 清单声明 "hostedSearch"):
    插件在清单 "托管标签" 数组里声明"我有哪些搜索框前缀标签", 宿主把它并进统一声明表 —— 于是
    @ 候选、胶囊显示、∨ 预设、切段识别对内置档 (`@文件名:`/`@修改时间:`) 与插件档一视同仁。

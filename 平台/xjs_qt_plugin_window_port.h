@@ -27,6 +27,7 @@ public:
     QJsonObject LayoutJson(XjsWindowToken token) override;
     QJsonObject SelectionJson(XjsWindowToken token, int maxIds) override;
     int Select(XjsWindowToken token, const XjsSelectReq& req, QJsonObject* out) override;
+    int FileMenu(XjsWindowToken token, const XjsFileMenuReq& req, QJsonObject* out) override;
     QJsonObject SnippetJson(XjsWindowToken token, int fileId) override;
     int UiProbe(XjsWindowToken token, const QJsonObject& req, QString* err) override;
     QJsonObject SkinJson(XjsWindowToken mainToken) override;
@@ -47,6 +48,9 @@ public:
     void CommitInlineTags(XjsWindowToken token) override;
     void RefreshSearch(XjsWindowToken token) override;
     void UpdateWindow(XjsWindowToken token) override;
+    void SyncListInputs(XjsWindowToken token, const QVector<PluginListInputSpec>& specs) override;
+    bool SetListBlockMode(XjsWindowToken token, bool on) override;
+    int GetListBlockMode(XjsWindowToken token) const override;
     bool SetSearchText(XjsWindowToken token, const QString& text,
                        const QString& mode, bool execute) override;
     bool SetChainText(XjsWindowToken token, const QString& chain,

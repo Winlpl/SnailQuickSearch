@@ -836,12 +836,21 @@ protected:
         const QRectF card = ContentRect();
         if (card.width() < 4 || card.height() < 4) return;
         const qreal z = m_skin.zoom;
+        const qreal rad = 10.0 * z;
         p.save();
         if (m_fullscreen) {
             p.setClipRect(card);
         } else {
+            /* 圆角卡：先铺整块圆角浅色细边（外缘抗锯齿只与面板底色混合），再把黑底与画面
+               裁进内缩 1px 的圆角路径。此前直接把黑底裁成圆角再描边，裁剪抗锯齿会在
+               四角外侧留一圈深灰弧，看起来像多画了四个角。 */
+            QPainterPath outer;
+            outer.addRoundedRect(card, rad, rad);
+            p.fillPath(outer, MixColor(m_skin.line, m_skin.panel, 0.25));
+            const QRectF inner = card.adjusted(1, 1, -1, -1);
+            const qreal innerRad = std::max<qreal>(0.0, rad - 1.0);
             QPainterPath clip;
-            clip.addRoundedRect(card, 10.0 * z, 10.0 * z);
+            clip.addRoundedRect(inner, innerRad, innerRad);
             p.setClipPath(clip);
         }
         p.fillRect(card, QColor(7, 9, 13));
@@ -864,28 +873,23 @@ protected:
                 DrawLoading(p, card);
             }
             if (!m_state.frame.isNull() && !m_state.playing && !m_state.loading) {
-                const qreal rad = std::max<qreal>(20.0, 28.0 * z);
+                const qreal playRad = std::max<qreal>(20.0, 28.0 * z);
                 const QPointF c = card.center();
                 p.setPen(QPen(QColor(255, 255, 255, 55), 1.2));
                 p.setBrush(QColor(0, 0, 0, 132));
-                p.drawEllipse(c, rad, rad);
+                p.drawEllipse(c, playRad, playRad);
                 p.setPen(Qt::NoPen);
                 p.setBrush(QColor(255, 255, 255, 235));
                 QPolygonF tri;
-                tri << QPointF(c.x() - rad * 0.26, c.y() - rad * 0.38)
-                    << QPointF(c.x() + rad * 0.42, c.y())
-                    << QPointF(c.x() - rad * 0.26, c.y() + rad * 0.38);
+                tri << QPointF(c.x() - playRad * 0.26, c.y() - playRad * 0.38)
+                    << QPointF(c.x() + playRad * 0.42, c.y())
+                    << QPointF(c.x() - playRad * 0.26, c.y() + playRad * 0.38);
                 p.drawPolygon(tri);
             }
         } else {
             DrawAudioArt(p, card);
         }
         p.restore();
-        if (m_fullscreen) return;
-        /* 卡片细边 */
-        p.setPen(QPen(MixColor(m_skin.line, m_skin.panel, 0.25), 1));
-        p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 10.0 * z, 10.0 * z);
     }
 
 private:

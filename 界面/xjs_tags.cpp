@@ -39,8 +39,8 @@ constexpr qreal kTagMenuW = 15;     /* ∨ 盒（11 宽 + 4 缝，贴 × 左侧�
 
 bool DimHasOptions(int dim) {
     /* 插件托管标签的候选是运行时问 OnTagRequest，静态表不知道有没有；
-       一律给 ∨，点开为空时菜单自然收起。 */
-    return dim == TD_PLUGIN || TagAcceptsMatch(dim) || !TagPresets(dim).isEmpty();
+       一律给 ∨，点开为空时菜单自然收起。@图表 的候选是插件脚本目录现列（TagOptionsFor 注入）。 */
+    return dim == TD_PLUGIN || dim == TD_CHART || TagAcceptsMatch(dim) || !TagPresets(dim).isEmpty();
 }
 bool TagHasMenu(const InputTag& t) {
     /* 多来源模式胶囊的 ▾ = 切来源菜单；点击路仍只认有可选输入的档（见 PartAt）。 */
@@ -965,6 +965,7 @@ const char* const kAliasStat[] = {"统计", "计数", "数量", "数一下", "st
 const char* const kAliasGroup[] = {"分组", "归类", "group", nullptr};
 const char* const kAliasDepth[] = {"层数", "深度", "层级", "目录深度", "depth", nullptr};
 const char* const kAliasDocCount[] = {"目录计数", "子项计数", "目录规模", "doccount", nullptr};
+const char* const kAliasChart[] = {"图表", "自绘", "chart", nullptr};
 
 const TagDef kDefs[] = {
     {TD_AI, kAliasAi, "搜索框.维度一句话", "自然语言拆成条件", true, true},
@@ -986,6 +987,7 @@ const TagDef kDefs[] = {
     {TD_GROUP, kAliasGroup, "搜索框.维度分组", "扩展名 / 重复", false, true},
     {TD_DEPTH, kAliasDepth, "搜索框.维度层数", "第三层", false, true},
     {TD_DOCCOUNT, kAliasDocCount, "搜索框.维度目录计数", "子文件数>100", false, true},
+    {TD_CHART, kAliasChart, "搜索框.维度图表", "脚本名", false, true},
 };
 
 } // namespace
@@ -1272,7 +1274,9 @@ bool TagDimFlagDeclared(int dim, int flag) {
     if (flag == TAG_DIM_CACHE) return false;   /* 内置档解析不依赖外部状态，不走缓存 */
     if (flag == TAG_DIM_AUTOOPEN) {
         /* 参照 XjsDimHasPresets：这一档展得出东西才有“默认展开待选项”——
-           静态可选输入，或（历史开着且）已经记过输入；两条都不占 = 菜单里不摆该项 */
+           静态可选输入，或（历史开着且）已经记过输入；两条都不占 = 菜单里不摆该项。
+           @图表 的候选是脚本目录现列（不在静态表里），空值也默认展开给用户选。 */
+        if (dim == TD_CHART) return true;
         if (!TagPresets(dim).isEmpty()) return true;
         if (App::Get().tagHistory.value(dim).isEmpty()) return false;
         return TagDimFlagOn(dim, TAG_DIM_HISTORY);
@@ -2236,6 +2240,11 @@ bool TagStrip::TakeTrailingOpen(QString& text) {
     const TagDef* d = TagDefByAlias(spec);
     if (d) {
         text = text.left(at);
+        if (d->dim == TD_CHART) {
+            /* `@图表:` 就地展开成新胶囊时也替换旧图表胶囊，保持全局唯一 */
+            for (int i = items.size() - 1; i >= 0; --i)
+                if (items[i].dim == TD_CHART) Remove(i);
+        }
         Add(d->dim, QString());
         OpenEdit(items.size() - 1, text);
         return true;
@@ -2360,6 +2369,11 @@ bool TagStrip::CommitInline(QString& text, bool expandAi) {
                          ht.history, ht.cache,
                          ht.callable || !ht.options.isEmpty() || !ht.altKeys.isEmpty());
         } else {
+            if (d->dim == TD_CHART) {
+                /* 图表胶囊只保留一颗：新输入的 @图表:脚本 覆盖旧胶囊，避免多颗时宿主只认第一颗 */
+                for (int i = items.size() - 1; i >= 0; --i)
+                    if (items[i].dim == TD_CHART) Remove(i);
+            }
             Add(d->dim, val);
             if (d->dim == TD_AI && aiAt < 0) aiAt = items.size() - 1;
             if (pin >= 0 && TagAcceptsMatch(d->dim)) items.last().match = pin;
@@ -2975,10 +2989,17 @@ QString TagStrip::QueryJson(int windowMode, const QString& tail, bool contentMod
                  word, target);
     }
     if (!tail.trimmed().isEmpty()) {
-        if (contentMode)
+        if (contentMode) {
             contentSqls << QStringLiteral("SELECT * FROM alltable WHERE FileContent LIKE ") + SqlLikeEscape(tail.trimmed());
-        else
-            addStage(StageModeName(windowMode), tail.trimmed());
+        } else {
+            /* 裸路径尾词统一收口: 多分隔符/正斜杠/~/ %VAR% 先归一化, 纯目录严格按子树通配 "目录\*" 执行
+               (与 @路径: 胶囊同一语义, 不再按空格拆成普通关键词), 自带 * ? 的通配路径原样走通配符模式 */
+            const QString normPath = XjsNormalizeAbsPath(tail);
+            if (!normPath.isEmpty())
+                addStage(QStringLiteral("通配符"), XjsPathFolderWord(normPath));
+            else
+                addStage(StageModeName(windowMode), tail.trimmed());
+        }
     }
     std::stable_sort(lateSqls.begin(), lateSqls.end(),
                      [](const QPair<int, QString>& a, const QPair<int, QString>& b) {

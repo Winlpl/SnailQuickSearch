@@ -1,6 +1,8 @@
 #include "xjs_chrome.h"
 
 #include <QDateTime>
+#include <QElapsedTimer>
+#include <cstdio>
 #include <QFontMetricsF>
 #include <QHash>
 #include <QLinearGradient>
@@ -15,6 +17,7 @@
 #include "xjs_i18n.h"
 #include "xjs_row.h"
 #include "xjs_search_window.h"
+#include "xunjieso.h"
 
 namespace xjs {
 namespace {
@@ -449,8 +452,12 @@ void DrawRow(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g, c
                     p.drawRoundedRect(QRectF(barL, barT, fillW, barH), cap, cap);
                     p.setBrush(Qt::NoBrush);
                 }
-                DrawEllText(p, w.Eng().FormatSize(rd.size), cr,
-                            App::Get().UiFont(kFontRow, QFont::Normal), s.textDim);
+                /* 大小文本与评分列同档字号/颜色（kFontRow 与 kFontDim 在 96dpi 下相差近 1px，
+                   同行为何唯独大小显得小一号）；与其它列一致走整数像素矩形居中，避免基线错位。 */
+                const QRectF szr(std::floor(cr.left()), std::floor(cr.top()),
+                                 std::floor(cr.width()), std::floor(cr.height()));
+                DrawEllText(p, w.Eng().FormatSize(rd.size), szr,
+                            App::Get().UiFont(kFontDim, QFont::Normal), s.textDim);
             }
         } else if (key == QStringLiteral("列.修改时间")) {
             if (rd.mtime <= 0)
@@ -588,11 +595,33 @@ qreal IconRequestScale(const QPainter& p) {
     return s > 0.01 ? s : 1.0;
 }
 
+/* 滚动中未命中缓存时的通用占位图（按物理像素档缓存）：不再向引擎现取图标 */
+QPixmap GenericIconPlaceholder(int reqPx) {
+    static QHash<int, QPixmap> cache;
+    auto it = cache.constFind(reqPx);
+    if (it != cache.constEnd()) return it.value();
+    QPixmap pm(reqPx, reqPx);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(140, 152, 172, 44));
+    const qreal inset = reqPx * 0.14;
+    const qreal rad = reqPx * 0.18;
+    p.drawRoundedRect(QRectF(inset, inset, reqPx - inset * 2.0, reqPx - inset * 2.0), rad, rad);
+    p.end();
+    cache.insert(reqPx, pm);
+    return pm;
+}
+
 /* 取图（参照 XjsGetRowIcon 同款异步管线）：键 = (fileId, 请求像素)，进程级共享，超限全清。
    排队期（IsIconPending 真）照画但**不进缓存**，真图标就绪后 DRAW_ICON→广播重绘的下一帧
    才落缓存；返回按值（Qt COW 浅拷贝），调用点 const 引用绑定临时量的生命周期延长覆盖
-   同语句绘制。tag = "row:<px>"/"grid:<px>"/"preview:<px>"，供异步闸门区分请求来源。 */
-QPixmap CachedIcon(const Engine& eng, int itemIndex, int fileId, int px, const char* tag, qreal scale) {
+   同语句绘制。tag = "row:<px>"/"grid:<px>"/"preview:<px>"，供异步闸门区分请求来源。
+   allowFetch=false（列表滚动中）= 只读缓存，未命中给通用占位图，挡掉滚屏时每帧几十个新行
+   同时向引擎要图标（引擎图标线程会被灌爆，UI 侧取图调用随之阻塞成卡顿）。 */
+QPixmap CachedIcon(const Engine& eng, int itemIndex, int fileId, int px, const char* tag, qreal scale,
+                   bool allowFetch) {
     auto& cache = IconCache();
     /* 请求像素跟随实际绘制倍率（DPR × 页面缩放；Canvas::Begin 已把二者合成到 QPainter）。
        画到被缩放过的逻辑矩形时按物理像素 1:1 铺开，高 DPI / 高页面缩放不再把小图拉糊。 */
@@ -602,6 +631,7 @@ QPixmap CachedIcon(const Engine& eng, int itemIndex, int fileId, int px, const c
     const qint64 key = qint64(fileId) * 1024 + reqPx;
     auto it = cache.constFind(key);
     if (it != cache.constEnd()) return it.value();
+    if (!allowFetch) return GenericIconPlaceholder(reqPx);
     if (cache.size() > 512 || IconCacheBytes() > qint64(12) * 1024 * 1024) {
         cache.clear();
         IconCacheBytes() = 0;
@@ -609,6 +639,41 @@ QPixmap CachedIcon(const Engine& eng, int itemIndex, int fileId, int px, const c
     bool pending = false;
     const QPixmap pm = QPixmap::fromImage(eng.Icon(itemIndex, fileId, reqPx, tag, &pending));
     if (pending) return pm;
+    const qint64 bytes = qint64(pm.width()) * pm.height() * 4;
+    auto old = cache.find(key);
+    if (old != cache.end()) {
+        IconCacheBytes() -= qint64(old->width()) * old->height() * 4;
+        old.value() = pm;
+    } else {
+        cache.insert(key, pm);
+    }
+    IconCacheBytes() += bytes;
+    return pm;
+}
+
+QPixmap CachedIconRaw(::xjs_result* result, int itemIndex, int fileId, int reqPx, const char* tag) {
+    if (!result || fileId < 0 || reqPx <= 0) return QPixmap();
+    auto& cache = IconCache();
+    const qint64 key = qint64(fileId) * 1024 + reqPx;
+    auto it = cache.constFind(key);
+    if (it != cache.constEnd()) return it.value();
+    if (cache.size() > 512 || IconCacheBytes() > qint64(12) * 1024 * 1024) {
+        cache.clear();
+        IconCacheBytes() = 0;
+    }
+    int len = 0;
+    const void* data = ::xjs_result_GetFileIco(result, fileId, itemIndex, reqPx, &len, tag);
+    if (!data || len <= 0) return QPixmap();
+    const QImage img = QImage::fromData(static_cast<const uchar*>(data), len, "PNG");
+    if (img.isNull()) return QPixmap();
+    const QPixmap pm = QPixmap::fromImage(img);
+    /* 引擎结果缓存是"取一次就移出"的一次性暂存：若不在这里落进程级缓存，下一帧又会拿回默认图。
+       但扫描中 (IsIconPending 因正在遍历直接返回假) 与图标仍排队时不能缓存，否则默认图被永久固化；
+       真图就绪后引擎广播 DRAW_ICON 重绘，下一帧命中引擎暂存且不再 pending，再写入缓存。 */
+    const int fp = ::xjs_result_GetFingerprint(result);
+    const bool pending = ::xjs_result_IsIconPending(result, fp, fileId) != FALSE;
+    const bool completed = ::xjs_result_IsCompleted(result, fp) != FALSE;
+    if (pending || !completed) return pm;
     const qint64 bytes = qint64(pm.width()) * pm.height() * 4;
     auto old = cache.find(key);
     if (old != cache.end()) {
@@ -702,8 +767,8 @@ void RowsRender(QPainter& p, const Layout& L, const Skin& s, const ColumnGeom& g
         DrawSnippetBand(p, s, g, rd, row, bandH, viewMode, listView);
         if (rd.isDrive && st.driveBar > 0)
             DrawDriveBar(p, s, rd, cellRow, driveBarL, driveBarR, viewMode, listView);
+        if (st.onRowPaint) st.onRowPaint(p, idx, rd.fileId, row);
     }
-
     /* ③ 选中描边按连续段合并：相邻选中行各自画圆角描边时，行间 2px 缝里两条 1px 描边
        抗锯齿后叠成 4px 粗线（看起来发粗/重叠）。这里每段连续选中行只画一个外框，
        段内不再画横边；跨视口上下边界的段把框伸出裁剪区，避免在视口首尾冒出假边。
@@ -764,7 +829,12 @@ void GridRender(QPainter& p, const Layout& L, const Skin& s, const RowViewState&
     const qreal iconPx = kIconPx[vm];
 
     p.save();
-    const QRectF clip = st.win ? st.win->RowClipRect() : L.list;
+    QRectF clip = st.win ? st.win->RowClipRect() : L.list;
+    if (!st.bandClip.isEmpty()) clip = clip.intersected(st.bandClip);
+    if (clip.width() <= 0 || clip.height() <= 0) {
+        p.restore();
+        return;
+    }
     p.setClipRect(clip);
     const qreal top0 = L.list.top() - st.scrollTop;
     /* 可见区间（网格）：首末可见格行 × 列数 → 表项号范围，供异步图标闸门（与列表档同口径） */
@@ -776,8 +846,8 @@ void GridRender(QPainter& p, const Layout& L, const Skin& s, const RowViewState&
     }
     for (int row = 0; row < rows; ++row) {
         const qreal y = top0 + row * rowH;
-        if (y + rowH < L.list.top()) continue;
-        if (y > L.list.bottom()) break;
+        if (y + rowH < clip.top()) continue;
+        if (y > clip.bottom()) break;
         for (int col = 0; col < cols; ++col) {
             const int idx = row * cols + col;
             if (idx >= st.count) break;
@@ -838,7 +908,7 @@ void GridRender(QPainter& p, const Layout& L, const Skin& s, const RowViewState&
    参照只画 thumb、不画轨带（XjsRenderListTail 亦无轨道填充）——常驻灰带会让
    8px thumb 在 11px 带里看着偏心，并在右下角与横条叠成双层灰块。 */
 void ScrollbarsRender(QPainter& p, const XjsSearchWindow& w) {
-    const Skin& s = App::Get().skin;
+    const Skin& s = w.SkinColors();
     p.setPen(Qt::NoPen);
 
     XjsSearchWindow::ScrollGeom vg;

@@ -11,6 +11,7 @@
 #include <QLocale>
 #include <QStringList>
 
+#include <memory>
 #include <utility>
 
 namespace xjs {
@@ -20,6 +21,11 @@ QHash<QString, QString> g_map;
 QHash<QString, QString> g_en;
 QHash<QString, QString> g_zh;
 int g_langGeneration = 0;
+
+/* 每窗语言表缓存：shared_ptr 保证 QHash 堆地址在后续插入其它语言时不移动；
+   LangScope 只把线程局部指针指向已缓存的只读表，绝不改 g_map（并发读安全）。 */
+QHash<QString, std::shared_ptr<QHash<QString, QString>>> g_packCache;
+thread_local const QHash<QString, QString>* t_langOverride = nullptr;
 
 bool ParseLanguageFile(const QString& path, QHash<QString, QString>* out, QString* err) {
     QFile f(path);
@@ -77,6 +83,7 @@ bool LoadLanguage(const QString& path, QString* err) {
     } else {
         LoadFallbackLanguage(fi.absolutePath(), QStringLiteral("zh.json"), &g_zh);
     }
+    g_packCache.insert(base, std::make_shared<QHash<QString, QString>>(g_map));
     ++g_langGeneration;
     return true;
 }
@@ -136,9 +143,47 @@ QString EffectiveLanguageCode(const QString& code) {
     return c;
 }
 
+bool EnsureLanguagePack(const QString& code, QString* err) {
+    const QString eff = EffectiveLanguageCode(code);
+    if (!g_packCache.contains(eff)) {
+        const QString path = FindLanguageFile(eff);
+        if (path.isEmpty()) {
+            if (err) *err = QStringLiteral("找不到语言包: %1").arg(eff);
+            return false;
+        }
+        auto tab = std::make_shared<QHash<QString, QString>>();
+        if (!ParseLanguageFile(path, tab.get(), err)) return false;
+        g_packCache.insert(eff, tab);
+        if (g_en.isEmpty()) LoadFallbackLanguage(QFileInfo(path).absolutePath(), QStringLiteral("en.json"), &g_en);
+        if (g_zh.isEmpty()) LoadFallbackLanguage(QFileInfo(path).absolutePath(), QStringLiteral("zh.json"), &g_zh);
+    }
+    return true;
+}
+
+LangScope::LangScope(const QString& languageCode) : m_prev(t_langOverride) {
+    const QString eff = EffectiveLanguageCode(languageCode);
+    auto it = g_packCache.constFind(eff);
+    if (it == g_packCache.constEnd()) {
+        if (EnsureLanguagePack(eff)) it = g_packCache.constFind(eff);
+    }
+    if (it != g_packCache.constEnd() && it.value()) {
+        m_keep = it.value();
+        t_langOverride = m_keep.get();
+    } else {
+        /* 语言包缺失时保留上一层覆盖（而不是退回进程默认表），避免嵌套作用域串语言。 */
+        t_langOverride = m_prev;
+    }
+}
+
+LangScope::~LangScope() {
+    t_langOverride = m_prev;
+}
+
 QString Tr(const QString& key) {
-    /* 参照 XjsT：当前语言 → en → zh → 键名；空译文不阻断后继回退。 */
-    const QHash<QString, QString>* 表[] = {&g_map, &g_en, &g_zh};
+    /* 参照 XjsT：当前语言 → en → zh → 键名；空译文不阻断后继回退。
+       当前语言优先取 LangScope 绑定的本窗语言表，未绑定时用进程默认表。 */
+    const QHash<QString, QString>& primary = t_langOverride ? *t_langOverride : g_map;
+    const QHash<QString, QString>* 表[] = {&primary, &g_en, &g_zh};
     for (const auto* 当前 : 表) {
         const auto it = 当前->constFind(key);
         if (it != 当前->cend() && !it.value().isEmpty()) return it.value();

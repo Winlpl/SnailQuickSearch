@@ -79,6 +79,8 @@ public:
     bool Pending() const;
     void Invalidate();
     void ApplyResult(XjsSearchWindow& w, PreviewLoadResult&& res, bool append = false);
+    /* 本窗换肤后按当前皮肤重排内存中已有的 Markdown 行（不重读磁盘），清除旧皮肤烘焙色 */
+    void RebuildMarkdown(XjsSearchWindow& w);
     /* 释放预览内容（隐藏到托盘/最小化时调用；保留选中与缩放，显示后按需重载）。 */
     void ReleaseBuffers();
 

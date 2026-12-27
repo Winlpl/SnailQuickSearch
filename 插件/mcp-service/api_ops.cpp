@@ -2209,6 +2209,218 @@ static int OpWindowInput(const Args& a, std::string* out, std::string* err)
     return Ok(out, *out + ",\"说明\":\"已向窗口内部注入; 不移动真实指针/不抢前台; 结果用 get_window_state / get_chain 读\"}");
 }
 
+/* ui_menu: 当前活动菜单的结构化读取与直接操作（2026-12-27）。
+   全部宿主自绘菜单（搜索窗右键/☰/模式/历史/筛选/列/胶囊/侧栏、设置窗、商城窗、托盘等）
+   以及 Qt QMenu 原生弹层都走同一个全局 UI 探针；AI 不用截图认菜单项、也不用算坐标。 */
+static int OpUiMenu(const Args& a, std::string* out, std::string* err)
+{
+    if (!g_fnUiMenu) return Bad(err, "这条要宿主的 ui.menu 扩展 API, 当前宿主太旧");
+    std::string opRaw = ArgAnyStr(a, "操作", "action", "查");
+    std::string low;
+    for (char c : opRaw) low += (char)tolower((unsigned char)c);
+    std::string op;
+    if (low.empty() || low == "get" || low == "list" || low == "query" || opRaw == "查" || opRaw == "查询")
+        op = "get";
+    else if (low == "click" || low == "activate" || opRaw == "点击" || opRaw == "激活")
+        op = "click";
+    else if (low == "open" || low == "expand" || opRaw == "展开")
+        op = "open";
+    else if (low == "hover" || low == "move" || opRaw == "悬停" || opRaw == "移入")
+        op = "hover";
+    else if (low == "close" || opRaw == "关闭" || opRaw == "收起")
+        op = "close";
+    else
+        return Bad(err, "不认识的菜单操作: " + opRaw + "（可用: 查 / 点击 / 展开 / 悬停 / 关闭）");
+
+    /* path 可能是 MCP 真数组/数字，也可能是 REST 文本（"3" / "3/1" / "打开方式/记事本"）。
+       能解析成 JSON 数组/值就原样送宿主；否则当普通文本字符串送过去，宿主按 / 拆分。 */
+    const std::string pathRaw = ArgAnyJson(a, "路径", "path", "");
+    std::string pathField = "[]";
+    if (!pathRaw.empty()) {
+        picojson::value pv;
+        const std::string pe = picojson::parse(pv, pathRaw);
+        if (pe.empty() && (pv.is<picojson::array>() || pv.is<double>() || pv.is<std::string>()))
+            pathField = pv.serialize();
+        else
+            pathField = JStr(pathRaw);
+    }
+    std::string btnRaw = ArgAnyStr(a, "按钮", "button", "");
+    std::string btnLow;
+    for (char c : btnRaw) btnLow += (char)tolower((unsigned char)c);
+    std::string button;
+    if (btnLow.empty() || btnLow == "row" || btnRaw == "行" || btnRaw == "行体") button = "row";
+    else if (btnLow == "edit" || btnRaw == "编辑") button = "edit";
+    else if (btnLow == "delete" || btnLow == "del" || btnRaw == "删除") button = "delete";
+    else return Bad(err, "不认识的按钮: " + btnRaw + "（可用: 行 / 编辑 / 删除，或 row / edit / delete）");
+
+    std::string payload = "{\"op\":" + JStr(op) + ",\"path\":" + pathField;
+    if (op == "click") payload += ",\"button\":" + JStr(button);
+    payload += "}";
+
+    std::string e;
+    const bool ok = UiPost("ui.menu", [payload](std::string* o, std::string* er) -> int {
+        std::vector<char> b(1u << 20, 0);
+        const int code = g_fnUiMenu(g_ctx, payload.c_str(), b.data(), (int)b.size());
+        if (code < 0) {
+            const std::string msg(b.data());
+            *er = msg.empty() ? (std::string("ui.menu: ") + HostErrText(code)) : msg;
+            return code;
+        }
+        if (o) o->assign(b.data(), code > 0 ? (size_t)code : 0);
+        return 0;
+    }, UiTimeoutFor(OP_UI), out, &e);
+    if (!ok) return Busy(err, e);
+    if (out->empty()) *out = "{}";
+    /* 宿主把"没有活动菜单 / 标题找不到 / 已禁用"等表达成 {"ok":false,"说明":"..."}；
+       MCP 侧转成工具错误更好读，也免得 AI 把 ok:false 当成功。 */
+    picojson::value res;
+    if (picojson::parse(res, *out).empty() && res.is<picojson::object>()) {
+        const auto& o = res.get<picojson::object>();
+        auto it = o.find("ok");
+        if (it != o.end() && it->second.is<bool>() && !it->second.get<bool>()) {
+            std::string why;
+            auto wi = o.find("说明");
+            if (wi != o.end() && wi->second.is<std::string>()) why = wi->second.get<std::string>();
+            if (why.empty()) why = "菜单操作失败（当前没有打开的菜单，或目标项不可用）";
+            if (op == "click" && why.find("没有打开的菜单") != std::string::npos)
+                why += "；先用 window_input 右键或点标题栏按钮把菜单打开，或先调 ui_menu(action=查)";
+            return Bad(err, why);
+        }
+    }
+    return Ok(out, *out);
+}
+
+/* virtual_mouse: 宿主通用虚拟鼠标（2026-12-27）。
+   只在屏幕上画视觉指针/点击脉冲，不移动系统真实指针、不注入真实输入；真实操作仍配 window_input。
+   移动默认三次贝塞尔曲线 + 缓动；宿主返回 等待毫秒，MCP 在工作线程按该时长等动画做完再回包
+   （不阻塞 UI 线程），这样紧接着录 GIF 或截图就能看到完整轨迹/点击涟漪。 */
+static int OpVirtualMouse(const Args& a, std::string* out, std::string* err)
+{
+    if (!g_fnVirtMouse) return Bad(err, "这条要宿主的 ui.virtualMouse 扩展 API, 当前宿主太旧");
+    std::string opRaw = ArgAnyStr(a, "操作", "action", "state");
+    std::string low;
+    for (char c : opRaw) low += (char)tolower((unsigned char)c);
+    std::string op;
+    if (low.empty() || low == "state" || low == "get" || low == "query" ||
+        opRaw == "状态" || opRaw == "查询" || opRaw == "查")
+        op = "state";
+    else if (low == "enable" || low == "on" || low == "show" ||
+             opRaw == "开启" || opRaw == "打开" || opRaw == "显示")
+        op = "enable";
+    else if (low == "disable" || low == "off" || low == "hide" ||
+             opRaw == "关闭" || opRaw == "隐藏")
+        op = "disable";
+    else if (low == "move" || low == "move_to" || low == "moveto" ||
+             opRaw == "移动" || opRaw == "移到" || opRaw == "移动到")
+        op = "move";
+    else if (low == "click" || opRaw == "点击")
+        op = "click";
+    else
+        return Bad(err, "不认识的虚拟鼠标操作: " + opRaw +
+                            "（可用: 开启/关闭/移动/点击/状态，或 enable/disable/move/click/state）");
+
+    std::string spaceRaw = ArgAnyStr(a, "坐标", "space", "screen");
+    std::string spaceLow;
+    for (char c : spaceRaw) spaceLow += (char)tolower((unsigned char)c);
+    std::string space;
+    if (spaceLow.empty() || spaceLow == "screen" || spaceLow == "s" ||
+        spaceRaw == "屏幕" || spaceRaw == "全局屏幕")
+        space = "screen";
+    else if (spaceLow == "client" || spaceRaw == "客户区")
+        space = "client";
+    else if (spaceLow == "window" || spaceRaw == "窗口")
+        space = "window";
+    else
+        return Bad(err, "坐标 只认 screen|client|window（屏幕|客户区|窗口）");
+
+    auto hasAny = [&a](const char* cn, const char* en) {
+        return a.Has(cn) || (en && *en && a.Has(en));
+    };
+    const bool hx = a.Has("x");
+    const bool hy = a.Has("y");
+    if (hx != hy) return Bad(err, "x 与 y 要一起给");
+    const bool hasXY = hx && hy;
+    if (op == "move" && !hasXY)
+        return Bad(err, "move 要给 x 与 y（终点；可用 坐标=screen|client|window 指定坐标系）");
+
+    const bool hfx = hasAny("从x", "from_x");
+    const bool hfy = hasAny("从y", "from_y");
+    if (hfx != hfy) return Bad(err, "从x 与 从y 要一起给");
+    const bool hasFrom = hfx && hfy;
+
+    std::string payload = "{\"op\":" + JStr(op) + ",\"space\":" + JStr(space) +
+                          ",\"window\":" + JN((long long)WindowTok(a));
+    if (hasXY) {
+        const long long x = a.Num("x", 0);
+        const long long y = a.Num("y", 0);
+        payload += ",\"x\":" + JN(x) + ",\"y\":" + JN(y);
+    }
+    if (op == "move") {
+        if (hasFrom) {
+            payload += ",\"from_x\":" + JN(ArgAnyNum(a, "从x", "from_x", 0)) +
+                       ",\"from_y\":" + JN(ArgAnyNum(a, "从y", "from_y", 0));
+        }
+        if (hasAny("时长", "duration_ms"))
+            payload += ",\"duration_ms\":" + JN(ArgAnyNum(a, "时长", "duration_ms", 0));
+    }
+    if (op == "click") {
+        std::string button = ArgAnyStr(a, "键鼠", "button", "left");
+        std::string bLow;
+        for (char c : button) bLow += (char)tolower((unsigned char)c);
+        if (bLow == "right" || button == "右") button = "right";
+        else button = "left";
+        payload += ",\"button\":" + JStr(button);
+    }
+    payload += "}";
+
+    std::string e;
+    const bool ok = UiPost("ui.virtualMouse", [payload](std::string* o, std::string* er) -> int {
+        std::vector<char> b(1u << 20, 0);
+        const int code = g_fnVirtMouse(g_ctx, payload.c_str(), b.data(), (int)b.size());
+        if (code < 0) {
+            const std::string msg(b.data());
+            *er = msg.empty() ? (std::string("ui.virtualMouse: ") + HostErrText(code)) : msg;
+            return code;
+        }
+        if (o) o->assign(b.data(), code > 0 ? (size_t)code : 0);
+        return 0;
+    }, UiTimeoutFor(OP_UI), out, &e);
+    if (!ok) return Busy(err, e);
+    if (out->empty()) *out = "{}";
+
+    long long waitMs = 0;
+    picojson::value res;
+    if (picojson::parse(res, *out).empty() && res.is<picojson::object>()) {
+        const auto& o = res.get<picojson::object>();
+        auto it = o.find("ok");
+        if (it != o.end() && it->second.is<bool>() && !it->second.get<bool>()) {
+            std::string why;
+            auto wi = o.find("说明");
+            if (wi != o.end() && wi->second.is<std::string>()) why = wi->second.get<std::string>();
+            if (why.empty()) why = "虚拟鼠标操作失败";
+            return Bad(err, why);
+        }
+        auto wm = o.find("等待毫秒");
+        if (wm != o.end() && wm->second.is<double>())
+            waitMs = (long long)wm->second.get<double>();
+    }
+
+    const bool wait = ArgAnyFlag(a, "等待", "wait", true);
+    if (wait && waitMs > 0) {
+        const long long ms = std::min<long long>(waitMs, 5000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms + 35));
+    }
+
+    std::string note = "虚拟鼠标只是屏幕上的视觉指针/点击脉冲，不移动真实指针、不注入真实输入；"
+                       "需要真实点击/输入请再调 window_input。截图与 GIF 录屏会自动带上它";
+    if (wait && waitMs > 0)
+        note += "；已等待动画完成 " + std::to_string(std::min<long long>(waitMs, 5000)) + "ms";
+    if (out->empty() || out->back() != '}')
+        return Ok(out, *out);
+    out->pop_back();
+    return Ok(out, *out + ",\"说明\":" + JStr(note) + "}");
+}
+
 /* plugin_windows / plugin_window_capture / plugin_window_input: 窗口型插件 (清单 类型=app)
    自建的顶层窗口 (2026-11-30)。Qt 宿主按窗口动态属性 xjsPluginId 认领, 与搜索窗/设置窗/商城窗
    分开: 令牌是窗口指针十六进制串加进程内递增序号, 只在本次进程内有效。capture 走宿主 UI 线程 QWidget::grab,
@@ -3507,7 +3719,8 @@ const OpDef kOps[] = {
   "**截图或录像要打码、又拿不准列名时先调它**: 回包 `list.columns` 里的 标题 是界面上看到的字、字段 是稳定键(恒中文)，两个都能直接写进 打码 参数。"
   "回包还带 `sidebar_items`(每个可见分组项的 组标识/项标识/标题/选中/矩形)、`sidebar_heads`(分组标题/折叠态/矩形) 与 `chips`(索引/档/值/矩形/关闭矩形/菜单矩形)、`title_buttons`(菜单/模式/历史/清空/筛选/更多/置顶/最小化/最大化/关闭 的矩形) —— "
   "要给 window_input 点侧栏快捷条件、折叠分组、点胶囊或点标题栏按钮时，照抄这里的矩形中心即可；坐标是窗口坐标·物理像素, 与截图/录像位图逐像素对齐 (客户区偏移已加进去)。"
-  "任一自绘弹层还开着时，根上带 `菜单`：根/子面板、每行的 标题/快捷键/选中/禁用/悬停/子菜单/矩形/屏幕矩形、滚动与过滤态；不需要再靠数方向键猜菜单项。"
+  "任一菜单打开时（自绘菜单或 Qt QMenu 原生弹层）根上带 `菜单`：类型/根与子面板/每行的 标题/快捷键/选中/禁用/悬停/可点/命令/行内按钮(编辑/删除)/子菜单项(完整语义树，不必先展开)/矩形/屏幕矩形、滚动与过滤态。"
+  "**读菜单、点菜单项不用再截图识别或算坐标**: 直接用 ui_menu（查/点击/展开/悬停/关闭，支持下标或标题路径）。"
   "几何只在这次调用那一刻有效 —— 滚动、拖列、换视图都会变, 别缓存; 要遮的那一刻重新取或直接交给 打码 参数。",
   R"js({"type":"object","properties":{"窗口":{"type":"integer","description":"窗口令牌, 0 = 主窗 (缺省)"}}})js",
   "", 0, OpLayout },
@@ -3536,6 +3749,48 @@ const OpDef kOps[] = {
     "按住":{"type":"string","enum":["left","左","1","true"],"description":"move 时按住左键移动（编辑框拖选等真机拖拽）"}
   },"required":["操作"]})js",
   "?op=window_input&action=click&x=120&y=80", OP_WRITE | OP_UI | OP_OPS, OpWindowInput },
+{ "ui_menu", "/ui-menu", "看/点当前菜单 (全部菜单的 MCP 口)", "屏幕现状",
+  "**操作任何菜单先调它，不要截图认菜单项、也不要靠坐标点击。** 全局活动菜单（不绑窗口）：覆盖宿主所有自绘菜单 —— "
+  "搜索窗右键/☰/模式/历史/筛选/列/胶囊/侧栏/消息条、设置窗、商城窗、托盘菜单，以及 Qt QMenu 原生弹层（原生右键回退菜单、插件自己的 QMenu）。"
+  "常用流程：1) 先用 window_input(键鼠=right, 菜单置顶 视需要) 或点击标题栏按钮把菜单打开；"
+  "2) `action=查` 拿当前菜单快照：`menu.type`(自绘/Qt菜单)、`menu.entries[]` 每项含 `subscript`(下标)/`title`/`shortcut`/`disabled`/`selected`/`hovered`/`clickable`/`command`/`row_buttons`(行内 编辑/删除 按钮)/"
+  "`has_submenu`/`submenu_items`(完整子菜单语义树，不用先展开就能规划多级路径)/`rect`/`screen_rect` 等，打开的子菜单几何在 `submenu_open`/`submenu_entries`/`deeper`；"
+  "3) `action=点击` + `path` 直接触发，无需坐标：`path` 可给下标数组（如 `[3]`、`[8, 1]`，对应快照 `subscript`）或标题数组（如 `[\"打开方式\",\"记事本\"]`，精确→忽略大小写→唯一子串，重名会提示改用下标），也收 `\"3/1\"` 文本；"
+  "菜单项是子菜单时自动展开并回新快照；自定义模式行的行尾 ✎/✕ 用 `button=编辑|删除`（删除首击只进确认态、再击同一行才真删）。"
+  "`action=展开` 展开子菜单、`action=悬停` 高亮/级联、`action=关闭` 收起当前菜单（子菜单/根菜单）。"
+  "自绘菜单走真实 onActivate 回调（先关菜单再回调，与用户点击一致），不移动系统鼠标、不抢前台；操作结果不会同步刷新其他面板，随后按需 get_window_state / get_window_layout 读。"
+  "无活动菜单时 `action=查` 回 `menu:null`；目标找不到/已禁用/越界时回工具错误并带说明。",
+  R"js({"type":"object","properties":{
+    "操作":{"type":"string","enum":["查","点击","展开","悬停","关闭","get","click","open","hover","close"],"description":"缺省 查=get；点击=激活菜单项；展开=打开子菜单；悬停=移入高亮/级联；关闭=收起当前菜单"},
+    "路径":{"type":["array","string","integer"],"description":"从根菜单到目标的路径：下标数组 [3] / [8,1]（对应快照 subscript，含分隔/标题行下标）或标题数组 [\"打开方式\",\"记事本\"]；也收 \"3/1\" 或 \"打开方式/记事本\" 文本。点击/展开/悬停时需要"},
+    "按钮":{"type":"string","enum":["行","编辑","删除","row","edit","delete"],"description":"仅 点击：缺省 行=点菜单项本体；编辑/删除=点自定义模式行尾的 ✎/✕ 行内按钮（删除首击进确认态，再击同一行才真删）"}
+  }})js",
+  "?op=ui_menu&action=get", OP_WRITE | OP_UI | OP_OPS, OpUiMenu },
+{ "virtual_mouse", "/virtual-mouse", "虚拟鼠标 (贝塞尔移动/点击脉冲, 演示录屏用)", "屏幕现状",
+  "开关宿主的一个**视觉虚拟鼠标**覆盖窗（置顶透明、点击穿透、不抢焦点，可覆盖任意窗口）："
+  "它不移动系统真实指针、不注入真实点击，只画箭头指针与点击涟漪，专供演示与录屏。"
+  "**先 `操作=开启`（可给 x/y 初位置，缺省主屏中心），再 `操作=移动` 到目标（默认三次贝塞尔曲线 + 缓动，"
+  "也可给 从x/从y 指定起点、时长 指定毫秒、或省略由宿主按距离自动 220~900ms），再 `操作=点击` 做点击脉冲；"
+  "结束时 `操作=关闭`。`操作=状态` 查当前位置/是否移动中/曲线控制点；缺省是幂等查询。"
+  "坐标缺省 = 全局屏幕逻辑像素（screen）；也可设 坐标=client（相对 窗口 令牌客户区逻辑像素）或 "
+  "坐标=window（get_window_layout 的物理窗口坐标，宿主按 DPI 换算）。`窗口` 缺省 0=主窗。"
+  "`等待` 默认 true：宿主移动/点击动画时长由工作线程等完再回包（不阻塞界面），紧接着截图或录 GIF 就能看到完整过程；"
+  "设 false 则立即返回、动画在后台继续。"
+  "**真实点击/打字仍要调用 window_input**；常规流程：virtual_mouse(开启/移动/点击) + window_input(点击) + "
+  "record_gif_start / record_gif_stop —— GIF 每帧会自动把当前虚拟鼠标合成进画面（不需要截图认坐标）。",
+  R"js({"type":"object","properties":{
+    "操作":{"type":"string","enum":["开启","关闭","移动","点击","状态","enable","disable","move","click","state"],"description":"缺省 状态=state；开启/关闭控制覆盖窗；移动=贝塞尔曲线移到 x,y；点击=视觉点击脉冲 (实际点击配 window_input)"},
+    "窗口":{"type":"integer","description":"窗口令牌, 0 = 主窗 (缺省)；仅 坐标=client/window 时作为换算参照"},
+    "坐标":{"type":"string","enum":["screen","client","window","屏幕","客户区","窗口"],"description":"缺省 screen=全局屏幕逻辑像素 (DIP)；client=相对窗口客户区逻辑像素；window=window.layout 的物理窗口坐标"},
+    "x":{"type":"integer","description":"目标/初始横坐标；移动必填，点击/开启可选，坐标系由 坐标 决定"},
+    "y":{"type":"integer","description":"目标/初始纵坐标；移动必填，点击/开启可选"},
+    "从x":{"type":"integer","description":"可选：移动起点横坐标 (缺省取当前虚拟指针位置；首次开启默认主屏中心)"},
+    "从y":{"type":"integer","description":"可选：移动起点纵坐标"},
+    "时长":{"type":"integer","description":"可选：移动持续时间毫秒 (0=瞬移；缺省按距离自动 220~900ms)"},
+    "键鼠":{"type":"string","enum":["left","right","左","右"],"description":"仅 点击：脉冲颜色/按钮语义，缺省 left"},
+    "等待":{"type":"boolean","description":"缺省 true：等移动/点击动画时长走完再回包；false 立即返回"}
+  },"required":["操作"]})js",
+  "?op=virtual_mouse&action=move&x=600&y=360", OP_WRITE | OP_UI | OP_OPS, OpVirtualMouse },
 { "plugin_windows", "/plugin-windows", "列插件自建窗口", "屏幕现状",
   "窗口型插件 (清单 类型=app) 自己开的顶层窗口: token/插件标识/标题/可见/最小化/最大化/置顶/屏幕矩形 (物理像素)。"
   "要验证任意窗口型插件时先在这里拿 token; 列表只反映本机实际已打开的窗口, 不代表某个插件一定存在或已启用。"

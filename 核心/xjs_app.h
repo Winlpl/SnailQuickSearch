@@ -30,6 +30,9 @@ struct xjs_sql_group_batch_row;
 
 namespace xjs {
 
+struct SearchMatchConfig;
+struct AppWindowConfig;
+
 /* 软件版本唯一来源：关于页/复制版本信息/检查更新共用。
    版本号 = 编译时刻（年.月.日.小时，cmake/BuildVersion.cmake 构建期生成），启动时写入
    applicationVersion；Windows 的 VERSIONINFO 也由同一时刻生成。引擎版本单独保留，
@@ -99,6 +102,7 @@ public:
     QJsonArray SyncDriveStatusList() const;
     int  DriveKind(const QString& root) const;   /* 2=U盘 / 3=固定盘 / 0=未知（引擎盘表优先，Windows 兜底 GetDriveTypeW） */
     bool ScanSingleDrive(const QString& root, QString* err);  /* 增量扫单盘：只清该盘旧索引，其它盘保留 */
+    bool ScanFolderRoot(const QString& dir, QString* err);    /* 增量扫指定文件夹根：只清该目录旧索引，保留其它盘并自动登记目录监听 */
     bool RebuildDriveIndex(const QString& root, QString* err); /* 逐盘重建：先删根下旧索引，再重扫该盘 */
     bool RemoveSyncDrive(const QString& root, int* removed, QString* err); /* 清该盘索引、停止监听并删盘记录 */
     int  RemoveDriveIndex(const QString& root);  /* 删该盘全部索引，返回实际删除的文件/目录 ID 数 */
@@ -252,6 +256,8 @@ public:
 
     /* 搜索设置（xjs_result_SetSearchSettings，JSON 只带需要改的字段）；改完由调用方重跑当前查询 */
     bool SetSearchSettings(const QString& jsonUtf8);
+    /* 每窗 11 项搜索匹配开关整包下发到本结果对象（字段名与引擎一致，收口不再各处拼 JSON） */
+    bool ApplyMatchConfig(const SearchMatchConfig& m);
     /* 宿主分组视图：聚合字段每组只输出一行（不逐成员展开），须在查询提交前设置。 */
     bool SetSQLCompactGroupOutput(bool compact);
     /* 路径树等自用查询：明确不读投影列，紧凑模式下连字段数组也不物化。 */
@@ -267,6 +273,8 @@ public:
     bool ReleaseSQLGroups(int groups);
     /* 搜索范围（SearchFilterConfig JSON：{"搜索范围":[{"路径","递归子目录"}]}）；空串 = 不限定 */
     void SetScopeFilter(const QString& jsonUtf8);
+    /* 每窗档案搜索范围下发到本 Engine（未定义/未启用/空目录 = 显式清空，不残留别的范围） */
+    void SetScopeFilter(const AppWindowConfig& cfg);
     bool HasScope() const { return !m_scopeFilter.isEmpty(); }
     /* 词典整表下发（设置页保存）：筛选器 sync=FALSE；别名 sync=TRUE + 刷新现有结果 */
     bool ApplyFilterJson(const QString& jsonUtf8);

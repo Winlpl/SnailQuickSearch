@@ -33,6 +33,7 @@
 #include "xjs_skin.h"
 #include "xjs_tags.h"
 #include "xjs_tray_service.h"
+#include "xjs_virtual_mouse.h"
 #include "xjs_window_token_registry.h"
 #include "xunjieso.h"
 
@@ -101,8 +102,9 @@ QByteArray JsonBytes(const QJsonArray& a) {
 
 QByteArray GrabPng(QWidget* w, int* wOut, int* hOut) {
     if (!w) return {};
-    const QPixmap pm = w->grab();
+    QPixmap pm = w->grab();
     if (pm.isNull()) return {};
+    VirtualMouse::Instance().PaintOntoPixmap(&pm, w);
     if (wOut) *wOut = pm.width();
     if (hOut) *hOut = pm.height();
     QByteArray bytes;
@@ -194,6 +196,9 @@ QJsonObject QtPluginWindowPort::StateJson(XjsWindowToken token) {
     o.insert(QStringLiteral("置顶"), h->Cfg().topmost);
     o.insert(QStringLiteral("搜索模式"), ModeName(win.Mode()));
     o.insert(QStringLiteral("搜索词"), win.Text());
+    o.insert(QStringLiteral("图表脚本"), h->ChartCapsuleScript());
+    o.insert(QStringLiteral("图表滚动"), win.ChartScrollY());
+    o.insert(QStringLiteral("图表内容高"), win.ChartContentH());
     o.insert(QStringLiteral("一句话错误"), win.Tags().aiError);
     o.insert(QStringLiteral("一句话错误种类"), win.Tags().aiKind);
     o.insert(QStringLiteral("结果数"), win.RowCount());
@@ -204,6 +209,9 @@ QJsonObject QtPluginWindowPort::StateJson(XjsWindowToken token) {
     o.insert(QStringLiteral("最大化"), h->IsZoomed());
     const QRect r = h->frameGeometry();
     o.insert(QStringLiteral("窗口矩形"), QJsonArray{r.left(), r.top(), r.right(), r.bottom()});
+    const QPoint clientGlobal = h->mapToGlobal(QPoint(0, 0));
+    o.insert(QStringLiteral("客户区屏幕"), QJsonArray{clientGlobal.x(), clientGlobal.y()});
+    o.insert(QStringLiteral("缩放比例"), h->devicePixelRatioF());
     return o;
 }
 
@@ -305,7 +313,6 @@ int QtPluginWindowPort::ApplySettings(XjsWindowToken token, const QJsonObject& m
     }
 
     XjsSearchWindow& win = w->Window();
-    bool skinChanged = false;
     bool modeChanged = false;
     for (auto it = m.begin(); it != m.end(); ++it) {
         const QString k = it.key();
@@ -317,14 +324,9 @@ int QtPluginWindowPort::ApplySettings(XjsWindowToken token, const QJsonObject& m
             /* 走宿主缩放单一入口：重排内容、通知 @ 浮层/设置窗并即时落盘；只改 Cfg 不回执。 */
             w->ApplyUiZoom(qBound(5, it.value().toInt() / 10, 20));
         } else if (k == QStringLiteral("皮肤")) {
-            const QString skin = it.value().toString();
-            const QString path = FindSkinFile(skin);
-            QString skinErr;
-            if (path.isEmpty() || !LoadSkin(path, &App::Get().skin, &skinErr))
+            /* 走宿主换肤单一入口：只改本窗皮肤与档案，不碰其它窗/全局镜像。 */
+            if (!w->ApplySkinByName(it.value().toString()))
                 return XJS_PLUGIN_ERR_ARG;
-            w->Cfg().skinName = skin;
-            App::Get().skinName = skin;   /* 全局镜像立即认领；本窗档案尾段 PersistConfig 落盘 */
-            skinChanged = true;
         } else if (k == QStringLiteral("预览")) {
             w->Cfg().preview = it.value().toBool();
             win.SetPreviewVisible(it.value().toBool());
@@ -377,15 +379,9 @@ int QtPluginWindowPort::ApplySettings(XjsWindowToken token, const QJsonObject& m
         } else if (k == QStringLiteral("时间显示方式")) {
             w->Cfg().timeStyle = it.value().toInt();
         } else if (k == QStringLiteral("语言")) {
-            const QString lang = it.value().toString();
-            const QString path = FindLanguageFile(EffectiveLanguageCode(lang));
-            QString langErr;
-            if (!LanguageFileReadable(path) || !LoadLanguage(path, &langErr))
+            /* 走宿主换语言单一入口：只改本窗语言与档案，不碰其它窗/全局默认表。 */
+            if (!w->ApplyLanguageByName(it.value().toString()))
                 return XJS_PLUGIN_ERR_ARG;
-            w->Cfg().language = lang;
-            App::Get().winCfg.language = lang;   /* 与设置页同口径：全局镜像认领，主窗/新窗立即读新表 */
-            RefreshNativeMenuBar();              /* 原生菜单 + 动态侧栏文案随语言重建 */
-            w->RefreshStatusText();               /* 状态栏缓存文字按新语言重算 */
         } else if (k == QStringLiteral("搜索模式")) {
             const int modeIndex = ModeIndex(it.value().toString());
             w->Cfg().searchMode = modeIndex;
@@ -397,7 +393,6 @@ int QtPluginWindowPort::ApplySettings(XjsWindowToken token, const QJsonObject& m
     /* 与设置页/模式菜单同口径：模式不是只换标签，当前查询要按新解释器重跑，
        否则接口回 ok 而列表仍是上一模式的结果（假成功）。 */
     if (modeChanged) w->RequeryNow();
-    if (skinChanged) PluginHost::Instance().NotifySkinChanged();
     w->update();
     return XJS_PLUGIN_OK;
 }
@@ -430,7 +425,7 @@ QJsonObject QtPluginWindowPort::LayoutJson(XjsWindowToken token) {
     const qreal subPx = rowH > 0.5 ? (h->Window().ScrollTop() * dpr) - firstRow * rowH : 0;
     QJsonObject list;
     list.insert(QStringLiteral("区域"), r(L.list));
-    list.insert(QStringLiteral("表头"), r(grid ? QRectF() : L.listHead));
+    list.insert(QStringLiteral("表头"), r((grid && !h->Window().ChartView()) ? QRectF() : L.listHead));
     list.insert(QStringLiteral("行区"), r(clip));
     list.insert(QStringLiteral("行高"), rowH);
     list.insert(QStringLiteral("首行"), firstRow);
@@ -456,6 +451,16 @@ QJsonObject QtPluginWindowPort::LayoutJson(XjsWindowToken token) {
     o.insert(QStringLiteral("搜索框"), r(L.searchBox));
     o.insert(QStringLiteral("侧栏"), r(L.side));
     o.insert(QStringLiteral("预览"), r(L.preview));
+    /* 预览面板内容区 (标题栏下方 body；list.paint scope=PREVIEW 的画布同此矩形)。
+       预览未打开时为全 0；插件用宽高是否 >0 判断预览是否可用。 */
+    QRectF pvBody;
+    if (h->Window().PreviewVisible() && L.preview.width() > 0 && L.preview.height() > dims::kPreviewHeadH) {
+        pvBody = QRectF(L.preview.left() + dims::kPreviewResizerW,
+                        L.preview.top() + dims::kPreviewHeadH,
+                        qMax<qreal>(0, L.preview.width() - dims::kPreviewResizerW),
+                        qMax<qreal>(0, L.preview.height() - dims::kPreviewHeadH));
+    }
+    o.insert(QStringLiteral("预览内容"), r(pvBody));
     o.insert(QStringLiteral("状态栏"), r(L.statusbar));
     QJsonArray statusItems;
     for (const StatusSlot& slot : StatusbarPluginSlots(L)) {
@@ -534,8 +539,8 @@ QJsonObject QtPluginWindowPort::LayoutJson(XjsWindowToken token) {
         chips.append(e);
     }
     o.insert(QStringLiteral("胶囊"), chips);
-    if (auto* menu = XjsMenu::Active(); menu && menu->isVisible())
-        o.insert(QStringLiteral("菜单"), menu->ProbeJson());
+    if (const QJsonObject menu = XjsMenu::ActiveProbeJson(); !menu.isEmpty())
+        o.insert(QStringLiteral("菜单"), menu);
     return o;
 }
 
@@ -613,6 +618,24 @@ int QtPluginWindowPort::Select(XjsWindowToken token, const XjsSelectReq& req, QJ
     return XJS_PLUGIN_OK;
 }
 
+int QtPluginWindowPort::FileMenu(XjsWindowToken token, const XjsFileMenuReq& req, QJsonObject* out) {
+    XjsHostWindow* w = Host(token);
+    if (!w) return XJS_PLUGIN_ERR_NOTFOUND;
+    if (req.structSize < sizeof(XjsFileMenuReq) || req.fileId < 0) return XJS_PLUGIN_ERR_ARG;
+    int row = -1;
+    QString err;
+    if (!w->PluginShowFileMenu(req.fileId, req.x, req.y, &row, &err))
+        return err == QStringLiteral("文件不在当前结果中") ? XJS_PLUGIN_ERR_NOTFOUND
+                                                           : XJS_PLUGIN_ERR_ARG;
+    if (!out) return XJS_PLUGIN_OK;
+    QJsonObject o;
+    o.insert(QStringLiteral("文件ID"), req.fileId);
+    o.insert(QStringLiteral("行号"), row);
+    o.insert(QStringLiteral("选中数"), w->Window().SelCount());
+    *out = o;
+    return XJS_PLUGIN_OK;
+}
+
 QJsonObject QtPluginWindowPort::SnippetJson(XjsWindowToken token, int fileId) {
     XjsHostWindow* w = Host(token);
     if (!w || fileId < 0) return {};
@@ -642,15 +665,20 @@ int QtPluginWindowPort::UiProbe(XjsWindowToken token, const QJsonObject& req, QS
 }
 
 QJsonObject QtPluginWindowPort::SkinJson(XjsWindowToken mainToken) {
-    XjsHostWindow* main = MainHost(mainToken);
-    const Skin& s = App::Get().skin;
+    /* 按令牌取对应窗口的皮肤；令牌 0/失效回落主窗。 */
+    XjsHostWindow* main = Host(mainToken);
+    if (!main) main = MainHost(0);
+    const Skin& s = main ? main->SkinColors() : App::Get().skin;
     QJsonObject o;
     o.insert(QStringLiteral("dpi"), main ? main->logicalDpiX() : 96);
     o.insert(QStringLiteral("zoom"), main ? main->Cfg().uiZoom / 10.0 : 1.0);
     o.insert(QStringLiteral("font"), App::Get().fontFamily);
     auto col = [](const QColor& c) {
-        return c.isValid() ? c.name(QColor::HexRgb) : QStringLiteral("#000000");
+        if (!c.isValid()) return QStringLiteral("#000000");
+        /* 不透明色维持 #RRGGBB 兼容旧插件; 带 alpha 的语义底 (accent-soft 等) 按 #AARRGGBB 输出 */
+        return c.alpha() < 255 ? c.name(QColor::HexArgb) : c.name(QColor::HexRgb);
     };
+    /* 旧七色仍最先输出: 部分插件只有 512 字节缓冲按名字扫描, 不能因新增字段被挤掉 */
     o.insert(QStringLiteral("bg1"), col(s.bg1));
     o.insert(QStringLiteral("bg2"), col(s.bg2));
     o.insert(QStringLiteral("panel"), col(s.panel));
@@ -658,6 +686,27 @@ QJsonObject QtPluginWindowPort::SkinJson(XjsWindowToken mainToken) {
     o.insert(QStringLiteral("dim"), col(s.textDim));
     o.insert(QStringLiteral("accent"), col(s.accent));
     o.insert(QStringLiteral("line"), col(s.border));
+    /* 完整色板: 供所有插件取皮肤具体色值 (与 list.paint 语义色槽同名同源) */
+    o.insert(QStringLiteral("panel2"), col(s.panel2));
+    o.insert(QStringLiteral("border"), col(s.border));
+    o.insert(QStringLiteral("borderStrong"), col(s.borderStrong));
+    o.insert(QStringLiteral("textDim"), col(s.textDim));
+    o.insert(QStringLiteral("textFaint"), col(s.textFaint));
+    o.insert(QStringLiteral("snippet"), col(s.snippet));
+    o.insert(QStringLiteral("accent2"), col(s.accent2));
+    o.insert(QStringLiteral("accentSoft"), col(s.accentSoft));
+    o.insert(QStringLiteral("ok"), col(s.ok));
+    o.insert(QStringLiteral("okSoft"), col(s.okSoft));
+    o.insert(QStringLiteral("err"), col(s.err));
+    o.insert(QStringLiteral("errSoft"), col(s.errSoft));
+    o.insert(QStringLiteral("warn"), col(s.warn));
+    o.insert(QStringLiteral("rowHover"), col(s.rowHover));
+    o.insert(QStringLiteral("hl"), col(s.hl));
+    o.insert(QStringLiteral("hlBg"), col(s.hlBg));
+    o.insert(QStringLiteral("timeBadge"), col(s.timeBadge));
+    o.insert(QStringLiteral("menuBg"), col(s.menuBg));
+    o.insert(QStringLiteral("driveTrack"), col(s.driveTrack));
+    o.insert(QStringLiteral("zebra"), col(s.zebraBg));
     return o;
 }
 
@@ -757,6 +806,23 @@ void QtPluginWindowPort::CommitInlineTags(XjsWindowToken token) {
 
 void QtPluginWindowPort::RefreshSearch(XjsWindowToken token) {
     if (XjsHostWindow* w = Host(token)) w->PluginRefreshSearch();
+}
+
+void QtPluginWindowPort::SyncListInputs(XjsWindowToken token,
+                                        const QVector<PluginListInputSpec>& specs) {
+    if (XjsHostWindow* h = Host(token)) h->SchedulePluginListInputs(specs);
+}
+
+bool QtPluginWindowPort::SetListBlockMode(XjsWindowToken token, bool on) {
+    XjsHostWindow* h = Host(token);
+    if (!h) return false;
+    h->SetPluginBlockMode(on);
+    return true;
+}
+
+int QtPluginWindowPort::GetListBlockMode(XjsWindowToken token) const {
+    XjsHostWindow* h = Host(token);
+    return h ? (h->PluginBlockMode() ? 1 : 0) : -1;
 }
 
 void QtPluginWindowPort::UpdateWindow(XjsWindowToken token) {
