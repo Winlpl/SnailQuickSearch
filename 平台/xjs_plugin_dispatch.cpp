@@ -390,6 +390,22 @@ void PluginHost::DispatchEvent(int eventType, XjsWindowToken window, void* resul
     --t_depth.event;
 }
 
+void PluginHost::DispatchEventToSubscribers(const QStringList& subscriberIds, int eventType,
+                                            XjsWindowToken window, void* result) {
+    if (!Started() || !IsUiThread() || subscriberIds.isEmpty()) return;
+    if (t_depth.event > 0) return;
+    ++t_depth.event;
+    const XjsWindowToken token = window;
+    for (const auto& e : Runtime().Entries()) {
+        if (!e->enabled || !e->loaded || !e->fnOnEvent) continue;
+        if (!subscriberIds.contains(e->id)) continue;
+        const unsigned int mask = e->subscribeMask.load(std::memory_order_relaxed);
+        if ((mask & static_cast<unsigned int>(eventType)) == 0) continue;
+        e->fnOnEvent(e->ctx, eventType, token, result);
+    }
+    --t_depth.event;
+}
+
 void PluginHost::NotifySkinChanged(XjsWindowToken window) {
     DispatchEvent(XJS_PLUGIN_EVT_SKIN, window, nullptr);
 }

@@ -2954,8 +2954,8 @@ QJsonObject XjsSettingsWindow::UiLayout() {
         if (!m_rbErr.isEmpty()) sub.insert(QStringLiteral("错误"), m_rbErr);
     }
     if (!sub.isEmpty()) o.insert(QStringLiteral("子窗"), sub);
-    if (auto* menu = XjsMenu::Active(); menu && menu->isVisible())
-        o.insert(QStringLiteral("菜单"), menu->ProbeJson());
+    if (const QJsonObject menu = XjsMenu::ActiveProbeJson(); !menu.isEmpty())
+        o.insert(QStringLiteral("菜单"), menu);
     return o;
 }
 

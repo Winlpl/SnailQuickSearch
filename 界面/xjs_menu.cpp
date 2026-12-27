@@ -1,15 +1,19 @@
 #include <memory>
 #include "xjs_menu.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QFontMetricsF>
 #include <QGuiApplication>
 #include <QInputMethodEvent>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QScreen>
 #include <QTimer>
 #include <QWheelEvent>
@@ -235,6 +239,324 @@ void ForwardOutsideClick(QWidget* owner, const QPointF& g, Qt::MouseButton btn,
     QApplication::sendEvent(target, &release);
 }
 
+/* ==================== MCP 菜单探针 / 操作共用助手 ==================== */
+
+/* 子菜单的完整语义树：不依赖是否展开、不带宽高（几何只对当前可见面板有意义）。
+   带深度与节点上限，防止将来出现超大菜单把 MCP 回包撑爆。 */
+QJsonArray MenuSemanticItems(const QVector<MenuItem>& items, int depth, int* budget) {
+    QJsonArray a;
+    if (!budget || depth > 8) return a;
+    for (const MenuItem& it : items) {
+        if (*budget <= 0) break;
+        --*budget;
+        QJsonObject e;
+        e.insert(QStringLiteral("标题"), it.title);
+        e.insert(QStringLiteral("快捷键"), it.sub);
+        e.insert(QStringLiteral("选中"), it.checked);
+        e.insert(QStringLiteral("禁用"), it.disabled);
+        e.insert(QStringLiteral("分隔"), it.sep);
+        e.insert(QStringLiteral("标题行"), it.header);
+        e.insert(QStringLiteral("可点"), !it.sep && !it.header && !it.disabled &&
+                                             (!it.children.isEmpty() || it.id != 0 || it.editBtn || it.delBtn));
+        if (it.id != 0) e.insert(QStringLiteral("命令"), it.id);
+        if (it.editBtn || it.delBtn) {
+            QJsonObject b;
+            b.insert(QStringLiteral("编辑"), it.editBtn);
+            b.insert(QStringLiteral("删除"), it.delBtn);
+            e.insert(QStringLiteral("行内按钮"), b);
+        }
+        if (!it.children.isEmpty()) {
+            e.insert(QStringLiteral("子菜单"), true);
+            e.insert(QStringLiteral("子项数量"), it.children.size());
+            e.insert(QStringLiteral("子菜单项"), MenuSemanticItems(it.children, depth + 1, budget));
+        }
+        a.append(e);
+    }
+    return a;
+}
+
+/* Qt QMenu 的原生菜单项文本：去掉助记符 & 与 "\t快捷键" 后缀。 */
+QString QMenuActionTitle(const QAction* a, QString* shortcut = nullptr) {
+    QString t = a ? a->text() : QString();
+    QString sc;
+    const int tab = t.indexOf(QLatin1Char('\t'));
+    if (tab >= 0) {
+        sc = t.mid(tab + 1).trimmed();
+        t.truncate(tab);
+    }
+    t.remove(QLatin1Char('&'));
+    if (shortcut) {
+        if (sc.isEmpty() && a && !a->shortcut().isEmpty())
+            sc = a->shortcut().toString(QKeySequence::NativeText);
+        *shortcut = sc;
+    }
+    return t.trimmed();
+}
+
+QMenu* QMenuRootOf(QMenu* m) {
+    while (m) {
+        QMenu* pm = qobject_cast<QMenu*>(m->parentWidget());
+        if (!pm) break;
+        m = pm;
+    }
+    return m;
+}
+
+QMenu* ActiveQMenu() {
+    QWidget* w = QApplication::activePopupWidget();
+    while (w && !qobject_cast<QMenu*>(w)) w = w->parentWidget();
+    QMenu* m = qobject_cast<QMenu*>(w);
+    if (!m) return nullptr;
+    m = QMenuRootOf(m);
+    return (m && m->isVisible()) ? m : nullptr;
+}
+
+QJsonArray QMenuSemanticItems(QMenu* menu, int depth, int* budget) {
+    QJsonArray a;
+    if (!menu || !budget || depth > 8) return a;
+    const QList<QAction*> acts = menu->actions();
+    for (QAction* act : acts) {
+        if (!act || *budget <= 0) break;
+        --*budget;
+        QJsonObject e;
+        QString sc;
+        const QString title = QMenuActionTitle(act, &sc);
+        e.insert(QStringLiteral("标题"), title);
+        e.insert(QStringLiteral("快捷键"), sc);
+        e.insert(QStringLiteral("选中"), act->isCheckable() && act->isChecked());
+        e.insert(QStringLiteral("禁用"), !act->isEnabled());
+        e.insert(QStringLiteral("分隔"), act->isSeparator());
+        e.insert(QStringLiteral("标题行"), false);
+        e.insert(QStringLiteral("可点"), !act->isSeparator() && act->isEnabled());
+        QVariant d = act->data();
+        bool isInt = false;
+        const int cmd = d.toInt(&isInt);
+        if (isInt && cmd != 0) e.insert(QStringLiteral("命令"), cmd);
+        if (act->menu()) {
+            e.insert(QStringLiteral("子菜单"), true);
+            e.insert(QStringLiteral("子项数量"), act->menu()->actions().size());
+            e.insert(QStringLiteral("子菜单项"), QMenuSemanticItems(act->menu(), depth + 1, budget));
+        }
+        a.append(e);
+    }
+    return a;
+}
+
+QJsonObject QMenuProbeJson(QMenu* root) {
+    QJsonObject o;
+    if (!root) return o;
+    const QPoint origin = root->mapToGlobal(QPoint(0, 0));
+    const qreal dpr = root->devicePixelRatioF();
+    o.insert(QStringLiteral("类型"), QStringLiteral("Qt菜单"));
+    o.insert(QStringLiteral("打开"), root->isVisible());
+    o.insert(QStringLiteral("面板"), QJsonArray{root->width(), root->height()});
+    o.insert(QStringLiteral("屏幕矩形"),
+             QJsonArray{qRound(origin.x() * dpr), qRound(origin.y() * dpr),
+                        qRound((origin.x() + root->width()) * dpr),
+                        qRound((origin.y() + root->height()) * dpr)});
+    const QList<QAction*> acts = root->actions();
+    QJsonObject filter;
+    filter.insert(QStringLiteral("开"), false);
+    filter.insert(QStringLiteral("词"), QString());
+    filter.insert(QStringLiteral("可见行"), acts.size());
+    filter.insert(QStringLiteral("全部行"), acts.size());
+    o.insert(QStringLiteral("过滤"), filter);
+    QJsonArray rows;
+    int semBudget = 600;
+    for (int i = 0; i < acts.size(); ++i) {
+        QAction* act = acts.at(i);
+        if (!act) continue;
+        QString sc;
+        const QString title = QMenuActionTitle(act, &sc);
+        const QRect ag = root->actionGeometry(act);
+        QJsonObject e;
+        e.insert(QStringLiteral("下标"), i);
+        e.insert(QStringLiteral("标题"), title);
+        e.insert(QStringLiteral("快捷键"), sc);
+        e.insert(QStringLiteral("选中"), act->isCheckable() && act->isChecked());
+        e.insert(QStringLiteral("禁用"), !act->isEnabled());
+        e.insert(QStringLiteral("分隔"), act->isSeparator());
+        e.insert(QStringLiteral("标题行"), false);
+        e.insert(QStringLiteral("子菜单"), act->menu() != nullptr);
+        e.insert(QStringLiteral("子项数量"), act->menu() ? act->menu()->actions().size() : 0);
+        e.insert(QStringLiteral("悬停"), root->activeAction() == act);
+        e.insert(QStringLiteral("可点"), !act->isSeparator() && act->isEnabled());
+        QVariant d = act->data();
+        bool isInt = false;
+        const int cmd = d.toInt(&isInt);
+        if (isInt && cmd != 0) e.insert(QStringLiteral("命令"), cmd);
+        e.insert(QStringLiteral("矩形"), QJsonArray{ag.x(), ag.y(), ag.width(), ag.height()});
+        const QPoint g = root->mapToGlobal(ag.topLeft());
+        e.insert(QStringLiteral("屏幕矩形"),
+                 QJsonArray{qRound(g.x() * dpr), qRound(g.y() * dpr),
+                            qRound((g.x() + ag.width()) * dpr),
+                            qRound((g.y() + ag.height()) * dpr)});
+        e.insert(QStringLiteral("可见"), ag.isValid() && ag.height() > 0);
+        if (act->menu()) {
+            e.insert(QStringLiteral("子菜单项"), QMenuSemanticItems(act->menu(), 1, &semBudget));
+        }
+        rows.append(e);
+    }
+    o.insert(QStringLiteral("项"), rows);
+    return o;
+}
+
+struct MenuPathElem {
+    bool index = false;
+    int idx = 0;
+    QString title;
+};
+
+/* 路径接受：JSON 数组（数字=行下标，字符串=标题）、JSON 数字、字符串
+   （"3" / "3/1" / "[3,1]" / "打开方式/记事本"）。 */
+bool ParseMenuPathArg(const QJsonValue& v, QVector<MenuPathElem>* out, QString* err) {
+    out->clear();
+    std::function<bool(const QJsonValue&, bool)> pushScalar;
+    pushScalar = [&](const QJsonValue& e, bool fromScalarString) -> bool {
+        if (e.isDouble()) {
+            const double d = e.toDouble();
+            const int i = qRound(d);
+            if (qAbs(d - i) > 1e-6 || i < 0) {
+                *err = QStringLiteral("路径里的下标必须是非负整数");
+                return false;
+            }
+            MenuPathElem pe;
+            pe.index = true;
+            pe.idx = i;
+            out->append(pe);
+            return true;
+        }
+        if (e.isString()) {
+            QString s = e.toString().trimmed();
+            if (s.isEmpty()) return true;
+            if (s.startsWith(QLatin1Char('[')) && s.endsWith(QLatin1Char(']'))) {
+                const QJsonDocument jd = QJsonDocument::fromJson(s.toUtf8());
+                if (!jd.isArray()) { *err = QStringLiteral("路径 JSON 不是数组"); return false; }
+                for (const QJsonValue& jv : jd.array()) {
+                    if (!pushScalar(jv, false)) return false;
+                }
+                return true;
+            }
+            if (fromScalarString) {
+                QStringList parts;
+                if (s.contains(QLatin1Char('/'))) parts = s.split(QLatin1Char('/'), Qt::KeepEmptyParts);
+                else if (s.contains(QStringLiteral("›"))) parts = s.split(QStringLiteral("›"), Qt::KeepEmptyParts);
+                else parts = QStringList{s};
+                for (QString p : parts) {
+                    p = p.trimmed();
+                    if (p.isEmpty()) continue;
+                    bool numOk = false;
+                    const int ni = p.toInt(&numOk);
+                    MenuPathElem pe;
+                    if (numOk && ni >= 0) {
+                        pe.index = true;
+                        pe.idx = ni;
+                    } else {
+                        pe.title = p;
+                    }
+                    out->append(pe);
+                }
+                return true;
+            }
+            bool numOk = false;
+            const int ni = s.toInt(&numOk);
+            MenuPathElem pe;
+            if (numOk && ni >= 0) { pe.index = true; pe.idx = ni; }
+            else pe.title = s;
+            out->append(pe);
+            return true;
+        }
+        if (e.isNull() || e.isUndefined()) return true;
+        *err = QStringLiteral("路径元素只认行下标(整数)或标题(字符串)");
+        return false;
+    };
+    if (v.isArray()) {
+        for (const QJsonValue& e : v.toArray())
+            if (!pushScalar(e, false)) return false;
+        return true;
+    }
+    if (v.isUndefined() || v.isNull()) return true;
+    if (v.isString() || v.isDouble()) return pushScalar(v, v.isString());
+    *err = QStringLiteral("path 必须是数组/数字/字符串");
+    return false;
+}
+
+QJsonObject MenuOperateErr(const QString& why) {
+    QJsonObject o;
+    o.insert(QStringLiteral("ok"), false);
+    o.insert(QStringLiteral("说明"), why);
+    return o;
+}
+
+QString QMenuCandidateLabel(QMenu* menu, const QVector<int>& idxs) {
+    QStringList parts;
+    for (int i : idxs) {
+        QAction* a = (i >= 0 && i < menu->actions().size()) ? menu->actions().at(i) : nullptr;
+        parts << QStringLiteral("%1:%2").arg(i).arg(QMenuActionTitle(a));
+    }
+    return parts.join(QStringLiteral("、"));
+}
+
+/* 标题 → Qt QMenu 动作下标（与自绘菜单同口径：精确 → 忽略大小写精确 → 唯一子串，可用项优先）。 */
+int ResolveQMenuRow(QMenu* menu, const MenuPathElem& pe, QAction** actOut, QString* err) {
+    if (actOut) *actOut = nullptr;
+    if (!menu) { *err = QStringLiteral("当前没有活动菜单"); return -1; }
+    const QList<QAction*> acts = menu->actions();
+    if (pe.index) {
+        if (pe.idx < 0 || pe.idx >= acts.size()) {
+            *err = QStringLiteral("下标 %1 越界（当前 %2 项）").arg(pe.idx).arg(acts.size());
+            return -1;
+        }
+        if (actOut) *actOut = acts.at(pe.idx);
+        return pe.idx;
+    }
+    QVector<int> exact, icase, substr;
+    for (int i = 0; i < acts.size(); ++i) {
+        QAction* a = acts.at(i);
+        if (!a || a->isSeparator()) continue;
+        const QString t = QMenuActionTitle(a);
+        if (t == pe.title) exact.append(i);
+        else if (t.compare(pe.title, Qt::CaseInsensitive) == 0) icase.append(i);
+        else if (!pe.title.isEmpty() && t.contains(pe.title, Qt::CaseInsensitive)) substr.append(i);
+    }
+    auto pick = [&](const QVector<int>& cands, bool* ambiguous) -> int {
+        *ambiguous = false;
+        if (cands.isEmpty()) return -1;
+        QVector<int> enabled;
+        for (int i : cands) if (acts.at(i) && acts.at(i)->isEnabled()) enabled.append(i);
+        const QVector<int>& use = enabled.isEmpty() ? cands : enabled;
+        if (use.size() == 1) return use.first();
+        *ambiguous = true;
+        return -1;
+    };
+    if (!exact.isEmpty()) {
+        bool amb = false;
+        const int hit = pick(exact, &amb);
+        if (amb) { *err = QStringLiteral("标题「%1」匹配多行（%2），请改用下标").arg(pe.title, QMenuCandidateLabel(menu, exact)); return -1; }
+        if (hit >= 0) { if (actOut) *actOut = acts.at(hit); return hit; }
+    }
+    if (!icase.isEmpty()) {
+        bool amb = false;
+        const int hit = pick(icase, &amb);
+        if (amb) { *err = QStringLiteral("标题「%1」匹配多行（%2），请改用下标").arg(pe.title, QMenuCandidateLabel(menu, icase)); return -1; }
+        if (hit >= 0) { if (actOut) *actOut = acts.at(hit); return hit; }
+    }
+    if (!substr.isEmpty()) {
+        bool amb = false;
+        const int hit = pick(substr, &amb);
+        if (amb) { *err = QStringLiteral("标题片段「%1」匹配多行（%2），请用更完整的标题或下标").arg(pe.title, QMenuCandidateLabel(menu, substr)); return -1; }
+        if (hit >= 0) { if (actOut) *actOut = acts.at(hit); return hit; }
+    }
+    bool numOk = false;
+    const int ni = pe.title.toInt(&numOk);
+    if (numOk && ni >= 0 && ni < acts.size()) {
+        if (actOut) *actOut = acts.at(ni);
+        return ni;
+    }
+    *err = QStringLiteral("找不到标题「%1」").arg(pe.title);
+    return -1;
+}
+
 } // namespace
 
 bool XjsMenu::s_nextTopmost = true;
@@ -332,6 +654,7 @@ QJsonObject XjsMenu::ProbeJson() const {
     const QPoint origin = mapToGlobal(QPoint(0, 0));
     const qreal dpr = devicePixelRatioF();
     QJsonObject o;
+    o.insert(QStringLiteral("类型"), QStringLiteral("自绘"));
     o.insert(QStringLiteral("打开"), isVisible());
     o.insert(QStringLiteral("不激活"), testAttribute(Qt::WA_ShowWithoutActivating));
     o.insert(QStringLiteral("活动"), isActiveWindow());
@@ -355,6 +678,7 @@ QJsonObject XjsMenu::ProbeJson() const {
     auto rectJson = [&](qreal x, qreal y, qreal w, qreal h) -> QJsonArray {
         return QJsonArray{qRound(x), qRound(y), qRound(w), qRound(h)};
     };
+    int semBudget = 600;
     auto rowsJson = [&](const XjsMenu* panel, qreal w) -> QJsonArray {
         QJsonArray rows;
         if (!panel) return rows;
@@ -380,6 +704,19 @@ QJsonObject XjsMenu::ProbeJson() const {
             e.insert(QStringLiteral("子菜单"), !it.children.isEmpty());
             e.insert(QStringLiteral("子项数量"), it.children.size());
             e.insert(QStringLiteral("悬停"), i == panel->m_hover);
+            e.insert(QStringLiteral("可点"), !it.sep && !it.header && !it.disabled &&
+                                                 (!it.children.isEmpty() || it.id != 0 || it.editBtn || it.delBtn));
+            if (it.id != 0) e.insert(QStringLiteral("命令"), it.id);
+            if (it.editBtn || it.delBtn) {
+                QJsonObject b;
+                b.insert(QStringLiteral("编辑"), it.editBtn);
+                b.insert(QStringLiteral("删除"), it.delBtn);
+                e.insert(QStringLiteral("行内按钮"), b);
+                if (it.delBtn && panel->m_delConfirmRow == i)
+                    e.insert(QStringLiteral("删除待确认"), true);
+            }
+            if (!it.children.isEmpty())
+                e.insert(QStringLiteral("子菜单项"), MenuSemanticItems(it.children, 1, &semBudget));
             e.insert(QStringLiteral("矩形"), rectJson(0, top, w, h));
             e.insert(QStringLiteral("屏幕矩形"), screenJson(0, top, w, h));
             e.insert(QStringLiteral("可见"), top + h > 0 && top < panel->height());
@@ -422,6 +759,340 @@ QJsonObject XjsMenu::ProbeJson() const {
         o.insert(QStringLiteral("下级"), subJson(c));
     }
     return o;
+}
+
+QJsonObject XjsMenu::ActiveProbeJson() {
+    XjsMenu* m = Active();
+    if (m && m->isVisible()) return m->ProbeJson();
+    if (QMenu* qm = ActiveQMenu()) return QMenuProbeJson(qm);
+    return QJsonObject();
+}
+
+QJsonObject XjsMenu::ActiveOperate(const QJsonObject& req) {
+    QString opRaw = req.value(QStringLiteral("op")).toString().trimmed().toLower();
+    if (opRaw.isEmpty() && req.contains(QStringLiteral("操作")))
+        opRaw = req.value(QStringLiteral("操作")).toString().trimmed().toLower();
+    QString op;
+    if (opRaw.isEmpty() || opRaw == QStringLiteral("get") || opRaw == QStringLiteral("list") ||
+        opRaw == QStringLiteral("查") || opRaw == QStringLiteral("查询")) {
+        op = QStringLiteral("get");
+    } else if (opRaw == QStringLiteral("click") || opRaw == QStringLiteral("点击") ||
+               opRaw == QStringLiteral("激活")) {
+        op = QStringLiteral("click");
+    } else if (opRaw == QStringLiteral("open") || opRaw == QStringLiteral("expand") ||
+               opRaw == QStringLiteral("展开")) {
+        op = QStringLiteral("open");
+    } else if (opRaw == QStringLiteral("hover") || opRaw == QStringLiteral("move") ||
+               opRaw == QStringLiteral("悬停") || opRaw == QStringLiteral("移入")) {
+        op = QStringLiteral("hover");
+    } else if (opRaw == QStringLiteral("close") || opRaw == QStringLiteral("关闭") ||
+               opRaw == QStringLiteral("收起")) {
+        op = QStringLiteral("close");
+    } else {
+        return MenuOperateErr(QStringLiteral("不认识的菜单操作「%1」（可用: get / click / open / hover / close）").arg(opRaw));
+    }
+    if (op == QStringLiteral("get")) {
+        QJsonObject r;
+        r.insert(QStringLiteral("ok"), true);
+        const QJsonObject menu = ActiveProbeJson();
+        r.insert(QStringLiteral("菜单"), menu.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(menu));
+        return r;
+    }
+    if (op == QStringLiteral("close")) {
+        if (XjsMenu* m = Active(); m && m->isVisible()) {
+            QPointer<XjsMenu> guard(m);
+            if (guard) guard->close();
+            QJsonObject r;
+            r.insert(QStringLiteral("ok"), true);
+            r.insert(QStringLiteral("已关闭"), true);
+            return r;
+        }
+        if (QMenu* qm = ActiveQMenu()) {
+            QPointer<QMenu> guard(qm);
+            if (guard) guard->close();
+            QJsonObject r;
+            r.insert(QStringLiteral("ok"), true);
+            r.insert(QStringLiteral("已关闭"), true);
+            return r;
+        }
+        return MenuOperateErr(QStringLiteral("当前没有打开的菜单"));
+    }
+
+    const QJsonValue pathV = req.contains(QStringLiteral("path"))
+                                 ? req.value(QStringLiteral("path"))
+                                 : req.value(QStringLiteral("路径"));
+    QVector<MenuPathElem> path;
+    QString perr;
+    if (!ParseMenuPathArg(pathV, &path, &perr)) return MenuOperateErr(perr);
+    if (path.isEmpty())
+        return MenuOperateErr(QStringLiteral("操作「%1」需要 path（从根菜单到目标的路径，如下标数组 [3] 或标题数组 [\"打开方式\",\"记事本\"]）").arg(op));
+    QString buttonRaw = req.value(QStringLiteral("button")).toString().trimmed().toLower();
+    if (buttonRaw.isEmpty() && req.contains(QStringLiteral("按钮")))
+        buttonRaw = req.value(QStringLiteral("按钮")).toString().trimmed().toLower();
+
+    /* ---------- 自绘菜单：按当前可见行（含过滤后的下标）走真实展开/激活语义 ---------- */
+    if (XjsMenu* root = Active(); root && root->isVisible()) {
+        XjsMenu* p = root;
+        XjsMenu* targetPanel = nullptr;
+        int row = -1;
+        for (int level = 0; level < path.size(); ++level) {
+            const MenuPathElem& pe = path.at(level);
+            int hit = -1;
+            if (pe.index) {
+                if (pe.idx < 0 || pe.idx >= p->m_items.size()) {
+                    return MenuOperateErr(QStringLiteral("路径第 %1 级下标 %2 越界（当前这一级共 %3 项）")
+                                              .arg(level + 1).arg(pe.idx).arg(p->m_items.size()));
+                }
+                hit = pe.idx;
+            } else {
+                QVector<int> exact, icase, substr;
+                for (int i = 0; i < p->m_items.size(); ++i) {
+                    const MenuItem& it = p->m_items.at(i);
+                    if (it.sep || it.header) continue;
+                    if (it.title == pe.title) exact.append(i);
+                    else if (it.title.compare(pe.title, Qt::CaseInsensitive) == 0) icase.append(i);
+                    else if (!pe.title.isEmpty() && it.title.contains(pe.title, Qt::CaseInsensitive)) substr.append(i);
+                }
+                auto decide = [&](const QVector<int>& cands, bool* ambiguous) -> int {
+                    *ambiguous = false;
+                    if (cands.isEmpty()) return -1;
+                    QVector<int> enabled;
+                    for (int i : cands) if (!p->m_items.at(i).disabled) enabled.append(i);
+                    const QVector<int>& use = enabled.isEmpty() ? cands : enabled;
+                    if (use.size() == 1) return use.first();
+                    *ambiguous = true;
+                    return -1;
+                };
+                auto describe = [&](const QVector<int>& cands) -> QString {
+                    QStringList parts;
+                    for (int i : cands)
+                        if (i >= 0 && i < p->m_items.size())
+                            parts << QStringLiteral("%1:%2").arg(i).arg(p->m_items.at(i).title);
+                    return parts.join(QStringLiteral("、"));
+                };
+                auto tryCands = [&](const QVector<int>& cands, const QString& what) -> std::pair<int, QString> {
+                    bool amb = false;
+                    const int got = decide(cands, &amb);
+                    if (amb)
+                        return {-1, QStringLiteral("第 %1 级标题%2「%3」匹配多行（%4），请改用下标")
+                                         .arg(level + 1).arg(what, pe.title, describe(cands))};
+                    return {got, QString()};
+                };
+                auto [h1, e1] = tryCands(exact, QStringLiteral(""));
+                if (h1 < 0 && !e1.isEmpty()) return MenuOperateErr(e1);
+                hit = h1;
+                if (hit < 0) {
+                    auto [h2, e2] = tryCands(icase, QStringLiteral("(忽略大小写)"));
+                    if (h2 < 0 && !e2.isEmpty()) return MenuOperateErr(e2);
+                    hit = h2;
+                }
+                if (hit < 0) {
+                    auto [h3, e3] = tryCands(substr, QStringLiteral("片段"));
+                    if (h3 < 0 && !e3.isEmpty()) return MenuOperateErr(e3);
+                    hit = h3;
+                }
+                bool numOk = false;
+                const int ni = pe.title.toInt(&numOk);
+                if (hit < 0 && numOk && ni >= 0 && ni < p->m_items.size()) hit = ni;
+                if (hit < 0)
+                    return MenuOperateErr(QStringLiteral("第 %1 级找不到标题「%2」").arg(level + 1).arg(pe.title));
+            }
+
+            if (level == path.size() - 1) {
+                targetPanel = p;
+                row = hit;
+                break;
+            }
+            const MenuItem& it = p->m_items.at(hit);
+            if (it.sep || it.header)
+                return MenuOperateErr(QStringLiteral("路径第 %1 级是分隔线或标题行，不能展开子菜单").arg(level + 1));
+            if (it.disabled)
+                return MenuOperateErr(QStringLiteral("路径第 %1 级「%2」已禁用，不能展开子菜单").arg(level + 1).arg(it.title));
+            if (it.children.isEmpty())
+                return MenuOperateErr(QStringLiteral("路径第 %1 级「%2」不是子菜单").arg(level + 1).arg(it.title));
+            if (!(p->m_openSub == hit && p->m_child && p->m_child->isVisible())) {
+                p->m_hover = hit;
+                p->OpenSub(hit);
+            }
+            if (!p->m_child || !p->m_child->isVisible())
+                return MenuOperateErr(QStringLiteral("路径第 %1 级「%2」的子菜单打开失败").arg(level + 1).arg(it.title));
+            p = p->m_child.data();
+        }
+        if (!targetPanel || row < 0 || row >= targetPanel->m_items.size())
+            return MenuOperateErr(QStringLiteral("内部错误：菜单目标行定位失败"));
+        const MenuItem it = targetPanel->m_items.at(row);   /* 拷一份：关菜单会走 deleteLater/回调 */
+        if (op == QStringLiteral("hover")) {
+            if (it.sep || it.header)
+                return MenuOperateErr(QStringLiteral("第 %1 行是分隔线或标题行，不能悬停").arg(row));
+            targetPanel->m_hover = row;
+            targetPanel->m_mouseRow = row;
+            targetPanel->m_kbSel = -1;
+            if (!it.disabled && !it.children.isEmpty()) targetPanel->OpenSub(row);
+            else if (targetPanel->m_child) targetPanel->CloseSub();
+            targetPanel->update();
+            QJsonObject r;
+            r.insert(QStringLiteral("ok"), true);
+            r.insert(QStringLiteral("悬停"), row);
+            r.insert(QStringLiteral("标题"), it.title);
+            r.insert(QStringLiteral("菜单"), ActiveProbeJson());
+            return r;
+        }
+        if (it.sep || it.header)
+            return MenuOperateErr(QStringLiteral("第 %1 行是分隔线或标题行，不能%2").arg(row).arg(op == QStringLiteral("click") ? QStringLiteral("点击") : QStringLiteral("展开")));
+        if (it.disabled)
+            return MenuOperateErr(QStringLiteral("菜单项「%1」已禁用").arg(it.title));
+        if (op == QStringLiteral("open") || (op == QStringLiteral("click") && !it.children.isEmpty())) {
+            if (it.children.isEmpty())
+                return MenuOperateErr(QStringLiteral("菜单项「%1」不是子菜单").arg(it.title));
+            if (op == QStringLiteral("click") && buttonRaw != QStringLiteral("row") && buttonRaw != QStringLiteral("行") && buttonRaw != QStringLiteral("行体") && !buttonRaw.isEmpty())
+                return MenuOperateErr(QStringLiteral("子菜单项没有行内编辑/删除按钮"));
+            targetPanel->m_hover = row;
+            targetPanel->OpenSub(row);
+            targetPanel->update();
+            QJsonObject r;
+            r.insert(QStringLiteral("ok"), true);
+            r.insert(QStringLiteral("已展开"), true);
+            r.insert(QStringLiteral("标题"), it.title);
+            if (op == QStringLiteral("click"))
+                r.insert(QStringLiteral("说明"), QStringLiteral("目标是子菜单，已展开；请带完整子项路径继续点击"));
+            r.insert(QStringLiteral("菜单"), ActiveProbeJson());
+            return r;
+        }
+        /* op == click：行体 / 行内编辑 / 行内删除（删除首击进确认态，再击真删） */
+        int kind = 0;   /* 0=行体 1=编辑 2=删除 */
+        if (buttonRaw.isEmpty() || buttonRaw == QStringLiteral("row") || buttonRaw == QStringLiteral("行") ||
+            buttonRaw == QStringLiteral("行体")) {
+            kind = 0;
+        } else if (buttonRaw == QStringLiteral("edit") || buttonRaw == QStringLiteral("编辑")) {
+            kind = 1;
+        } else if (buttonRaw == QStringLiteral("delete") || buttonRaw == QStringLiteral("del") ||
+                   buttonRaw == QStringLiteral("删除")) {
+            kind = 2;
+        } else {
+            return MenuOperateErr(QStringLiteral("不认识的按钮「%1」（可用: row / edit / delete）").arg(buttonRaw));
+        }
+        QString btnName = QStringLiteral("row");
+        int cmd = it.id;
+        if (kind == 1) {
+            if (!it.editBtn)
+                return MenuOperateErr(QStringLiteral("菜单项「%1」没有行内编辑按钮").arg(it.title));
+            btnName = QStringLiteral("edit");
+            cmd = it.editId;
+        } else if (kind == 2) {
+            if (!it.delBtn)
+                return MenuOperateErr(QStringLiteral("菜单项「%1」没有行内删除按钮").arg(it.title));
+            if (targetPanel->m_delConfirmRow != row) {
+                targetPanel->m_delConfirmRow = row;
+                targetPanel->update();
+                QJsonObject r;
+                r.insert(QStringLiteral("ok"), true);
+                r.insert(QStringLiteral("确认中"), true);
+                r.insert(QStringLiteral("标题"), it.title);
+                r.insert(QStringLiteral("说明"), QStringLiteral("删除保护：再对同一行执行一次 button=delete 才会真正删除"));
+                r.insert(QStringLiteral("菜单"), ActiveProbeJson());
+                return r;
+            }
+            btnName = QStringLiteral("delete");
+            cmd = it.delId;
+        }
+        const auto cb = root->onActivate;   /* std::function 拷贝：close 后 root 可能已投递 deleteLater */
+        QPointer<XjsMenu> guard(root);
+        if (guard) guard->close();
+        if (cb) cb(cmd);
+        QJsonObject r;
+        r.insert(QStringLiteral("ok"), true);
+        r.insert(QStringLiteral("已点击"), true);
+        r.insert(QStringLiteral("标题"), it.title);
+        r.insert(QStringLiteral("按钮"), btnName);
+        r.insert(QStringLiteral("命令"), cmd);
+        return r;
+    }
+
+    /* ---------- Qt QMenu 原生弹层（「原生右键菜单」回退菜单、插件自己的 QMenu） ---------- */
+    if (QMenu* root = ActiveQMenu()) {
+        QPointer<QMenu> guard(root);
+        QMenu* cur = root;
+        QAction* act = nullptr;
+        QMenu* targetMenu = nullptr;
+        for (int level = 0; level < path.size(); ++level) {
+            const MenuPathElem& pe = path.at(level);
+            QString rerr;
+            QAction* a = nullptr;
+            const int hit = ResolveQMenuRow(cur, pe, &a, &rerr);
+            if (hit < 0 || !a)
+                return MenuOperateErr(QStringLiteral("第 %1 级：%2").arg(level + 1).arg(rerr.isEmpty() ? QStringLiteral("找不到菜单项") : rerr));
+            if (level == path.size() - 1) {
+                act = a;
+                targetMenu = cur;
+                break;
+            }
+            if (a->isSeparator())
+                return MenuOperateErr(QStringLiteral("第 %1 级是分隔线，不能展开子菜单").arg(level + 1));
+            if (!a->isEnabled())
+                return MenuOperateErr(QStringLiteral("路径第 %1 级「%2」已禁用，不能展开子菜单").arg(level + 1).arg(QMenuActionTitle(a)));
+            if (!a->menu())
+                return MenuOperateErr(QStringLiteral("路径第 %1 级「%2」不是子菜单").arg(level + 1).arg(QMenuActionTitle(a)));
+            cur = a->menu();
+        }
+        if (!act || !targetMenu || !guard)
+            return MenuOperateErr(QStringLiteral("内部错误：Qt 菜单目标项定位失败"));
+        const QString title = QMenuActionTitle(act);
+        if (act->isSeparator())
+            return MenuOperateErr(QStringLiteral("该行是分隔线，不能操作"));
+        if (!act->isEnabled())
+            return MenuOperateErr(QStringLiteral("菜单项「%1」已禁用").arg(title));
+        auto openSub = [&]() -> bool {
+            if (!act->menu()) return false;
+            if (!targetMenu->isVisible()) return false;
+            targetMenu->setActiveAction(act);
+            QMenu* sub = act->menu();
+            if (!sub->isVisible()) {
+                const QRect ar = targetMenu->actionGeometry(act);
+                const QPoint pos = targetMenu->mapToGlobal(QPoint(targetMenu->width(), ar.top()));
+                sub->popup(pos);
+            }
+            return true;
+        };
+        if (op == QStringLiteral("hover")) {
+            if (targetMenu->isVisible()) targetMenu->setActiveAction(act);
+            QJsonObject r;
+            r.insert(QStringLiteral("ok"), true);
+            r.insert(QStringLiteral("标题"), title);
+            r.insert(QStringLiteral("菜单"), ActiveProbeJson());
+            return r;
+        }
+        if (op == QStringLiteral("open") || (op == QStringLiteral("click") && act->menu())) {
+            if (!act->menu())
+                return MenuOperateErr(QStringLiteral("菜单项「%1」不是子菜单").arg(title));
+            if (!openSub())
+                return MenuOperateErr(QStringLiteral("子菜单「%1」当前未展开，无法操作；Qt 菜单可直接用完整叶子路径点击").arg(title));
+            QJsonObject r;
+            r.insert(QStringLiteral("ok"), true);
+            r.insert(QStringLiteral("已展开"), true);
+            r.insert(QStringLiteral("标题"), title);
+            r.insert(QStringLiteral("菜单"), ActiveProbeJson());
+            return r;
+        }
+        if (!buttonRaw.isEmpty() && buttonRaw != QStringLiteral("row") && buttonRaw != QStringLiteral("行") &&
+            buttonRaw != QStringLiteral("行体"))
+            return MenuOperateErr(QStringLiteral("Qt 菜单没有行内编辑/删除按钮"));
+        if (act->menu()) {
+            /* 叶子点击落到这里时 act->menu() 不可能是真，上面分支已处理；保持防御不再处理 */
+            return MenuOperateErr(QStringLiteral("菜单项「%1」是子菜单，请指定子项路径").arg(title));
+        }
+        bool isInt = false;
+        const int cmd = act->data().toInt(&isInt);
+        guard->close();
+        act->trigger();
+        QJsonObject r;
+        r.insert(QStringLiteral("ok"), true);
+        r.insert(QStringLiteral("已点击"), true);
+        r.insert(QStringLiteral("标题"), title);
+        r.insert(QStringLiteral("按钮"), QStringLiteral("row"));
+        if (isInt && cmd != 0) r.insert(QStringLiteral("命令"), cmd);
+        return r;
+    }
+    return MenuOperateErr(QStringLiteral("当前没有打开的菜单"));
 }
 
 void XjsMenu::EnableFilter(bool on) {

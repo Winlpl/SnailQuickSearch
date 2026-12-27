@@ -945,6 +945,10 @@ void XjsMarketWindow::RebuildConfigRows() {
             if (r.key.isEmpty()) r.key = o.value(QStringLiteral("标识")).toString().trimmed();
         }
         r.name = o.value(QStringLiteral("名称")).toString(r.key);
+        r.btnText = o.value(QStringLiteral("按钮文字")).toString().trimmed();
+        r.confirmTitle = o.value(QStringLiteral("确认标题")).toString().trimmed();
+        r.confirmText = o.value(QStringLiteral("确认文字")).toString().trimmed();
+        r.confirmDetail = o.value(QStringLiteral("确认说明")).toString().trimmed();
         r.desc = o.value(QStringLiteral("说明")).toString();
         r.linkText = o.value(QStringLiteral("链接文字")).toString();
         r.linkUrl = o.value(QStringLiteral("链接地址")).toString();
@@ -1139,13 +1143,33 @@ void XjsMarketWindow::ActivateCfgRow(int idx, bool browse, bool link) {
     }
     if (r.kind == QStringLiteral("按钮")) {
         if (!g_pluginSource) return;
+        if (!r.confirmText.isEmpty() || !r.confirmDetail.isEmpty()) {
+            QMessageBox box(this);
+            box.setWindowTitle(r.confirmTitle.isEmpty() ? QStringLiteral("请确认") : r.confirmTitle);
+            box.setIcon(QMessageBox::Warning);
+            box.setText(r.confirmText.isEmpty() ? QStringLiteral("确定执行“%1”？").arg(r.name) : r.confirmText);
+            if (!r.confirmDetail.isEmpty()) box.setInformativeText(r.confirmDetail);
+            QAbstractButton* okBtn = box.addButton(
+                r.btnText.isEmpty() ? QStringLiteral("确定") : r.btnText, QMessageBox::DestructiveRole);
+            QAbstractButton* cancelBtn = box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+            box.setDefaultButton(qobject_cast<QPushButton*>(cancelBtn));
+            box.exec();
+            if (box.clickedButton() != okBtn) return;
+        }
         QString err;
         if (!g_pluginSource->ConfigCommand(m_detailId, r.key, &err)) {
             Notice(QStringLiteral("执行失败：%1").arg(err.isEmpty() ? QStringLiteral("未知错误") : err),
                    true);
             return;
         }
-        Notice(QStringLiteral("已执行：%1").arg(r.name), false);
+        Notice(QStringLiteral("已执行：%1")
+                   .arg(r.btnText.isEmpty() ? r.name : r.btnText), false);
+        /* 动态配置行可能随命令结果变化（如删除/恢复脚本）：整段重取并重排配置区 */
+        m_cfgFor.clear();
+        const int keepScroll = m_scroll;
+        LayoutDetail();
+        m_scroll = qBound(0, keepScroll, MaxScroll());
+        update();
         return;
     }
     if (r.kind == QStringLiteral("开关")) {
@@ -1302,7 +1326,8 @@ void XjsMarketWindow::DrawConfigField(QPainter& p, const CfgRow& row) {
         p.setPen(QPen(c.accent, 1));
         p.setBrush(c.accent.lighter(118));
         p.drawRoundedRect(row.ctl, 6, 6);
-        DrawElided(p, row.ctl.adjusted(8, 0, -8, 0), row.name, FontOf(base, 12),
+        DrawElided(p, row.ctl.adjusted(8, 0, -8, 0),
+                   row.btnText.isEmpty() ? row.name : row.btnText, FontOf(base, 12),
                    c.onAccent, Qt::AlignCenter);
         return;
     }
@@ -1898,8 +1923,8 @@ QJsonObject XjsMarketWindow::UiLayout() {
     if (!m_notice.isEmpty())
         controls.append(baseCtl(QStringLiteral("关闭提示"), QStringLiteral("点击"), m_noticeCloseRect));
     o.insert(QStringLiteral("控件"), controls);
-    if (auto* menu = XjsMenu::Active(); menu && menu->isVisible())
-        o.insert(QStringLiteral("菜单"), menu->ProbeJson());
+    if (const QJsonObject menu = XjsMenu::ActiveProbeJson(); !menu.isEmpty())
+        o.insert(QStringLiteral("菜单"), menu);
     return o;
 }
 

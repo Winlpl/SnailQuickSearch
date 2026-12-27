@@ -67,6 +67,7 @@
 #include "xjs_settings_window.h"
 #include "xjs_shell.h"
 #include "xjs_plugin_host.h"
+#include "xjs_virtual_mouse.h"
 #include "xjs_market_service.h"
 #include "xjs_plugin_category_icon_source.h"
 #include "xjs_plugin_market_source.h"
@@ -1663,8 +1664,11 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    /* 虚拟鼠标单例必须在 UI 线程构造：避免首次调用来自 GIF 录制线程时 QTimer 落错线程。 */
+    xjs::VirtualMouse::Instance();
     const int rc = app.exec();
     xjs::PluginHost::Instance().Shutdown();
+    xjs::VirtualMouse::Instance().Shutdown();
     /* 共享数据库的插件窗/子窗必须先销毁结果对象，再关 App 引擎；
        QApplication 析构晚于这里的 engine.Close，不能靠它回收窗口。 */
     xjs::HostWindowRegistry::Instance().CloseSecondary(&w);

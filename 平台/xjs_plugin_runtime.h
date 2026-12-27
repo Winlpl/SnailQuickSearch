@@ -208,6 +208,7 @@ const QueryBinding* WindowQueries(int* count);
 const QueryBinding* SearchQueries(int* count);
 const QueryBinding* StorageQueries(int* count);
 const QueryBinding* PaintQueries(int* count);
+const QueryBinding* DataQueries(int* count);
 
 } // namespace pluginapi
 

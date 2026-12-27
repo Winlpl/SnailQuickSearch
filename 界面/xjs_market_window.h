@@ -122,6 +122,10 @@ private:
         QString kind;
         QString key;
         QString name;
+        QString btnText;    /* 仅按钮行：按钮上的文字（"按钮文字"，缺省 = name） */
+        QString confirmTitle;   /* 仅按钮行：可选二次确认（"确认标题"/"确认文字"/"确认说明"） */
+        QString confirmText;
+        QString confirmDetail;
         QString desc;
         QString value;
         QString linkText;   /* 说明内链：清单 "链接文字"/"链接地址"（地址白名单见 RebuildConfigRows） */

@@ -33,6 +33,7 @@
 #include "xjs_skin.h"
 #include "xjs_tags.h"
 #include "xjs_tray_service.h"
+#include "xjs_virtual_mouse.h"
 #include "xjs_window_token_registry.h"
 #include "xunjieso.h"
 
@@ -101,8 +102,9 @@ QByteArray JsonBytes(const QJsonArray& a) {
 
 QByteArray GrabPng(QWidget* w, int* wOut, int* hOut) {
     if (!w) return {};
-    const QPixmap pm = w->grab();
+    QPixmap pm = w->grab();
     if (pm.isNull()) return {};
+    VirtualMouse::Instance().PaintOntoPixmap(&pm, w);
     if (wOut) *wOut = pm.width();
     if (hOut) *hOut = pm.height();
     QByteArray bytes;
@@ -207,6 +209,9 @@ QJsonObject QtPluginWindowPort::StateJson(XjsWindowToken token) {
     o.insert(QStringLiteral("最大化"), h->IsZoomed());
     const QRect r = h->frameGeometry();
     o.insert(QStringLiteral("窗口矩形"), QJsonArray{r.left(), r.top(), r.right(), r.bottom()});
+    const QPoint clientGlobal = h->mapToGlobal(QPoint(0, 0));
+    o.insert(QStringLiteral("客户区屏幕"), QJsonArray{clientGlobal.x(), clientGlobal.y()});
+    o.insert(QStringLiteral("缩放比例"), h->devicePixelRatioF());
     return o;
 }
 
@@ -446,6 +451,16 @@ QJsonObject QtPluginWindowPort::LayoutJson(XjsWindowToken token) {
     o.insert(QStringLiteral("搜索框"), r(L.searchBox));
     o.insert(QStringLiteral("侧栏"), r(L.side));
     o.insert(QStringLiteral("预览"), r(L.preview));
+    /* 预览面板内容区 (标题栏下方 body；list.paint scope=PREVIEW 的画布同此矩形)。
+       预览未打开时为全 0；插件用宽高是否 >0 判断预览是否可用。 */
+    QRectF pvBody;
+    if (h->Window().PreviewVisible() && L.preview.width() > 0 && L.preview.height() > dims::kPreviewHeadH) {
+        pvBody = QRectF(L.preview.left() + dims::kPreviewResizerW,
+                        L.preview.top() + dims::kPreviewHeadH,
+                        qMax<qreal>(0, L.preview.width() - dims::kPreviewResizerW),
+                        qMax<qreal>(0, L.preview.height() - dims::kPreviewHeadH));
+    }
+    o.insert(QStringLiteral("预览内容"), r(pvBody));
     o.insert(QStringLiteral("状态栏"), r(L.statusbar));
     QJsonArray statusItems;
     for (const StatusSlot& slot : StatusbarPluginSlots(L)) {
@@ -524,8 +539,8 @@ QJsonObject QtPluginWindowPort::LayoutJson(XjsWindowToken token) {
         chips.append(e);
     }
     o.insert(QStringLiteral("胶囊"), chips);
-    if (auto* menu = XjsMenu::Active(); menu && menu->isVisible())
-        o.insert(QStringLiteral("菜单"), menu->ProbeJson());
+    if (const QJsonObject menu = XjsMenu::ActiveProbeJson(); !menu.isEmpty())
+        o.insert(QStringLiteral("菜单"), menu);
     return o;
 }
 
@@ -603,6 +618,24 @@ int QtPluginWindowPort::Select(XjsWindowToken token, const XjsSelectReq& req, QJ
     return XJS_PLUGIN_OK;
 }
 
+int QtPluginWindowPort::FileMenu(XjsWindowToken token, const XjsFileMenuReq& req, QJsonObject* out) {
+    XjsHostWindow* w = Host(token);
+    if (!w) return XJS_PLUGIN_ERR_NOTFOUND;
+    if (req.structSize < sizeof(XjsFileMenuReq) || req.fileId < 0) return XJS_PLUGIN_ERR_ARG;
+    int row = -1;
+    QString err;
+    if (!w->PluginShowFileMenu(req.fileId, req.x, req.y, &row, &err))
+        return err == QStringLiteral("文件不在当前结果中") ? XJS_PLUGIN_ERR_NOTFOUND
+                                                           : XJS_PLUGIN_ERR_ARG;
+    if (!out) return XJS_PLUGIN_OK;
+    QJsonObject o;
+    o.insert(QStringLiteral("文件ID"), req.fileId);
+    o.insert(QStringLiteral("行号"), row);
+    o.insert(QStringLiteral("选中数"), w->Window().SelCount());
+    *out = o;
+    return XJS_PLUGIN_OK;
+}
+
 QJsonObject QtPluginWindowPort::SnippetJson(XjsWindowToken token, int fileId) {
     XjsHostWindow* w = Host(token);
     if (!w || fileId < 0) return {};
@@ -641,8 +674,11 @@ QJsonObject QtPluginWindowPort::SkinJson(XjsWindowToken mainToken) {
     o.insert(QStringLiteral("zoom"), main ? main->Cfg().uiZoom / 10.0 : 1.0);
     o.insert(QStringLiteral("font"), App::Get().fontFamily);
     auto col = [](const QColor& c) {
-        return c.isValid() ? c.name(QColor::HexRgb) : QStringLiteral("#000000");
+        if (!c.isValid()) return QStringLiteral("#000000");
+        /* 不透明色维持 #RRGGBB 兼容旧插件; 带 alpha 的语义底 (accent-soft 等) 按 #AARRGGBB 输出 */
+        return c.alpha() < 255 ? c.name(QColor::HexArgb) : c.name(QColor::HexRgb);
     };
+    /* 旧七色仍最先输出: 部分插件只有 512 字节缓冲按名字扫描, 不能因新增字段被挤掉 */
     o.insert(QStringLiteral("bg1"), col(s.bg1));
     o.insert(QStringLiteral("bg2"), col(s.bg2));
     o.insert(QStringLiteral("panel"), col(s.panel));
@@ -650,6 +686,27 @@ QJsonObject QtPluginWindowPort::SkinJson(XjsWindowToken mainToken) {
     o.insert(QStringLiteral("dim"), col(s.textDim));
     o.insert(QStringLiteral("accent"), col(s.accent));
     o.insert(QStringLiteral("line"), col(s.border));
+    /* 完整色板: 供所有插件取皮肤具体色值 (与 list.paint 语义色槽同名同源) */
+    o.insert(QStringLiteral("panel2"), col(s.panel2));
+    o.insert(QStringLiteral("border"), col(s.border));
+    o.insert(QStringLiteral("borderStrong"), col(s.borderStrong));
+    o.insert(QStringLiteral("textDim"), col(s.textDim));
+    o.insert(QStringLiteral("textFaint"), col(s.textFaint));
+    o.insert(QStringLiteral("snippet"), col(s.snippet));
+    o.insert(QStringLiteral("accent2"), col(s.accent2));
+    o.insert(QStringLiteral("accentSoft"), col(s.accentSoft));
+    o.insert(QStringLiteral("ok"), col(s.ok));
+    o.insert(QStringLiteral("okSoft"), col(s.okSoft));
+    o.insert(QStringLiteral("err"), col(s.err));
+    o.insert(QStringLiteral("errSoft"), col(s.errSoft));
+    o.insert(QStringLiteral("warn"), col(s.warn));
+    o.insert(QStringLiteral("rowHover"), col(s.rowHover));
+    o.insert(QStringLiteral("hl"), col(s.hl));
+    o.insert(QStringLiteral("hlBg"), col(s.hlBg));
+    o.insert(QStringLiteral("timeBadge"), col(s.timeBadge));
+    o.insert(QStringLiteral("menuBg"), col(s.menuBg));
+    o.insert(QStringLiteral("driveTrack"), col(s.driveTrack));
+    o.insert(QStringLiteral("zebra"), col(s.zebraBg));
     return o;
 }
 

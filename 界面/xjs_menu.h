@@ -146,8 +146,20 @@ public:
     /* MCP 界面探针：当前唯一活动弹层（关闭即置空，不把菜单指针外借给调用方长期保存）。 */
     static XjsMenu* Active();
     QWidget* Owner() const;   /* 只读归属：设置窗隐藏时只关自己的弹层 */
-    /* 根/子面板行、勾选/禁用/悬停、滚动与屏幕矩形；只读快照，不改变菜单状态。 */
+    /* 根/子面板行、勾选/禁用/悬停、滚动与屏幕矩形；只读快照，不改变菜单状态。
+       每行还带 可点/命令(非 0 时)/子菜单项(全部层级语义，不需先展开)/行内按钮(✎/✕)。 */
     QJsonObject ProbeJson() const;
+    /* MCP/自动化：当前活动菜单的结构化快照 — 自绘菜单优先（任意所属窗口，含设置窗/商城窗/托盘），
+       其次 Qt QMenu 原生弹层（如「原生右键菜单」回退菜单、插件自己的 QMenu）。无活动菜单 = {}。 */
+    static QJsonObject ActiveProbeJson();
+    /* MCP/自动化：操作当前活动菜单（自绘或 Qt QMenu）。req = {
+         "op": "get" | "click" | "open" | "hover" | "close",
+         "path": [0, "子项标题", ...],   // 根→子菜单的行下标（m_items/actions 下标，含分隔/标题行）
+         "button": "row" | "edit" | "delete"   // 仅 click：行体 / 自定义模式行尾 ✎ / ✕（✕ 首击只进确认态）
+       }
+       返回 {"ok":bool, "说明"?:…, "菜单"?:{…}}。自绘菜单操作走真实激活语义（先关菜单再回调 onActivate），
+       不移动系统鼠标、不抢前台；Qt QMenu 叶子直接 trigger 对应 QAction。 */
+    static QJsonObject ActiveOperate(const QJsonObject& req);
 
     ~XjsMenu() override;
 

@@ -27,6 +27,7 @@ public:
     QJsonObject LayoutJson(XjsWindowToken token) override;
     QJsonObject SelectionJson(XjsWindowToken token, int maxIds) override;
     int Select(XjsWindowToken token, const XjsSelectReq& req, QJsonObject* out) override;
+    int FileMenu(XjsWindowToken token, const XjsFileMenuReq& req, QJsonObject* out) override;
     QJsonObject SnippetJson(XjsWindowToken token, int fileId) override;
     int UiProbe(XjsWindowToken token, const QJsonObject& req, QString* err) override;
     QJsonObject SkinJson(XjsWindowToken mainToken) override;

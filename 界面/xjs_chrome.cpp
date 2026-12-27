@@ -191,9 +191,9 @@ Layout ComputeLayout(qreal w, qreal h, const LayoutInput& in) {
         /* 上限从"扣掉侧栏后的列表可用宽"导出；传整窗宽会把侧栏重复算一遍，窄窗把列表挤到 0 */
         const qreal pvW = qMin<qreal>(in.previewWidth, PreviewWidthMaxDip(w - listLeft));
         L.preview = QRectF(w - pvW - kPreviewResizerW, contentTop, pvW + kPreviewResizerW, h - sbH - contentTop);
-        /* 参照 xjs_chrome.cpp:61：列表右缘 = 预览左缘 - 分隔条宽，分隔条前留独立槽；
-           只收到 preview.left 会让列表比参照宽出 3px（L40）。 */
-        listRight = L.preview.left() - kPreviewResizerW;
+        /* 列表右缘贴到预览分隔条左缘（与左侧栏贴列表左缘对称），不再额外留 3px 空槽；
+           3px 分隔条由预览面板绘制并承担分隔条/拖拽热区。 */
+        listRight = L.preview.left();
     } else {
         L.preview = QRectF(w, contentTop, 0, h - sbH - contentTop);
     }

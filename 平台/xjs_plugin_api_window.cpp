@@ -7,6 +7,9 @@
 #include "xjs_plugin_runtime.h"
 #include "xjs_plugin_window.h"
 #include "xjs_plugin_window_port.h"
+#include "xjs_menu.h"
+#include "xjs_virtual_mouse.h"
+#include "../插件/公共/xjs_result_tree.h"
 #include "../核心/xjs_path.h"
 
 #include <QByteArray>
@@ -82,6 +85,154 @@ xjs_result* ApiWindowResult(XjsPluginCtx*, XjsWindowToken window) {
     return static_cast<xjs_result*>(Port()->ResultHandle(window));
 }
 
+/* result.dirTree: 当前结果集的目录层级树全量聚合。实现与公共头 插件/公共/xjs_result_tree.h
+   共用同一份算法; 不碰窗口/UI, 工作线程可直接调 (不套 UI 线程闸)。 */
+struct DirTreeProgressCtx {
+    const XjsDirTreeReq* req = nullptr;
+};
+
+int DirTreeProgressBridge(void* user, long long done, long long total) {
+    const auto* ctx = static_cast<const DirTreeProgressCtx*>(user);
+    if (!ctx || !ctx->req || !ctx->req->progress) return 0;
+    return ctx->req->progress(ctx->req->progressUser, done, total);
+}
+
+QJsonObject DirTreeNodeJson(const xjs_plugin::ResultDirTreeNode& n) {
+    QJsonObject o;
+    if (n.isFile) {
+        o.insert(QStringLiteral("kind"), QStringLiteral("file"));
+        o.insert(QStringLiteral("id"), static_cast<qint64>(n.fileId));
+        o.insert(QStringLiteral("name"), QString::fromUtf8(n.name.data(), int(n.name.size())));
+        o.insert(QStringLiteral("size"), static_cast<qint64>(n.size));
+        o.insert(QStringLiteral("mtime"), static_cast<qint64>(n.mtime));
+        return o;
+    }
+    o.insert(QStringLiteral("kind"), QStringLiteral("dir"));
+    o.insert(QStringLiteral("name"), QString::fromUtf8(n.name.data(), int(n.name.size())));
+    o.insert(QStringLiteral("folder"), QString::fromUtf8(n.folder.data(), int(n.folder.size())));
+    o.insert(QStringLiteral("size"), static_cast<qint64>(n.size));
+    o.insert(QStringLiteral("count"), static_cast<qint64>(n.count));
+    o.insert(QStringLiteral("restSize"), static_cast<qint64>(n.restSize));
+    o.insert(QStringLiteral("restCount"), static_cast<qint64>(n.restCount));
+    QJsonArray kids;
+    for (const auto& child : n.children) kids.append(DirTreeNodeJson(child));
+    o.insert(QStringLiteral("children"), kids);
+    return o;
+}
+
+int ApiResultDirTree(XjsPluginCtx*, const XjsDirTreeReq* req, char* buf, int cap) {
+    if (!req || req->structSize < offsetof(XjsDirTreeReq, flags) + sizeof(int))
+        return XJS_PLUGIN_ERR_ARG;
+    if (!req->result) return XJS_PLUGIN_ERR_ARG;
+    xjs_engine* eng = req->engine ? req->engine : xjs_GetDefaultEngine();
+    if (!eng || !xjs_result_IsEffective(req->result)) return XJS_PLUGIN_ERR_STATE;
+
+    xjs_plugin::ResultDirTreeOptions opts;
+    opts.maxNodes = req->maxNodes;
+    opts.maxChildren = req->maxChildren;
+    opts.maxDepth = req->maxDepth;
+    opts.fullFileLimit = req->fullFileLimit == 0 ? 400
+                         : (req->fullFileLimit < 0 ? 0 : req->fullFileLimit);
+    opts.total = req->total;
+
+    DirTreeProgressCtx progressCtx{req};
+    xjs_plugin::ResultDirTreeProgress progressFn = nullptr;
+    /* 先确认 structSize 覆盖到 progress/progressUser 再读这两个字段，避免旧版小结构越界读。 */
+    if (req->structSize >= offsetof(XjsDirTreeReq, progressUser) + sizeof(void*) &&
+        req->progress) {
+        progressFn = &DirTreeProgressBridge;
+    }
+    xjs_plugin::ResultDirTree tree;
+    int status = 0;
+    if (!xjs_plugin::BuildResultDirTree(eng, req->result, opts, &tree,
+                                        progressFn, progressFn ? &progressCtx : nullptr,
+                                        &status)) {
+        if (status == xjs_plugin::XJS_DIR_TREE_CANCELED) return XJS_PLUGIN_ERR_STATE;
+        if (status == xjs_plugin::XJS_DIR_TREE_NO_ENGINE) return XJS_PLUGIN_ERR_STATE;
+        if (status == xjs_plugin::XJS_DIR_TREE_INVALID) return XJS_PLUGIN_ERR_ARG;
+        return XJS_PLUGIN_ERR_FAIL;
+    }
+    QJsonObject out;
+    out.insert(QStringLiteral("total"), static_cast<qint64>(tree.total));
+    out.insert(QStringLiteral("files"), static_cast<qint64>(tree.files));
+    out.insert(QStringLiteral("sum"), static_cast<qint64>(tree.sum));
+    out.insert(QStringLiteral("dirs"), static_cast<qint64>(tree.dirs));
+    out.insert(QStringLiteral("tree"), DirTreeNodeJson(tree.root));
+    return BufOut(buf, cap, JsonBytes(out));
+}
+
+/* result.dirChildren: 把目录树里折叠的 "其余" 展开为真实直属子项列表。
+   与 result.dirTree 共用公共头同一份数据源; 任意线程可调 (不套 UI 线程闸)。 */
+struct DirChildrenProgressCtx {
+    const XjsDirChildrenReq* req = nullptr;
+};
+
+int DirChildrenProgressBridge(void* user, long long done, long long total) {
+    const auto* ctx = static_cast<const DirChildrenProgressCtx*>(user);
+    if (!ctx || !ctx->req || !ctx->req->progress) return 0;
+    return ctx->req->progress(ctx->req->progressUser, done, total);
+}
+
+int ApiResultDirChildren(XjsPluginCtx*, const XjsDirChildrenReq* req, char* buf, int cap) {
+    if (!req || req->structSize < offsetof(XjsDirChildrenReq, flags) + sizeof(int))
+        return XJS_PLUGIN_ERR_ARG;
+    if (!req->result) return XJS_PLUGIN_ERR_ARG;
+    xjs_engine* eng = req->engine ? req->engine : xjs_GetDefaultEngine();
+    if (!eng || !xjs_result_IsEffective(req->result)) return XJS_PLUGIN_ERR_STATE;
+
+    xjs_plugin::ResultDirChildrenOptions opts;
+    if (req->structSize >= offsetof(XjsDirChildrenReq, folder) + sizeof(const char*) && req->folder)
+        opts.folder = req->folder;
+    opts.offset = req->offset;
+    opts.limit = req->limit;
+    opts.total = req->total;
+
+    DirChildrenProgressCtx progressCtx{req};
+    xjs_plugin::ResultDirTreeProgress progressFn = nullptr;
+    if (req->structSize >= offsetof(XjsDirChildrenReq, progressUser) + sizeof(void*) &&
+        req->progress) {
+        progressFn = &DirChildrenProgressBridge;
+    }
+    xjs_plugin::ResultDirChildren children;
+    int status = 0;
+    if (!xjs_plugin::BuildResultDirChildren(eng, req->result, opts, &children,
+                                            progressFn, progressFn ? &progressCtx : nullptr,
+                                            &status)) {
+        if (status == xjs_plugin::XJS_DIR_TREE_CANCELED) return XJS_PLUGIN_ERR_STATE;
+        if (status == xjs_plugin::XJS_DIR_TREE_NO_ENGINE) return XJS_PLUGIN_ERR_STATE;
+        if (status == xjs_plugin::XJS_DIR_TREE_INVALID) return XJS_PLUGIN_ERR_ARG;
+        return XJS_PLUGIN_ERR_FAIL;
+    }
+    QJsonArray items;
+    for (const auto& c : children.items) {
+        QJsonObject o;
+        if (c.isFile) {
+            o.insert(QStringLiteral("kind"), QStringLiteral("file"));
+            o.insert(QStringLiteral("id"), static_cast<qint64>(c.fileId));
+            o.insert(QStringLiteral("name"), QString::fromUtf8(c.name.data(), int(c.name.size())));
+            o.insert(QStringLiteral("size"), static_cast<qint64>(c.size));
+            o.insert(QStringLiteral("mtime"), static_cast<qint64>(c.mtime));
+        } else {
+            o.insert(QStringLiteral("kind"), QStringLiteral("dir"));
+            o.insert(QStringLiteral("name"), QString::fromUtf8(c.name.data(), int(c.name.size())));
+            o.insert(QStringLiteral("folder"), QString::fromUtf8(c.folder.data(), int(c.folder.size())));
+            o.insert(QStringLiteral("size"), static_cast<qint64>(c.size));
+            o.insert(QStringLiteral("count"), static_cast<qint64>(c.count));
+        }
+        items.append(o);
+    }
+    QJsonObject out;
+    out.insert(QStringLiteral("total"), static_cast<qint64>(children.total));
+    out.insert(QStringLiteral("files"), static_cast<qint64>(children.files));
+    out.insert(QStringLiteral("sum"), static_cast<qint64>(children.sum));
+    out.insert(QStringLiteral("count"), static_cast<qint64>(children.count));
+    out.insert(QStringLiteral("dirs"), static_cast<qint64>(children.dirs));
+    out.insert(QStringLiteral("offset"), children.offset);
+    out.insert(QStringLiteral("hasMore"), children.hasMore);
+    out.insert(QStringLiteral("items"), items);
+    return BufOut(buf, cap, JsonBytes(out));
+}
+
 unsigned long ApiDragPaths(XjsPluginCtx*, const wchar_t* const** paths, unsigned long* count) {
     static std::vector<std::wstring> keep;
     static std::vector<const wchar_t*> ro;
@@ -115,6 +266,16 @@ int ApiWindowSelect(XjsPluginCtx*, XjsWindowToken window, const XjsSelectReq* re
         return XJS_PLUGIN_ERR_ARG;
     QJsonObject out;
     const int rc = Port()->Select(window, *req, &out);
+    if (rc != XJS_PLUGIN_OK) return rc;
+    return BufOut(buf, cap, JsonBytes(out));
+}
+int ApiWindowFileMenu(XjsPluginCtx*, XjsWindowToken window, const XjsFileMenuReq* req,
+                      char* buf, int cap) {
+    if (!IsUiThread()) return kUiThreadError;
+    if (!Port() || !Port()->HasWindow(window)) return XJS_PLUGIN_ERR_NOTFOUND;
+    if (!req || req->structSize < sizeof(XjsFileMenuReq)) return XJS_PLUGIN_ERR_ARG;
+    QJsonObject out;
+    const int rc = Port()->FileMenu(window, *req, &out);
     if (rc != XJS_PLUGIN_OK) return rc;
     return BufOut(buf, cap, JsonBytes(out));
 }
@@ -185,6 +346,84 @@ int ApiWindowInput(XjsPluginCtx*, XjsWindowToken window, const char* reqJsonUtf8
     o.insert(QStringLiteral("op"), doc.object().value(QStringLiteral("op")).toString());
     return BufOut(buf, cap, JsonBytes(o));
 }
+
+/* ui.menu: 全局活动菜单探针/操作。只做协议解析与转发，菜单语义在 XjsMenu::ActiveOperate。 */
+int ApiUiMenu(XjsPluginCtx*, const char* reqJsonUtf8, char* buf, int cap) {
+    if (!IsUiThread()) return kUiThreadError;
+    QJsonParseError pe{};
+    const QJsonDocument doc = QJsonDocument::fromJson(QByteArray(reqJsonUtf8 ? reqJsonUtf8 : ""), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        BufOut(buf, cap, QStringLiteral("ui.menu 参数必须是 JSON 对象"));
+        return XJS_PLUGIN_ERR_ARG;
+    }
+    const QJsonObject out = XjsMenu::ActiveOperate(doc.object());
+    return BufOut(buf, cap, JsonBytes(out));
+}
+
+/* ui.virtualMouse: 宿主通用虚拟鼠标覆盖窗。坐标缺省全局屏幕逻辑像素；
+   space=client|window 时先按目标搜索窗的客户区屏幕原点 / 物理窗口坐标换算成全局逻辑像素，
+   state/snapshot 任意线程可读（快照互斥），其余动作只有 UI 线程可做。 */
+int ApiUiVirtualMouse(XjsPluginCtx* ctx, const char* reqJsonUtf8, char* buf, int cap) {
+    QJsonParseError pe{};
+    const QJsonDocument doc = QJsonDocument::fromJson(QByteArray(reqJsonUtf8 ? reqJsonUtf8 : ""), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        BufOut(buf, cap, QStringLiteral("ui.virtualMouse 参数必须是 JSON 对象"));
+        return XJS_PLUGIN_ERR_ARG;
+    }
+    QJsonObject req = doc.object();
+    QString op = req.value(QStringLiteral("op")).toString().trimmed().toLower();
+    if (op.isEmpty()) op = req.value(QStringLiteral("操作")).toString().trimmed().toLower();
+    const bool readOnly = (op == QLatin1String("state") || op == QLatin1String("snapshot") ||
+                           op == QLatin1String("get") || op == QLatin1String("query") ||
+                           op == QStringLiteral("状态") || op == QStringLiteral("查询") ||
+                           op == QStringLiteral("查") || op == QStringLiteral("快照"));
+    if (!readOnly && !IsUiThread()) return kUiThreadError;
+
+    QString space = req.value(QStringLiteral("space")).toString().trimmed().toLower();
+    if (space == QStringLiteral("屏幕")) space = QStringLiteral("screen");
+    else if (space == QStringLiteral("客户区")) space = QStringLiteral("client");
+    else if (space == QStringLiteral("窗口")) space = QStringLiteral("window");
+    if (!space.isEmpty() && space != QLatin1String("screen") &&
+        space != QLatin1String("client") && space != QLatin1String("window")) {
+        BufOut(buf, cap, QStringLiteral("ui.virtualMouse 的 space 只支持 screen/client/window"));
+        return XJS_PLUGIN_ERR_ARG;
+    }
+    if (!readOnly && IsUiThread() && (space == QLatin1String("client") || space == QLatin1String("window"))) {
+        if (!Port()) return XJS_PLUGIN_ERR_STATE;
+        const XjsWindowToken tok = static_cast<XjsWindowToken>(
+            qint64(req.value(QStringLiteral("window")).toDouble(0.0)));
+        if (!Port()->HasWindow(tok)) {
+            BufOut(buf, cap, QStringLiteral("虚拟鼠标坐标换算：窗口令牌不存在或窗口已关闭"));
+            return XJS_PLUGIN_ERR_NOTFOUND;
+        }
+        const QJsonObject st = Port()->StateJson(tok);
+        const QJsonArray cg = st.value(QStringLiteral("客户区屏幕")).toArray();
+        if (cg.size() < 2) return XJS_PLUGIN_ERR_STATE;
+        const double ox = cg.at(0).toDouble();
+        const double oy = cg.at(1).toDouble();
+        double dpr = st.value(QStringLiteral("缩放比例")).toDouble(1.0);
+        if (dpr < 0.05) dpr = 1.0;
+        const bool windowSpace = (space == QLatin1String("window"));
+        auto convert = [&](const char* key, double origin) {
+            const QString k = QLatin1String(key);
+            const QJsonValue v = req.value(k);
+            if (!v.isDouble()) return;
+            const double n = v.toDouble();
+            req.insert(k, (windowSpace ? n / dpr : n) + origin);
+        };
+        convert("x", ox);
+        convert("from_x", ox);
+        convert("y", oy);
+        convert("from_y", oy);
+        req.insert(QStringLiteral("space"), QStringLiteral("screen"));
+    }
+
+    QString ownerId;
+    if (const QSharedPointer<PluginEntry> pin = EntryOfCtx(ctx)) ownerId = pin->id;
+    const QJsonObject out = VirtualMouse::Instance().HandleApi(req, ownerId, IsUiThread());
+    return BufOut(buf, cap, JsonBytes(out));
+}
+
 /* 插件窗口控制: 宿主只认 token/找插件 id/转发 JSON；抓帧、送事件、关窗由目标插件
    自己的 XjsPlugin_OnPluginMessage 执行。宿主不再 grab/sendEvent 目标 QWidget。 */
 PluginEntry* PluginEntryById(const QString& id)
@@ -406,9 +645,12 @@ const pluginapi::QueryBinding kWindowQueries[] = {
     {XJS_API_WINDOW_MOVE, reinterpret_cast<void*>(&ApiWindowMove)},
     {XJS_API_WINDOW_SELECTION, reinterpret_cast<void*>(&ApiWindowSelection)},
     {XJS_API_WINDOW_RESULT, reinterpret_cast<void*>(&ApiWindowResult)},
+    {XJS_API_RESULT_DIR_TREE, reinterpret_cast<void*>(&ApiResultDirTree)},
+    {XJS_API_RESULT_DIR_CHILDREN, reinterpret_cast<void*>(&ApiResultDirChildren)},
     {XJS_API_DRAG_PATHS, reinterpret_cast<void*>(&ApiDragPaths)},
     {XJS_API_WINDOW_CAPTURE, reinterpret_cast<void*>(&ApiWindowCapture)},
     {XJS_API_WINDOW_SELECT, reinterpret_cast<void*>(&ApiWindowSelect)},
+    {XJS_API_WINDOW_FILE_MENU, reinterpret_cast<void*>(&ApiWindowFileMenu)},
     {XJS_API_CLIPBOARD_FILES, reinterpret_cast<void*>(&ApiClipboardFiles)},
     {XJS_API_SETTINGS_WINDOW, reinterpret_cast<void*>(&ApiSettingsWindow)},
     {XJS_API_SETTINGS_CAPTURE, reinterpret_cast<void*>(&ApiSettingsCapture)},
@@ -417,6 +659,8 @@ const pluginapi::QueryBinding kWindowQueries[] = {
     {XJS_API_MARKET_CAPTURE, reinterpret_cast<void*>(&ApiMarketCapture)},
     {XJS_API_WINDOW_LAYOUT, reinterpret_cast<void*>(&ApiWindowLayout)},
     {XJS_API_WINDOW_INPUT, reinterpret_cast<void*>(&ApiWindowInput)},
+    {XJS_API_UI_MENU, reinterpret_cast<void*>(&ApiUiMenu)},
+    {XJS_API_UI_VIRTUAL_MOUSE, reinterpret_cast<void*>(&ApiUiVirtualMouse)},
     {XJS_API_PLUGIN_WINDOWS, reinterpret_cast<void*>(&ApiPluginWindows)},
     {XJS_API_PLUGIN_CAPTURE, reinterpret_cast<void*>(&ApiPluginWindowCapture)},
     {XJS_API_PLUGIN_INPUT, reinterpret_cast<void*>(&ApiPluginWindowInput)},

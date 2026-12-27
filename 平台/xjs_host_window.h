@@ -277,6 +277,10 @@ public:
     bool PluginSelectIds(const QVector<int>& fileIds, const QString& op, int row, int rowTo,
                          int step, int jump, int flags, QVector<int>* hitOut,
                          int* missOut = nullptr);
+    /* 自绘整页里的文件右键菜单：x/y 是画布局部坐标（与 on_event ev.x/ev.y 同口径）。
+       与原生列表右键一致：未选中先单选目标，再弹 ShowContextMenu；rowOut 回列表当前行号。 */
+    bool PluginShowFileMenu(int fileId, float x, float y, int* rowOut = nullptr,
+                            QString* err = nullptr);
     QString PluginProfileSlotText() const; /* 档案槽号（只读展示） */
     QStringList PluginLastDragPaths() const;
     unsigned long PluginLastDragEndTick() const;
@@ -434,6 +438,8 @@ private:
     /* 文件同步逐条变化（引擎 XJS_EVENT_SYNC_AFTER 广播，UI 线程）：新建/修改/重命名
        在结果对象里没有事件，只置脏标记；由 m_syncPoll 按「范围查询可重跑」消费。 */
     void OnSyncAfter(const QString& json);
+    /* 窗口侧只接受已过滤好的新建/修改/重命名路径（UI 线程合并排空后广播）。 */
+    void OnSyncPath(const QString& path);
     /* 盘变化（18 到达 / 17 移除，UI 线程）：引擎只报盘符，删索引/扫单盘按设置页策略。 */
     void OnDriveChange(int kind, const QString& drive);
     void SyncPollTick();                     /* 150ms：数量比对 + 脏标记消费（参照 XjsSyncWatchTick） */
@@ -481,6 +487,9 @@ private:
     void DragOutTagText(const QString& text);
     /* 行内重命名触发收口（启动成功挂 500ms 光标闪烁表；驱动器/组行自拒由窗口类判） */
     bool StartRenameFor(int idx);
+    /* 整块自绘页（list.paint BLOCK）没有原生行几何：改用宿主的窗内输入卡，
+       键盘/IME/光标/错误提示仍走同一套模态卡，提交仍走 XjsSearchWindow::RenameApply */
+    bool StartRenameAskFor(int idx);
     /* 框选（现有版 XjsMarquee* 同构）：矩形随点更新 + 选区按 y-span 下发 + 边缘自动滚动 */
     void ListMarqueeTrackTo(const QPointF& pt);
     void ApplyMarqueeSelection(double y0c, double y1c, double rx1, double rx2);
@@ -553,6 +562,9 @@ private:
     QPointF ChartBlockPoint(const QPointF& cp, const QRectF& listRect) const;
     /* 清掉指针进入/按下跟踪; sendLeave=true 时补发 LEAVE (退出图表视图/离开列表区) */
     void ResetListPointerState(bool sendLeave);
+    /* 预览内容区被插件接管 (list.paint PREVIEW scope) 时的画布矩形 (窗口 DIP); 未接管返回空矩形 */
+    QRectF PreviewPluginCanvasRect() const;
+    void ResetPreviewPointerState(bool sendLeave);
     /* 宿主浮层统一层级: 插件面板 < @候选 < 模态 < Toast; list.paint 控件 Sync 后调一次,
        保证控件永远垫在宿主浮层下面 (不把弹层改成独立组件)。 */
     void RaiseHostOverlays();
@@ -576,6 +588,9 @@ private:
     int m_listPressButton = 0;
     bool m_listPressRowMode = false;
     int m_listPressRow = -1;
+    bool m_previewPointerIn = false; /* 预览画布 (插件 PREVIEW scope) 指针是否在内 */
+    bool m_previewPressed = false;
+    int m_previewPressButton = 0;
     std::unique_ptr<XjsListInputOverlay> m_listInputs;
     bool ActivateIndexedMenuCommand(int id);   /* 收藏/自定义模式/插件模式等动态下标命令；命中=true */
     bool ActivateContextMenuCommand(int id);   /* 选中项打开/定位/复制/删除/重命名；命中=true */
@@ -637,6 +652,8 @@ private:
     bool AliasAskPress(const QPointF& pt, bool shift);
     bool AliasAskRelease(const QPointF& pt);
     void AliasAskCommit();
+    void CommitRenameAsk();   /* 重命名输入卡（purpose=2）确认：校验/落盘失败把提示写回卡内红字 */
+    void AliasClearError();   /* 重命名卡用户继续编辑时清掉上一次红字并按空说明重排 */
     bool AliasKey(QKeyEvent* ev);
     void AliasInputText(const QString& t);
     void AliasSetPreedit(const QString& t);

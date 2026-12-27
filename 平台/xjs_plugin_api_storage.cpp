@@ -83,7 +83,7 @@ int ApiPluginsList(XjsPluginCtx*, char* buf, int cap) {
         o.insert(QStringLiteral("简介"), p->desc);
         o.insert(QStringLiteral("类型"), p->type);
         o.insert(QStringLiteral("启用"), p->enabled);
-        o.insert(QStringLiteral("已加载"), p->loaded);
+        o.insert(QStringLiteral("已加载"), p->loaded.load());
         o.insert(QStringLiteral("错误"), p->error);
         a.append(o);
     }
@@ -98,7 +98,7 @@ int ApiPluginsState(XjsPluginCtx*, const char* idUtf8, char* buf, int cap) {
         if (p->id == id) {
             o.insert(QStringLiteral("存在"), true);
             o.insert(QStringLiteral("启用"), p->enabled);
-            o.insert(QStringLiteral("已加载"), p->loaded);
+            o.insert(QStringLiteral("已加载"), p->loaded.load());
             o.insert(QStringLiteral("名称"), p->name);
             o.insert(QStringLiteral("版本"), p->version);
             o.insert(QStringLiteral("作者"), p->author);
@@ -211,7 +211,7 @@ int ApiPluginsConfig(XjsPluginCtx*, const char* idUtf8, char* buf, int cap) {
         QJsonObject o;
         o.insert(QStringLiteral("标识"), p->id);
         o.insert(QStringLiteral("名称"), p->name);
-        o.insert(QStringLiteral("配置"), p->ConfigCopy());
+        o.insert(QStringLiteral("配置"), PluginHost::Instance().ConfigValues(id));
         return BufOut(buf, cap, JsonBytes(o));
     }
     return XJS_PLUGIN_ERR_NOTFOUND;
@@ -261,19 +261,46 @@ bool PluginHost::SetConfigValues(const QString& id, const QJsonObject& values, Q
         return false;
     }
     QJsonObject cur = target->ConfigCopy();
+    QJsonObject staticDelta;
+    QJsonObject dynIn;
     for (auto it = values.begin(); it != values.end(); ++it) {
-        if (!cur.contains(it.key())) {
-            if (err) *err = QStringLiteral("未知配置键: %1").arg(it.key());
+        if (cur.contains(it.key())) {
+            const QJsonValue nv = NormalizeConfigValue(it.value());
+            cur.insert(it.key(), nv);
+            staticDelta.insert(it.key(), nv);
+        } else {
+            dynIn.insert(it.key(), it.value());
+        }
+    }
+    /* 非静态键转交插件动态配置 (XjsPlugin_DynamicConfig)；先整批校验/写入，再落静态配置。 */
+    if (!dynIn.isEmpty()) {
+        if (!target->enabled || !target->loaded || !target->fnDynamicConfig) {
+            if (err) *err = QStringLiteral("未知配置键: %1").arg(dynIn.begin().key());
             return false;
         }
-        cur.insert(it.key(), NormalizeConfigValue(it.value()));
+        for (auto it = dynIn.begin(); it != dynIn.end(); ++it) {
+            QJsonObject req;
+            req.insert(QStringLiteral("动作"), QStringLiteral("设值"));
+            req.insert(QStringLiteral("键"), it.key());
+            req.insert(QStringLiteral("值"), NormalizeConfigValue(it.value()).toString());
+            bool ok = false;
+            const QJsonObject resp = PluginHost::Instance().DynamicConfig(id, req, &ok);
+            if (!ok || !resp.value(QStringLiteral("成功")).toBool(false)) {
+                QString why = resp.value(QStringLiteral("错误")).toString();
+                if (why.isEmpty()) why = QStringLiteral("未知配置键: %1").arg(it.key());
+                if (err) *err = why;
+                return false;
+            }
+        }
     }
-    target->SetConfig(cur);
-    WriteJsonObject(XjsPathJoin(target->dataDir, QStringLiteral("配置.json")), cur);
-    if (target->fnOnConfigChanged && target->loaded) {
-        QJsonArray keys;
-        for (auto it = values.begin(); it != values.end(); ++it) keys.append(it.key());
-        target->fnOnConfigChanged(target->ctx, JsonBytes(keys).constData());
+    if (!staticDelta.isEmpty()) {
+        target->SetConfig(cur);
+        WriteJsonObject(XjsPathJoin(target->dataDir, QStringLiteral("配置.json")), cur);
+        if (target->fnOnConfigChanged && target->loaded) {
+            QJsonArray keys;
+            for (auto it = staticDelta.begin(); it != staticDelta.end(); ++it) keys.append(it.key());
+            target->fnOnConfigChanged(target->ctx, JsonBytes(keys).constData());
+        }
     }
     return true;
 }

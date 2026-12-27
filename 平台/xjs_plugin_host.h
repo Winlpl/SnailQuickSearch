@@ -83,6 +83,8 @@ public:
     QJsonObject ConfigValues(const QString& id) const;
     bool SetConfigValues(const QString& id, const QJsonObject& values, QString* err = nullptr);
     QJsonArray ConfigSchema(const QString& id) const;
+    /* 可选导出 XjsPlugin_DynamicConfig 的宿主入口；插件未加载/未导出时返回空对象。 */
+    QJsonObject DynamicConfig(const QString& id, const QJsonObject& request, bool* ok = nullptr) const;
     /* 详情页按钮项：以主搜索窗为 owner 调插件 OnCommand（命令标识 = 清单「标识」）。 */
     bool ConfigCommand(const QString& id, const QString& key, QString* err = nullptr);
 
@@ -90,6 +92,10 @@ public:
     void NotifySkinChanged(XjsWindowToken window = 0);
     /* SDK 事件统一派发入口：订阅掩码命中才回调；window=0 表示进程级事件 */
     void DispatchEvent(int eventType, XjsWindowToken window, void* result);
+    /* 定向派发：只回调 subscriberIds 里列出的插件（仍须启用/已加载/订阅掩码命中）。
+       DataChangeHub 用它在 SYNC 时只通知当前仍有有效数据订阅的插件。 */
+    void DispatchEventToSubscribers(const QStringList& subscriberIds, int eventType,
+                                    XjsWindowToken window, void* result);
 
     /* 插件面板/侧栏等后续批次消费的清单能力查询 */
     bool HasCapability(const QString& id, const QString& cap) const;

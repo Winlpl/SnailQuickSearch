@@ -2384,7 +2384,6 @@ void XjsHostWindow::RefreshAfterSync() {
     } else {
         update();
     }
-    PluginHost::Instance().DispatchEvent(XJS_PLUGIN_EVT_SYNC, 0, nullptr);
 }
 
 /* 文件同步逐条变化（引擎同步线程排队 → UI 线程广播）：新建/修改/重命名在结果对象里
@@ -2398,7 +2397,11 @@ void XjsHostWindow::OnSyncAfter(const QString& json) {
     if (kind != 1 && kind != 3 && kind != 4) return;   /* 新建/修改/重命名 */
     QString p = o.value(QStringLiteral("路径")).toString();
     if (p.isEmpty()) p = o.value(QStringLiteral("旧路径")).toString();
-    m_syncState.MarkDirty(p);
+    OnSyncPath(p);
+}
+
+void XjsHostWindow::OnSyncPath(const QString& path) {
+    m_syncState.MarkDirty(path);
 }
 
 /* 盘变化（17/18，UI 线程）：引擎只报盘符，是否删索引/建索引按设置页策略走。
@@ -3510,12 +3513,13 @@ void XjsHostWindow::keyPressEvent(QKeyEvent* ev) {
         ev->accept();
         return;
     }
-    /* 整块图表视图：列表不参与键盘导航/打开/重命名/勾选（搜索框与全局键照常）；
-       自绘页可滚动时方向键/翻页/Home/End 滚动页面。 */
+    /* 整块图表视图：列表不参与键盘导航/打开/勾选（搜索框与全局键照常）；
+       自绘页可滚动时方向键/翻页/Home/End 滚动页面。F2 不吞：落到下面通用重命名分支，
+       由 StartRenameFor → StartRenameAskFor 弹宿主的窗内重命名输入卡。 */
     if (ChartListActive() && !m_win.SearchFocused()
         && (key == Qt::Key_Up || key == Qt::Key_Down || key == Qt::Key_Home || key == Qt::Key_End
             || key == Qt::Key_PageUp || key == Qt::Key_PageDown || key == Qt::Key_Return
-            || key == Qt::Key_Enter || key == Qt::Key_Space || key == Qt::Key_F2
+            || key == Qt::Key_Enter || key == Qt::Key_Space
             || key == Qt::Key_Menu || (key == Qt::Key_F10 && (mod & Qt::ShiftModifier)))) {
         if (m_win.ChartScrollable()) {
             const qreal page = m_win.CurrentLayout().list.height() * 0.9;
@@ -4464,6 +4468,7 @@ void XjsHostWindow::NavGo(int dir) {
 /* ==================== 行内重命名触发收口 ==================== */
 
 bool XjsHostWindow::StartRenameFor(int idx) {
+    if (ChartListActive()) return StartRenameAskFor(idx);
     if (m_renBlinkTimerId) { killTimer(m_renBlinkTimerId); m_renBlinkTimerId = 0; }
     if (!m_win.RenameStart(idx)) return false;
     FocusSearch(false);   /* 键盘/光标归编辑框（参照 XjsRenameStart 内 XjsSearchFocus(false)） */
@@ -4472,6 +4477,39 @@ bool XjsHostWindow::StartRenameFor(int idx) {
        与参照 WM_SETCURSOR 同义，不等下一次 mouseMove。 */
     ApplyHoverCursorAt(ContentPos(mapFromGlobal(QCursor::pos())));
     m_renBlinkTimerId = startTimer(500);   /* 光标闪烁（参照 XjsCaretBlink 绑定主窗口径） */
+    update();
+    return true;
+}
+
+bool XjsHostWindow::StartRenameAskFor(int idx) {
+    if (ModalOverlayActive()) return false;
+    if (idx < 0 || idx >= m_win.RowCount()) return false;
+    const int fileId = m_win.IdAt(idx);
+    if (fileId < 0) return false;
+    const RowInfo rd = m_win.Eng().Row(fileId);
+    if (!rd.valid || rd.path.isEmpty() || rd.name.isEmpty() || rd.isDrive) return false;
+    FocusSearch(false);
+    m_win.SetCaretActive(false);
+    SyncCaretBlink();
+    if (m_alias.BlinkTimer()) killTimer(m_alias.BlinkTimer());
+    m_alias.Open(2, Tr(QStringLiteral("右键菜单.重命名")), QString(), {fileId}, rd.name,
+                 XjsBlurBackdrop(CaptureModalBackdrop()), m_win.WidthDip(), m_win.HeightDip());
+    /* 与行内重命名一致：默认全选；文件把选区收到最后一个扩展名点之前（保留扩展名），
+       目录/无扩展名保持全选。 */
+    m_alias.Edit().selStart = 0;
+    m_alias.Edit().selEnd = rd.name.size();
+    m_alias.Edit().caret = rd.name.size();
+    if (!rd.isDir) {
+        const int dot = rd.name.lastIndexOf(QLatin1Char('.'));
+        if (dot > 0) {
+            m_alias.Edit().selEnd = dot;
+            m_alias.Edit().caret = dot;
+        }
+    }
+    AliasEnsureCaretVisible();
+    m_alias.SetBlinkTimer(startTimer(500));
+    if (QInputMethod* im = QGuiApplication::inputMethod()) im->update(Qt::ImQueryAll);
+    ApplyHoverCursorAt(ContentPos(mapFromGlobal(QCursor::pos())));
     update();
     return true;
 }
@@ -5340,6 +5378,7 @@ void XjsHostWindow::CancelDeadGestures() {
     /* 标题栏按下态 / 搜索框按下待定 / 插件面板按下 / 胶囊按下：都会在下一次松开时误结账 */
     if (m_pressed != HitKind::None) { m_pressed = HitKind::None; changed = true; }
     if (m_win.SetPressedHit(HitKind::None)) changed = true;
+    if (m_previewPressed) { m_previewPressed = false; m_previewPressButton = 0; }
     m_searchDragPending = false;
     m_pluginPanelPressed = false;
     if (m_tagPress.Tag() >= 0) { m_tagPress.Clear(); changed = true; }
@@ -5800,6 +5839,26 @@ void XjsHostWindow::mousePressEvent(QMouseEvent* ev) {
         setCursor(Qt::SizeHorCursor);
     } else if (hit == HitKind::PreviewArea) {
         const QPointF pp = ContentPos(ev->position());
+        /* 预览内容区被插件接管 (list.paint PREVIEW scope)：画布内所有指针事件归插件；
+           标题栏仍由宿主处理，面板分隔条由 PreviewResizer 分支处理。 */
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        if (!pvCanvas.isEmpty() && pvCanvas.contains(pp) &&
+            (ev->button() == Qt::LeftButton || ev->button() == Qt::RightButton)) {
+            const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT : XJS_LIST_BUTTON_LEFT;
+            const QPointF local = pp - pvCanvas.topLeft();
+            if (!m_previewPointerIn) {
+                m_previewPointerIn = true;
+                SendListInput(XJS_LIST_INPUT_ENTER, XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, 0, 0,
+                              ev->modifiers());
+            }
+            SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_DOWN : XJS_LIST_INPUT_DOWN,
+                          XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, btn, 0, ev->modifiers());
+            m_previewPressed = true;
+            m_previewPressButton = btn;
+            m_pressed = HitKind::None;
+            ev->accept();
+            return;
+        }
         const int pvTrackDir = m_win.PreviewScrollbarTrackDir(pp);
         if (ev->button() == Qt::LeftButton && m_win.PreviewScrollbarPress(pp)) {
             if (pvTrackDir) {
@@ -6006,6 +6065,30 @@ void XjsHostWindow::mouseMoveEvent(QMouseEvent* ev) {
         }
         if (m_pluginPanelPressed)
             PluginHost::Instance().PanelEvent(PluginToken(), XJS_PANEL_MOUSE_MOVE, -1, -1);
+        /* 插件接管的预览内容区：指针进入/移动/离开按 PREVIEW scope 转发；
+           画布内不再走宿主原生悬停（标题栏与分隔条在画布外，宿主照常处理）。 */
+        const QPointF mp = ContentPos(ev->position());
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        const bool inCanvas = !pvCanvas.isEmpty() && pvCanvas.contains(mp);
+        if (inCanvas) {
+            const QPointF local = mp - pvCanvas.topLeft();
+            if (!m_previewPointerIn) {
+                m_previewPointerIn = true;
+                m_win.UpdateHover(QPointF(-10000.0, -10000.0));
+                setCursor(Qt::ArrowCursor);
+                SendListInput(XJS_LIST_INPUT_ENTER, XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, 0, 0,
+                              ev->modifiers());
+                update();
+            }
+            SendListInput(XJS_LIST_INPUT_MOVE, XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, 0, 0,
+                          ev->modifiers());
+            ev->accept();
+            return;
+        }
+        if (m_previewPointerIn) {
+            m_previewPointerIn = false;
+            SendListInput(XJS_LIST_INPUT_LEAVE, XJS_PAINT_SCOPE_PREVIEW, -1, -1, QPointF());
+        }
     }
     if (m_splitter.Sidebar()) {
         /* 侧栏宽 = 指针 x（客户区左缘起算），上下限由 SetSidebarWidth 统一钳制 */
@@ -6416,6 +6499,30 @@ void XjsHostWindow::mouseReleaseEvent(QMouseEvent* ev) {
         setCursor(Qt::ArrowCursor);
         ev->accept();
         return;
+    }
+    /* 预览插件画布：松开配对按下；仍在画布内才补 CLICK / RIGHT_CLICK */
+    if (m_previewPressed) {
+        const int btn = ev->button() == Qt::RightButton ? XJS_LIST_BUTTON_RIGHT
+                      : ev->button() == Qt::LeftButton ? XJS_LIST_BUTTON_LEFT : -1;
+        if (btn >= 0 && btn == m_previewPressButton) {
+            const QPointF cp = ContentPos(ev->position());
+            const QRectF pvCanvas = PreviewPluginCanvasRect();
+            const bool inside = !pvCanvas.isEmpty() && pvCanvas.contains(cp);
+            const QPointF local = inside ? cp - pvCanvas.topLeft() : QPointF();
+            SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_UP : XJS_LIST_INPUT_UP,
+                          XJS_PAINT_SCOPE_PREVIEW, -1, -1, inside ? local : QPointF(), btn, 0,
+                          ev->modifiers());
+            if (inside) {
+                SendListInput(btn == XJS_LIST_BUTTON_RIGHT ? XJS_LIST_INPUT_RIGHT_CLICK : XJS_LIST_INPUT_CLICK,
+                              XJS_PAINT_SCOPE_PREVIEW, -1, -1, local, btn, 0, ev->modifiers());
+            } else {
+                m_previewPointerIn = false;
+            }
+            m_previewPressed = false;
+            m_previewPressButton = 0;
+            ev->accept();
+            return;
+        }
     }
     /* 路径面包屑松开配对：先取走清零（不跨笔残留），同一目标才触发 */
     if (m_pathBarPressed != -99) {
@@ -6861,6 +6968,17 @@ void XjsHostWindow::mouseDoubleClickEvent(QMouseEvent* ev) {
         ev->accept();
         return;
     }
+    /* 预览插件画布：双击转给插件 PREVIEW scope */
+    if (ev->button() == Qt::LeftButton) {
+        const QPointF cp = ContentPos(ev->position());
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        if (!pvCanvas.isEmpty() && pvCanvas.contains(cp)) {
+            SendListInput(XJS_LIST_INPUT_DBLCLICK, XJS_PAINT_SCOPE_PREVIEW, -1, -1,
+                          cp - pvCanvas.topLeft(), XJS_LIST_BUTTON_LEFT, 0, ev->modifiers());
+            ev->accept();
+            return;
+        }
+    }
     {
         const QPointF cp = ContentPos(ev->position());
         const QRectF lr = m_win.CurrentLayout().list;
@@ -7002,6 +7120,17 @@ void XjsHostWindow::wheelEvent(QWheelEvent* ev) {
         update();
         ev->accept();
         return;
+    }
+    /* 预览插件画布：滚轮事件交给插件（画布内不滚动宿主页面/不缩放列表） */
+    {
+        const QPointF cp = ContentPos(ev->position());
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        if (!pvCanvas.isEmpty() && pvCanvas.contains(cp)) {
+            SendListInput(XJS_LIST_INPUT_WHEEL, XJS_PAINT_SCOPE_PREVIEW, -1, -1,
+                          cp - pvCanvas.topLeft(), 0, ev->angleDelta().y(), ev->modifiers());
+            ev->accept();
+            return;
+        }
     }
     /* 整块图表视图：脚本声明了内容高且超出视口 → 滚轮滚动自绘页 (并通知插件 scroll 事件);
        不可滚动时照旧把 WHEEL 转给插件 (脚本自己处理)。行滚动/视图缩放都不作用到隐藏的行列。 */
@@ -7486,6 +7615,7 @@ void XjsHostWindow::ClearHostHover() {
     m_win.SetColumnHover(-1);
     m_win.ClearHover();
     StopPreviewScrollbarTrack();
+    ResetPreviewPointerState(true);
     if (m_modeDlg.Active()) m_modeDlg.ClearSbHover();
     if (m_props.Active()) m_props.ClearHover();
     update();
@@ -8276,11 +8406,18 @@ void XjsHostWindow::AliasDeleteSelection() {
         m_alias.Edit().selStart = m_alias.Edit().selEnd = -1;
         return;
     }
+    AliasClearError();
     TextEditOps::DeleteSelection(m_alias.Edit());
     AliasEnsureCaretVisible();
 }
 
+void XjsHostWindow::AliasClearError() {
+    if (!m_alias.ErrorShowing()) return;
+    m_alias.ClearError(m_win.WidthDip(), m_win.HeightDip());
+}
+
 void XjsHostWindow::AliasInputText(const QString& t) {
+    AliasClearError();
     AliasDeleteSelection();
     TextEditOps::Insert(m_alias.Edit(), t, false);
     m_alias.Edit().preedit.clear();
@@ -8438,6 +8575,7 @@ bool XjsHostWindow::AliasKey(QKeyEvent* ev) {
     if (key == Qt::Key_Home) { AliasCaretTo(0, shift); return true; }
     if (key == Qt::Key_End) { AliasCaretTo(m_alias.Edit().text.size(), shift); return true; }
     if (key == Qt::Key_Backspace) {
+        AliasClearError();
         TextEditOps::DeleteBackward(m_alias.Edit());
         m_alias.Edit().preedit.clear();
         m_alias.Edit().caretOn = true;
@@ -8446,6 +8584,7 @@ bool XjsHostWindow::AliasKey(QKeyEvent* ev) {
         return true;
     }
     if (key == Qt::Key_Delete) {
+        AliasClearError();
         TextEditOps::DeleteForward(m_alias.Edit());
         m_alias.Edit().preedit.clear();
         m_alias.Edit().caretOn = true;
@@ -8460,6 +8599,10 @@ bool XjsHostWindow::AliasKey(QKeyEvent* ev) {
 
 void XjsHostWindow::AliasAskCommit() {
     if (!m_alias.Active()) return;
+    if (m_alias.Purpose() == 2) {
+        CommitRenameAsk();
+        return;
+    }
     if (m_alias.Purpose() == 1) {
         /* 添加到收藏的回执（参照 main.cpp 的 WM_INPUT_DONE + TAGCFG_FAV）：空内容与取消同义；
            同句已在收藏里也要有回声，不然用户以为收上了 */
@@ -8491,6 +8634,21 @@ void XjsHostWindow::AliasAskCommit() {
         m_win.SetStatusText(Tr(alias.isEmpty() ? QStringLiteral("状态栏.已清除别名")
                                                : QStringLiteral("状态栏.已设置别名")));
     }
+    update();
+}
+
+void XjsHostWindow::CommitRenameAsk() {
+    if (!m_alias.Active() || m_alias.Purpose() != 2) return;
+    const int fileId = m_alias.Ids().value(0, -1);
+    QString why;
+    if (fileId >= 0 && m_win.RenameApply(fileId, m_alias.Edit().text, &why)) {
+        CloseAliasAsk();
+        return;
+    }
+    if (why.isEmpty()) why = Fmt(Tr(QStringLiteral("状态栏.重命名失败")), { QStringLiteral("?") });
+    m_alias.SetError(why, m_win.WidthDip(), m_win.HeightDip());
+    m_alias.Edit().caretOn = true;
+    AliasEnsureCaretVisible();
     update();
 }
 
@@ -12314,6 +12472,7 @@ void XjsHostWindow::SendListInput(int kind, int scope, int rowIndex, int rowFile
 }
 
 void XjsHostWindow::ResetListPointerState(bool sendLeave) {
+    ResetPreviewPointerState(sendLeave);
     if (sendLeave) {
         if (m_listPointerInList)
             SendListInput(XJS_LIST_INPUT_LEAVE, XJS_PAINT_SCOPE_BLOCK, -1, -1, QPointF());
@@ -12331,6 +12490,28 @@ void XjsHostWindow::ResetListPointerState(bool sendLeave) {
     m_chartSbDrag = false;
     m_chartSbGrabY = 0;
     m_win.SetChartScrollbarActive(false, false);
+}
+
+/* 插件接管预览内容区时的画布矩形：与 PreviewPanelView::Render 传入 PaintPluginScope 的
+   bounds 完全一致 (面板左侧 3px 热区之外、标题栏下方 body)。 */
+QRectF XjsHostWindow::PreviewPluginCanvasRect() const {
+    if (!m_win.PreviewVisible() || m_win.PluginPanelActive() || !m_win.PluginPreviewPainted())
+        return QRectF();
+    const Layout& L = m_win.CurrentLayout();
+    if (!L.previewVisible) return QRectF();
+    const qreal w = L.preview.width() - dims::kPreviewResizerW;
+    const qreal h = L.preview.height() - dims::kPreviewHeadH;
+    if (w <= 0 || h <= 0) return QRectF();
+    return QRectF(L.preview.left() + dims::kPreviewResizerW,
+                  L.preview.top() + dims::kPreviewHeadH, w, h);
+}
+
+void XjsHostWindow::ResetPreviewPointerState(bool sendLeave) {
+    if (sendLeave && m_previewPointerIn)
+        SendListInput(XJS_LIST_INPUT_LEAVE, XJS_PAINT_SCOPE_PREVIEW, -1, -1, QPointF());
+    m_previewPointerIn = false;
+    m_previewPressed = false;
+    m_previewPressButton = 0;
 }
 
 /* ---- 整块自绘页滚动条 / 滚动动作 (list.paint BLOCK, 脚本声明内容高时) ---- */
@@ -12902,6 +13083,15 @@ void XjsHostWindow::contextMenuEvent(QContextMenuEvent* ev) {
     if (m_lb.Active()) {
         ev->accept();
         return;
+    }
+    /* 预览插件画布：右键事件已转发给插件 (RIGHT_CLICK)，宿主不再落原生文件菜单 */
+    {
+        const QPointF cp = ContentPos(ev->pos());
+        const QRectF pvCanvas = PreviewPluginCanvasRect();
+        if (!pvCanvas.isEmpty() && pvCanvas.contains(cp)) {
+            ev->accept();
+            return;
+        }
     }
     /* 整块图表视图：列表区不弹文件菜单/列菜单 */
     if (ChartListActive() && m_win.CurrentLayout().list.contains(ContentPos(ev->pos()))) {
@@ -13618,6 +13808,28 @@ bool XjsHostWindow::PluginSelectIds(const QVector<int>& fileIds, const QString& 
     NotifySelectionChanged();
     update();
     if (hitOut && primary >= 0) *hitOut << primary;
+    return true;
+}
+
+bool XjsHostWindow::PluginShowFileMenu(int fileId, float x, float y, int* rowOut, QString* err) {
+    if (!ChartListActive()) {
+        if (err) *err = QStringLiteral("当前不在插件自绘整页");
+        return false;
+    }
+    const int row = m_win.RowOfFileId(fileId);
+    if (row < 0) {
+        if (err) *err = QStringLiteral("文件不在当前结果中");
+        return false;
+    }
+    /* 与原生列表右键完全同形：点在未选中的行先单选该行，点已选中项保留现有选中集。 */
+    if (!m_win.IsRowSelected(row)) SelectRow(row, false);
+    /* 事件坐标 = 画布局部 DIP（draw.content 页含 scrollY，减回去得视口本地）。 */
+    QPointF local(x, y);
+    if (!m_win.ChartViewportLocal()) local.setY(local.y() - m_win.ChartScrollY());
+    const Layout& L = m_win.CurrentLayout();
+    const QPointF cp(L.list.left() + local.x(), L.list.top() + local.y());
+    ShowContextMenu(ContentToGlobal(cp), row);
+    if (rowOut) *rowOut = row;
     return true;
 }
 

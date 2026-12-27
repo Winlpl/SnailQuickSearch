@@ -71,6 +71,7 @@ public:
     virtual QJsonObject LayoutJson(XjsWindowToken token) = 0;
     virtual QJsonObject SelectionJson(XjsWindowToken token, int maxIds) = 0;
     virtual int Select(XjsWindowToken token, const XjsSelectReq& req, QJsonObject* out) = 0;
+    virtual int FileMenu(XjsWindowToken token, const XjsFileMenuReq& req, QJsonObject* out) = 0;
     virtual QJsonObject SnippetJson(XjsWindowToken token, int fileId) = 0;
     virtual int UiProbe(XjsWindowToken token, const QJsonObject& req, QString* err) = 0;
     virtual QJsonObject SkinJson(XjsWindowToken mainToken) = 0;

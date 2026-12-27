@@ -25,6 +25,9 @@
 #include <QFontMetricsF>
 #include <QPainter>
 #include <QPolygonF>
+#include <QTextLayout>
+#include <QTextOption>
+#include <QStringList>
 
 #include <cmath>
 #include <string>
@@ -162,6 +165,86 @@ void OpText(void* paint, float x, float y, const char* utf8, int fontSlot,
     c->p->setFont(f);
     c->p->setPen(ColorOf(argb));
     c->p->drawText(QPointF(dx, y + fm.ascent()), text);
+}
+
+/* 带命中高亮的文本：与原生列表 DrawHlText 同口径（大小写不敏感、取最长不重叠、整串一个
+   QTextLayout 一趟成图；命中区间用高亮前景色，不拆段画避免基线错位）。 */
+void OpTextHl(void* paint, float x, float y, const char* utf8, int fontSlot,
+              unsigned int argb, int align, const char* const* marksUtf8, int markCount,
+              unsigned int hlArgb) {
+    PaintCtx* c = Ctx(paint);
+    if (!c || !c->p || !utf8) return;
+    const QString text = QString::fromUtf8(utf8);
+    if (text.isEmpty()) return;
+    QStringList kws;
+    if (marksUtf8 && markCount > 0) {
+        for (int i = 0; i < markCount; ++i) {
+            if (!marksUtf8[i] || !marksUtf8[i][0]) continue;
+            const QString kw = QString::fromUtf8(marksUtf8[i]);
+            if (!kw.isEmpty()) kws.append(kw);
+            if (kws.size() >= 32) break;
+        }
+    }
+    int slot = dims::kFontDim;
+    if (fontSlot == XJS_PAINT_FONT_TINY) slot = dims::kFontTiny;
+    else if (fontSlot == XJS_PAINT_FONT_ROW) slot = dims::kFontRow;
+    const QFont f = App::Get().UiFont(slot, QFont::Normal);
+    const QFontMetricsF fm(f);
+    const qreal w = fm.horizontalAdvance(text);
+    qreal dx = x;
+    if (align == XJS_PAINT_ALIGN_CENTER) dx -= w / 2.0;
+    else if (align == XJS_PAINT_ALIGN_RIGHT) dx -= w;
+    QVector<QPair<int, int>> ranges;
+    if (!kws.isEmpty()) {
+        int i = 0;
+        while (i < text.size()) {
+            int bestLen = 0;
+            for (const QString& kw : kws) {
+                if (kw.isEmpty() || i + kw.size() > text.size()) continue;
+                if (text.mid(i, kw.size()).compare(kw, Qt::CaseInsensitive) == 0)
+                    bestLen = qMax(bestLen, int(kw.size()));
+            }
+            if (bestLen > 0) {
+                ranges.append({i, i + bestLen});
+                i += bestLen;
+            } else {
+                ++i;
+            }
+        }
+    }
+    if (ranges.isEmpty()) {
+        c->p->setFont(f);
+        c->p->setPen(ColorOf(argb));
+        c->p->drawText(QPointF(dx, y + fm.ascent()), text);
+        return;
+    }
+    QVector<QTextLayout::FormatRange> formats;
+    formats.reserve(ranges.size());
+    for (const auto& r : ranges) {
+        QTextLayout::FormatRange fr;
+        fr.start = r.first;
+        fr.length = r.second - r.first;
+        fr.format.setForeground(ColorOf(hlArgb));
+        formats.append(fr);
+    }
+    QTextLayout layout(text, f);
+    QTextOption opt;
+    opt.setWrapMode(QTextOption::NoWrap);
+    layout.setTextOption(opt);
+    layout.beginLayout();
+    QTextLine line = layout.createLine();
+    if (!line.isValid()) {
+        layout.endLayout();
+        c->p->setFont(f);
+        c->p->setPen(ColorOf(argb));
+        c->p->drawText(QPointF(dx, y + fm.ascent()), text);
+        return;
+    }
+    line.setLineWidth(1e9);
+    layout.endLayout();
+    c->p->setFont(f);
+    c->p->setPen(ColorOf(argb));
+    layout.draw(c->p, QPointF(dx, y + fm.ascent() - line.ascent()), formats);
 }
 
 void OpClipPush(void* paint, float x, float y, float w, float h) {
@@ -346,7 +429,7 @@ const XjsPaintOps kOps = {
     &OpSetContentHeight,
     &OpControl,
     &OpSetViewportHeight,
-    &OpIcon
+    &OpIcon, &OpTextHl
 };
 
 /* ---------------- list.paint QueryApi ---------------- */

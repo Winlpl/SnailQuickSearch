@@ -490,6 +490,7 @@ void XjsSearchWindow::SetPreviewVisible(bool on) {
     if (m_preview.Visible() == on) return;
     m_preview.SetVisible(on);
     m_in.previewVisible = on;
+    if (!on) m_pluginPreviewPainted = false;
     RecomputeLayout();
     ClampScroll();
     if (m_previewVisibleHook) m_previewVisibleHook(on);
@@ -1552,10 +1553,14 @@ void XjsSearchWindow::Paint(Canvas& c) {
 
     ChromeRenderBackground(p, m_L, s);
     ClampSidebarScroll();
-    SidebarRender(p, m_L, s, m_sidebar.Groups(), m_sidebar.Scroll(),
-                  m_sidebar.DropArmed(), m_sidebar.DropGroup(), m_sidebar.DropItem(),
-                  m_sidebar.HoverGroup(), m_sidebar.HoverItem(), m_sidebar.HoverHead(),
-                  m_sidebar.HoverClose(), m_sidebar.HoverCta(), m_sidebar.HoverThumb());
+    /* 侧栏也能由 list.paint 插件接管绘制 (scope=4, 画布=侧栏整条): 有插件画了内容就整块跳过内置侧栏,
+       没有插件画 (=0) 保持默认侧栏。 */
+    const bool sidebarPainted = m_L.side.width() > 1 && PaintPluginScope(p, 4, m_L.side) > 0;
+    if (!sidebarPainted)
+        SidebarRender(p, m_L, s, m_sidebar.Groups(), m_sidebar.Scroll(),
+                      m_sidebar.DropArmed(), m_sidebar.DropGroup(), m_sidebar.DropItem(),
+                      m_sidebar.HoverGroup(), m_sidebar.HoverItem(), m_sidebar.HoverHead(),
+                      m_sidebar.HoverClose(), m_sidebar.HoverCta(), m_sidebar.HoverThumb());
     /* 侧栏右缘拖宽：常态是 1px border，悬停/拖动时把最右侧 3px 画成 accent，
        与左侧分隔条同一套“亮线=可拖”提示；线完全落在侧栏内，不会盖住列表。 */
     if (m_L.side.width() > 1 && (m_sidebar.ResizerHover() || m_sidebar.Resizing()))
@@ -2472,6 +2477,44 @@ bool XjsSearchWindow::RenameStart(int idx) {
     return true;
 }
 
+bool XjsSearchWindow::RenameCommitPath(const QString& oldPath, const QString& oldName,
+                                       const QString& newName, QString* why) {
+    QString reason;
+    if (!RenameNameValid(newName, &reason)) {
+        if (why) *why = reason;
+        return false;
+    }
+    const QString newPath = oldPath.left(oldPath.length() - oldName.length()) + newName;
+    /* 同卷改名走平台层：同名/拒绝访问/占用由平台错误码折档（参照 MoveFileW + GetLastError）。
+       纯大小写改名 = 同一路径，Windows MoveFileW 可改大小写，这里不再预判目标存在。 */
+    const RenameResult rr = RenamePathViaPort(oldPath, newPath);
+    if (!rr.ok()) {
+        if (why) *why = RenameErrFrom(rr);
+        return false;
+    }
+    SetStatusText(Fmt(Tr(QStringLiteral("状态栏.已重命名")), { newName }));
+    ClearErrText();
+    ClearRowCache();   /* 行缓存持旧名；改名成功后必须重取，不能等下一次文件同步 */
+    /* 提交成功压栈 {旧路径, 新路径}：平台改名不进 shell 撤销队列，Ctrl+Z 自己回退 */
+    m_rename.PushUndo(oldPath, newPath);
+    return true;
+}
+
+bool XjsSearchWindow::RenameApply(int fileId, const QString& newName, QString* why) {
+    if (why) why->clear();
+    const RowInfo rd = Eng().Row(fileId);
+    if (!rd.valid || rd.path.isEmpty() || rd.name.isEmpty()) {
+        if (why) *why = Fmt(Tr(QStringLiteral("状态栏.重命名失败")), { QStringLiteral("?") });
+        return false;
+    }
+    if (rd.isDrive) {
+        if (why) *why = Tr(QStringLiteral("状态栏.驱动器不可重命名"));
+        return false;
+    }
+    if (newName == rd.name) return true;
+    return RenameCommitPath(rd.path, rd.name, newName, why);
+}
+
 bool XjsSearchWindow::RenameFinish(bool commit) {
     if (!m_rename.Active()) return true;
     const QString oldPath = m_rename.OldPath();
@@ -2479,23 +2522,10 @@ bool XjsSearchWindow::RenameFinish(bool commit) {
     const QString nn = m_renEdit.text;
     if (commit && nn != oldName) {
         QString why;
-        if (!RenameNameValid(nn, &why)) {
+        if (!RenameCommitPath(oldPath, oldName, nn, &why)) {
             SetErrText(why);
-            return false;   /* 校验失败留在编辑态（参照同口径），下次按键清错误 */
+            return false;   /* 校验/改名失败留在编辑态（参照同口径），下次按键清错误 */
         }
-        const QString newPath = oldPath.left(oldPath.length() - oldName.length()) + nn;
-        /* 同卷改名走平台层：同名/拒绝访问/占用由平台错误码折档（参照 MoveFileW + GetLastError）。
-           纯大小写改名 = 同一路径，Windows MoveFileW 可改大小写，这里不再预判目标存在。 */
-        const RenameResult rr = RenamePathViaPort(oldPath, newPath);
-        if (!rr.ok()) {
-            SetErrText(RenameErrFrom(rr));
-            return false;
-        }
-        SetStatusText(Fmt(Tr(QStringLiteral("状态栏.已重命名")), { nn }));
-        ClearErrText();
-        ClearRowCache();   /* 行缓存持旧名；改名成功后必须重取，不能等下一次文件同步 */
-        /* 提交成功压栈 {旧路径, 新路径}：平台改名不进 shell 撤销队列，Ctrl+Z 自己回退 */
-        m_rename.PushUndo(oldPath, newPath);
     }
     m_rename.EndEditing();
     m_renEdit.anchor = -1;

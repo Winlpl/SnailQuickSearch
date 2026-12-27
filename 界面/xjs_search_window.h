@@ -192,6 +192,8 @@ public:
     const QString& RenameText() const { return m_renEdit.text; }
     bool   RenameStart(int idx);            /* 假 = 驱动器/组行/无效行自拒（调用方按需提示） */
     bool   RenameFinish(bool commit);       /* 假 = 校验/改名失败留在编辑态（错误文案已置） */
+    /* 按文件ID执行改名（整块自绘页输入卡复用这套校验/改名/状态栏/撤销栈；失败回 *why） */
+    bool   RenameApply(int fileId, const QString& newName, QString* why = nullptr);
     void   RenameUndo();                    /* Ctrl+Z：栈尾回退，失败不弹栈不跳过 */
     void   RenameCancel() { RenameFinish(false); }
     QRectF RenameRect() const;              /* 编辑框矩形（名称列锚定；滚出视口仍算得出） */
@@ -447,6 +449,15 @@ public:
                                              qreal* contentH, bool* viewportLocal)>;
     void SetListPaintHook(ListPaintHook hook) { m_listPaintHook = std::move(hook); }
     bool HasListPaintHook() const { return bool(m_listPaintHook); }
+    /* 预览面板/侧栏等非列表区域的插件绘制入口 (scope 见 XjsPaintOps::Scope: 3=预览内容区 4=侧栏);
+       画布 = bounds (DIP, 对应区域窗口坐标), 无滚动。返回非 0 = 有插件接管该区域。 */
+    int PaintPluginScope(QPainter& p, int scope, const QRectF& bounds) {
+        if (!m_listPaintHook || bounds.width() <= 0 || bounds.height() <= 0) return 0;
+        return m_listPaintHook(p, scope, -1, -1, bounds, 0, nullptr, nullptr);
+    }
+    /* 上一帧预览内容区是否由插件画出 (list.paint scope=PREVIEW)：决定预览画布是否向插件转发指针事件。 */
+    bool PluginPreviewPainted() const { return m_pluginPreviewPainted; }
+    void SetPluginPreviewPainted(bool on) { m_pluginPreviewPainted = on; }
     /* 整块图表视图开关 (每窗瞬态; 宿主 ☰ 菜单切换; 仅 list.paint 插件可用时开启) */
     void SetChartView(bool on) {
         m_chartView = on;
@@ -775,6 +786,9 @@ AppWindowConfig* m_cfg = nullptr;   /* 宿主注入的每窗显示配置（窗�
     /* 行内重命名会话：活动/目标行/拖选/旧路径旧名/撤销栈；文本编辑状态仍是 m_renEdit */
     RenameState m_rename;
     TextEditState m_renEdit;       /* 文本/选区/光标/组字串/横向滚动（共用状态机） */
+    /* 校验 + 落盘 + 状态栏 + 清行缓存 + 压撤销栈（行内提交与整块自绘页输入卡共用） */
+    bool   RenameCommitPath(const QString& oldPath, const QString& oldName,
+                            const QString& newName, QString* why);
     QString m_renUndoText;         /* 编辑框单级撤销：最近一次文字改动前的文本/光标 */
     int     m_renUndoCaret = 0;
     bool    m_renUndoValid = false;
@@ -796,6 +810,7 @@ AppWindowConfig* m_cfg = nullptr;   /* 宿主注入的每窗显示配置（窗�
     std::function<void(bool)> m_previewVisibleHook;
     std::function<void()> m_previewGeometryHook;
     ListPaintHook m_listPaintHook;   /* 插件列表绘制桥 (宿主注入; UI 层不依赖插件宿主) */
+    bool m_pluginPreviewPainted = false; /* 上一帧 preview scope 是否有插件输出（帧内刷新） */
     bool m_chartView = false;        /* 整块图表视图 (每窗瞬态; 宿主 ☰ 菜单切换) */
     qreal m_chartScrollY = 0;        /* 整块自绘页滚动偏移 (DIP; 只有脚本声明内容高才可滚) */
     qreal m_chartContentH = 0;       /* 整块自绘页内容总高 (DIP; 上一帧插件声明值; 0 = 未声明) */

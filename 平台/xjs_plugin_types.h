@@ -45,7 +45,9 @@ struct PluginEntry {
     QString error;
     int abi = 0;
     bool enabled = false;
-    bool loaded = false;
+    /* loaded 会被插件后台线程在 ApiDataWatch → EntryOfCtx 里读取，必须原子。
+       UI 线程卸载插件时先 loaded=false，使后台迟到的订阅登记被拒绝/回收。 */
+    std::atomic<bool> loaded{false};
     bool retained = false;       /* 禁用后 DLL 仍驻留（带原生子窗的插件，退出时统一 Shutdown） */
     bool panelSeen = false;      /* 本进程曾打开过接管面板：环境/子窗可能仍留有异步回调 */
     bool manifestOk = false;
@@ -72,6 +74,7 @@ struct PluginEntry {
     void (XJS_PLUGIN_CALL *fnOnDisabled)(XjsPluginCtx*) = nullptr;
     void (XJS_PLUGIN_CALL *fnOnHostGone)(XjsPluginCtx*) = nullptr;
     void (XJS_PLUGIN_CALL *fnOnConfigChanged)(XjsPluginCtx*, const char*) = nullptr;
+    int (XJS_PLUGIN_CALL *fnDynamicConfig)(XjsPluginCtx*, const char*, char*, int) = nullptr;
     int (XJS_PLUGIN_CALL *fnOnPluginMessage)(XjsPluginCtx*, const char*, const char*,
                                              char*, int) = nullptr;
     void (XJS_PLUGIN_CALL *fnOnCommand)(XjsPluginCtx*, const char*, XjsWindowToken,

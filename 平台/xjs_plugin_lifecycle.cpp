@@ -5,8 +5,10 @@
  * 所有进程级状态仍归 PluginRuntime；PluginHost 只是 facade。
  */
 #include "xjs_plugin_runtime.h"
+#include "xjs_data_change.h"
 #include "xjs_path.h"
 #include "xjs_plugin_window_port.h"
+#include "xjs_virtual_mouse.h"
 
 #include <QCoreApplication>
 #include <QSet>
@@ -197,17 +199,22 @@ void PluginHost::Shutdown() {
     if (!Runtime().Started()) return;
     for (const auto& e : Runtime().Entries()) {
         if (!e || (!e->loaded && !e->retained)) continue;
+        /* 先撤订阅域：Shutdown 期间不再给正在卸载的插件派发 SYNC；
+           fnShutdown 返回后再按 loaded=false 清一次，兜住异步迟到登记。 */
+        DataChangeHub::Instance().RemoveSubscriber(e->id);
         /* 先关面板：插件面板容器（宿主创建）里可能挂着插件 new 出来的布局/控件，
            其本地虚表在插件 DLL 里；DLL 卸载后容器随主窗析构会触到已卸载的虚表。
            这里趁 DLL 还在，走正常 CLOSE → 宿主销毁容器。 */
         Runtime().ClosePanelsFor(e.get());
         if (e->fnOnHostGone) e->fnOnHostGone(e->ctx);
         if (e->fnShutdown) e->fnShutdown(e->ctx);
+        VirtualMouse::Instance().ReleaseOwner(e->id);
         e->fnListPaint = nullptr;
         e->listPaintUser = nullptr;
         e->fnListInput = nullptr;
         e->listInputUser = nullptr;
         e->loaded = false;
+        DataChangeHub::Instance().RemoveSubscriber(e->id);
         e->retained = false;
         if (e->lib) { e->lib->unload(); delete e->lib; e->lib = nullptr; }
         delete e->ctx;
@@ -232,6 +239,8 @@ bool PluginHost::SetEnabled(const QString& id, bool enabled, QString* err) {
 
     if (!enabled) {
         PurgeRuntimeModes(target->id);
+        DataChangeHub::Instance().RemoveSubscriber(target->id);
+        VirtualMouse::Instance().ReleaseOwner(target->id);
         if (target->loaded) {
             const int panelsClosed = Runtime().ClosePanelsFor(target.data());
             /* 带原生子窗的插件（如 AI 助手的 WebView2）在 DLL 卸载后仍有异步回调，
@@ -243,6 +252,7 @@ bool PluginHost::SetEnabled(const QString& id, bool enabled, QString* err) {
                    所以禁用期间不会被调；再启用时直接恢复 loaded，不能再调 Init 重新注册。 */
                 target->retained = true;
                 target->loaded = false;
+                DataChangeHub::Instance().RemoveSubscriber(target->id);
                 target->enabled = false;
                 target->error.clear();
                 QJsonObject table = ReadJsonObject(Runtime().EnabledPath()).value(QStringLiteral("启用")).toObject();
@@ -259,6 +269,7 @@ bool PluginHost::SetEnabled(const QString& id, bool enabled, QString* err) {
             target->fnListInput = nullptr;
             target->listInputUser = nullptr;
             target->loaded = false;
+            DataChangeHub::Instance().RemoveSubscriber(target->id);
             target->retained = false;
             if (target->lib) { target->lib->unload(); delete target->lib; target->lib = nullptr; }
             delete target->ctx;
@@ -343,6 +354,9 @@ bool PluginHost::SetEnabled(const QString& id, bool enabled, QString* err) {
         lib->resolve("XjsPlugin_OnHostGone"));
     target->fnOnConfigChanged = reinterpret_cast<void (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*)>(
         lib->resolve("XjsPlugin_OnConfigChanged"));
+    target->fnDynamicConfig = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*,
+                                                                     char*, int)>(
+        lib->resolve("XjsPlugin_DynamicConfig"));
     target->fnOnPluginMessage = reinterpret_cast<int (XJS_PLUGIN_CALL*)(XjsPluginCtx*, const char*,
                                                                        const char*, char*, int)>(
         lib->resolve("XjsPlugin_OnPluginMessage"));
@@ -436,14 +450,17 @@ bool DetachReadOnlyBuiltinForReplace(const QString& id, QString* oldDataDir, QSt
         }
     }
     if (target->retained || target->ctx || target->lib) {
+        DataChangeHub::Instance().RemoveSubscriber(target->id);
         Runtime().ClosePanelsFor(target.data());
         if (target->fnOnHostGone && target->ctx) target->fnOnHostGone(target->ctx);
         if (target->fnShutdown && target->ctx) target->fnShutdown(target->ctx);
+        VirtualMouse::Instance().ReleaseOwner(target->id);
         target->fnListPaint = nullptr;
         target->listPaintUser = nullptr;
         target->fnListInput = nullptr;
         target->listInputUser = nullptr;
         target->loaded = false;
+        DataChangeHub::Instance().RemoveSubscriber(target->id);
         target->retained = false;
         if (target->lib) { target->lib->unload(); delete target->lib; target->lib = nullptr; }
         delete target->ctx;
@@ -479,14 +496,17 @@ bool UninstallPlugin(const QString& id, QString* movedTo, QString* err) {
     /* 热保留的插件（带原生面板、无 OnDisabled）在卸载时必须真正停机并卸载 DLL：
        否则目录仍被映射改名失败；条目摘掉后 ctx/lib 也再没人收尾。 */
     if (target->retained || target->ctx || target->lib) {
+        DataChangeHub::Instance().RemoveSubscriber(target->id);
         Runtime().ClosePanelsFor(target.data());
         if (target->fnOnHostGone && target->ctx) target->fnOnHostGone(target->ctx);
         if (target->fnShutdown && target->ctx) target->fnShutdown(target->ctx);
+        VirtualMouse::Instance().ReleaseOwner(target->id);
         target->fnListPaint = nullptr;
         target->listPaintUser = nullptr;
         target->fnListInput = nullptr;
         target->listInputUser = nullptr;
         target->loaded = false;
+        DataChangeHub::Instance().RemoveSubscriber(target->id);
         target->retained = false;
         if (target->lib) { target->lib->unload(); delete target->lib; target->lib = nullptr; }
         delete target->ctx;
