@@ -85,6 +85,7 @@ static const struct { const char* cn; const char* en; } kKeyMap[] = {
     { "侧栏标题", "sidebar_heads" },
     { "标题栏按钮", "title_buttons" },
     { "客户区偏移", "client_offset" },
+    { "客户区屏幕", "client_origin" },   /* window.state: 客户区原点全局屏幕坐标 (虚拟鼠标换算) */
     { "屏幕矩形", "screen_rect" },
     { "亚行偏移", "subrow_offset" },
     { "行区", "row_area" },
@@ -370,6 +371,60 @@ static const struct { const char* cn; const char* en; } kKeyMap[] = {
     { "实际写入帧数", "written_frames" },
     { "GIF录屏落盘", "allow_gif_save" },
     { "最大录制秒数", "max_record_seconds" },
+    /* ui_menu / window.layout 的菜单探针与操作回包（2026-12-27） */
+    { "菜单", "menu" },
+    { "面板", "panel" },
+    { "不激活", "no_activate" },
+    { "活动", "active_window" },
+    { "根宽", "root_width" },
+    { "视口高", "viewport_height" },
+    { "过滤", "menu_filter" },
+    { "开", "filter_on" },
+    { "词", "filter_text" },
+    { "可见行", "visible_rows" },
+    { "全部行", "all_rows" },
+    { "快捷键", "shortcut" },
+    { "禁用", "disabled" },
+    { "分隔", "separator" },
+    { "标题行", "header_row" },
+    { "子菜单", "has_submenu" },
+    { "子项数量", "submenu_count" },
+    { "悬停", "hovered" },
+    { "可点", "clickable" },
+    { "行内按钮", "row_buttons" },
+    { "编辑", "edit_button" },
+    { "删除", "delete_button" },
+    { "删除待确认", "delete_confirming" },
+    { "子菜单项", "submenu_items" },
+    { "子打开", "submenu_open" },
+    { "子父", "submenu_parent" },
+    { "子面板", "submenu_panel" },
+    { "子悬停", "submenu_hovered" },
+    { "子滚动", "submenu_scroll" },
+    { "子最大滚动", "submenu_max_scroll" },
+    { "子项", "submenu_entries" },
+    { "下级", "deeper" },
+    { "按钮", "button" },
+    { "已关闭", "closed" },
+    { "已点击", "clicked" },
+    { "已展开", "expanded" },
+    { "确认中", "confirming" },
+    /* virtual_mouse 状态/快照回包（2026-12-27） */
+    { "开启", "on" },
+    { "移动中", "moving" },
+    { "点击中", "clicking" },
+    { "剩余毫秒", "remaining_ms" },
+    { "时长毫秒", "duration_ms" },
+    { "曲线", "curve" },
+    { "起点", "from_point" },
+    { "终点", "to_point" },
+    { "控制点", "control_points" },
+    { "缩放比例", "scale" },
+    { "等待毫秒", "wait_ms" },
+    { "物理矩形", "physical_rect" },
+    { "逻辑矩形", "logical_rect" },
+    { "格式", "format" },
+    { "像素", "pixels_base64" },
 };
 
 static const std::map<std::string, std::string>& KeyEnMap()
@@ -1192,6 +1247,15 @@ std::string McpApiDocMarkdown()
          "   - 缺省不打码。名字一个都对不上 = 报错并列出「当前可见的列」（绝不静默放过）；"
          "只对上部分 = 照遮 + 回执点名哪几个没遮。\n"
          "   - 录像在 start 时取一次几何、之后逐帧打码；录制中窗口尺寸变了（拖窗/最大化）会从那一刻起改为整窗打码并如实回报。\n";
+    m += "13. **菜单全部走 `ui_menu`，不要截图认字或手算坐标**：搜索窗右键/☰/模式/历史/筛选/列/胶囊/侧栏、设置窗、商城窗、托盘菜单以及 Qt QMenu 原生弹层都在它的覆盖内。"
+         "用 `window_input` 右键或点击标题栏按钮打开菜单后，`ui_menu` 操作=查 拿 `menu.entries`（标题/下标/可点/命令/行内按钮/子菜单项完整语义树）；"
+         "操作=点击 配 `路径`（下标数组 [8,1] 或标题数组 [\"打开方式\",\"记事本\"]）直接触发；子菜单父项会自动展开；"
+         "自定义模式行的行尾 ✎/✕ 用 `按钮=编辑/删除`（删除首击只进确认态）。先查再点，重名标题会提示改用下标。\n";
+    m += "14. **演示/录屏要看到鼠标走 `virtual_mouse`**：它是宿主提供的全局视觉虚拟鼠标（置顶透明、点击穿透、不抢焦点），"
+         "只画箭头指针与点击脉冲，不移动系统真实指针、不注入真实输入。常用顺序：`virtual_mouse(操作=开启, x=…, y=…)` → "
+         "`virtual_mouse(操作=移动, x=…, y=…, 坐标=client|screen|window)`（默认三次贝塞尔曲线+缓动，自动时长 220~900ms；可给 从x/从y 或 时长）→ "
+         "`virtual_mouse(操作=点击)`；真实点击仍用 `window_input`。`等待` 默认 true 会等动画完成再回包（不阻塞界面），"
+         "所以紧接着 `take_screenshot` / `record_gif_start` 能直接看到光标；截图和 GIF 会自动把虚拟鼠标合成进画面。用完可 `操作=关闭`。\n";
     return m;
 }
 

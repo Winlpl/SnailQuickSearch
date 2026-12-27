@@ -100,6 +100,8 @@ extern XjsApiMarketWindow    g_fnMkWin;              /* 商城窗 开/关/查 */
 extern XjsApiMarketCapture   g_fnMkCap;              /* 商城窗截帧 */
 extern XjsApiWindowLayout    g_fnWinLayout;          /* 界面几何 (截图/录像打码用; 2026-11-12; NULL = 宿主太旧) */
 extern XjsApiWindowInput     g_fnWinInput;           /* 搜索窗内部事件注入 (测试; 2026-11-30; NULL = 宿主太旧) */
+extern XjsApiUiMenu          g_fnUiMenu;             /* 活动菜单结构化读取/操作 (2026-12-27; NULL = 宿主太旧) */
+extern XjsApiUiVirtualMouse  g_fnVirtMouse;          /* 宿主通用虚拟鼠标 (2026-12-27; NULL = 宿主太旧) */
 extern XjsApiPluginWindows   g_fnPluginWins;         /* 插件自建窗口清单 (2026-11-30; NULL = 宿主太旧) */
 extern XjsApiPluginWindowCapture g_fnPluginWinCap;   /* 插件窗口截帧 → PNG */
 extern XjsApiPluginWindowInput   g_fnPluginWinInput; /* 插件窗口内部事件注入 */
