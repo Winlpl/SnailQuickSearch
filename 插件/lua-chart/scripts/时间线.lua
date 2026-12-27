@@ -19,7 +19,6 @@ tl_matched = tl_matched or 0
 tl_matchedSize = tl_matchedSize or 0
 tl_timeValid = tl_timeValid or 0
 tl_noTime = tl_noTime or 0
-tl_selRow = tl_selRow or 0
 tl_hoverRow = tl_hoverRow or 0
 tl_msg = tl_msg or ""
 tl_geom = tl_geom or nil
@@ -192,12 +191,17 @@ local function buildView()
   end
   if not keep then tl_sel = "" end
   tl_hover = ""
-  tl_selRow = 0
+end
+
+local function clearHostSel()
+  local ids = files and files.selected and files.selected() or {}
+  if #ids > 0 then pcall(files.select, ids, "移除") end
 end
 
 local function render(view, draw)
   local w, h = view.width, view.height
   local sy = view.scrollY or 0
+  local selSet = files and files.selectedSet and files.selectedSet() or {}
   local ms = tl_buckets
   local n = #ms
   local sel, selIdx = nil, 0
@@ -255,7 +259,7 @@ local function render(view, draw)
                  " · 指标 " .. tl_metric .. activeFilterText()
     draw.header.text(14, hy, fit(head, math.max(80, hw - 220)), { size = "dim", color = "text" })
     if hw >= 460 then
-      draw.header.text(hw - 14, hy, "悬停看数值 · 点击时段 / 文件行预览", { size = "dim", color = "textDim", align = "right" })
+      draw.header.text(hw - 14, hy, "点击时段下钻 · 单击预览 · 双击打开 · 右键菜单", { size = "dim", color = "textDim", align = "right" })
     end
     draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
   end
@@ -351,7 +355,7 @@ local function render(view, draw)
     local namePx = math.max(80, w - 200)
     for i, f in ipairs(sel.top) do
       local ry = listTop + (i - 1) * LIST_ROW_H
-      local isSel = (tl_selRow == i)
+      local isSel = (selSet[f.id] == true)
       local isHov = (tl_hoverRow == i)
       if isSel then
         draw.rect(12, ry, w - 32, LIST_ROW_H - 2, { color = "accent", alpha = 0.18, radius = 6 })
@@ -365,15 +369,17 @@ local function render(view, draw)
         draw.rect(12, ry, w - 32, LIST_ROW_H - 2, { color = "panel2", alpha = 0.55, radius = 6 })
       end
       draw.icon(f.id, 20, ry + 4, 20)
+      local kw = files.matches and files.matches(f.id) or nil
       draw.text(48, ry + 5, string.format("%2d. %s", i, fit(f.name or "", namePx)),
-                { size = "dim", color = isSel and "accent" or "text" })
+                { size = "dim", color = isSel and "accent" or "text",
+                  highlight = kw and kw.name or nil })
       draw.text(w - 24, ry + 5, fmt.size(f.size), { size = "dim", color = "textDim", align = "right" })
     end
   else
     draw.text(24, listTop, "点击上方任意时段，查看该时段的最大文件列表", { size = "dim", color = "textDim" })
   end
   draw.rect(0, sy + h - 30, w, 30, { color = "bg1" })
-  draw.text(24, sy + h - 24, tl_msg ~= "" and tl_msg or "悬停看数值 · 点击时段筛选下方列表 · 右键取消 · 滚轮查看",
+  draw.text(24, sy + h - 24, tl_msg ~= "" and tl_msg or "悬停看数值 · 点击时段下钻 · 单击预览 · 双击打开 · 右键菜单 · 滚轮查看",
             { size = "dim", color = "textDim" })
 end
 
@@ -524,14 +530,14 @@ local function runStats(view, draw)
 end
 
 function on_search(files, view, draw)
-  tl_selRow = 0
   tl_hoverRow = 0
   tl_hover = ""
   runStats(view, draw)
 end
 
 function on_event(ev, view, draw)
-  if ev.type == "scroll" then
+  if ev.scope and ev.scope ~= "block" then return end
+  if ev.type == "scroll" or ev.type == "resize" then
     if tl_hover ~= "" or tl_hoverRow ~= 0 then tl_hover = ""; tl_hoverRow = 0 end
     render(view, draw)
     return
@@ -562,7 +568,7 @@ function on_event(ev, view, draw)
     elseif ev.id == "tl_rating" then tl_rating = ev.value
     elseif ev.id == "tl_attr" then tl_attr = ev.value
     else return end
-    tl_selRow = 0
+    clearHostSel()
     tl_msg = "筛选切换：" .. ev.value
     runStats(view, draw)
     return
@@ -601,28 +607,36 @@ function on_event(ev, view, draw)
       local idx = nearestBucket(view, ev.x, geom)
       local m = tl_buckets[idx]
       if m then
-        tl_selRow = 0
+        clearHostSel()
+        tl_hoverRow = 0
         if tl_sel == m.key then
           tl_sel = ""
-          tl_msg = "取消选中 " .. m.label
+          tl_msg = "收起时段 " .. m.label
         else
           tl_sel = m.key
           tl_hover = m.key
           tl_msg = "选中 " .. m.label .. "：" .. m.n .. " 个文件 · " .. fmt.size(m.size)
         end
       end
-    end
-    -- 点击下方时段文件清单 → 像列表行一样选中并触发预览
-    if tl_sel ~= "" and ev.y >= geom.listTop then
+    elseif tl_sel ~= "" and ev.y >= geom.listTop - 4 then
+      -- 点击下方时段文件清单 → 像列表行一样选中并触发预览（Ctrl 多选 / 空白清空）
       for _, f in ipairs(tl_buckets) do
         if f.key == tl_sel then
           local idx = math.floor((ev.y - geom.listTop) / 28) + 1
           if idx >= 1 and idx <= #f.top then
-            tl_selRow = idx
             tl_hoverRow = idx
             local it = f.top[idx]
             tl_msg = "选中 " .. (it.name or "") .. " · " .. fmt.size(it.size)
-            if it.id then files.select(it.id) end
+            if it.id then
+              if ev.ctrl then
+                local cur = files.selectedSet and files.selectedSet() or {}
+                pcall(files.select, it.id, cur[it.id] and "移除" or "追加")
+              else
+                pcall(files.select, it.id)
+              end
+            end
+          else
+            clearHostSel()
           end
           break
         end
@@ -632,12 +646,43 @@ function on_event(ev, view, draw)
     return
   end
   if ev.type == "right_click" then
-    tl_sel = ""
-    tl_hover = ""
-    tl_selRow = 0
-    tl_hoverRow = 0
-    tl_msg = "已取消时段筛选"
-    render(view, draw)
+    if tl_sel ~= "" and ev.y >= geom.listTop - 4 then
+      for _, f in ipairs(tl_buckets) do
+        if f.key == tl_sel then
+          local idx = math.floor((ev.y - geom.listTop) / 28) + 1
+          if idx >= 1 and idx <= #f.top then
+            local it = f.top[idx]
+            if it.id and files.menu then pcall(files.menu, it.id, ev.x, ev.y) end
+            render(view, draw)
+          end
+          return
+        end
+      end
+      return
+    end
+    if tl_sel ~= "" then
+      tl_sel = ""
+      tl_hover = ""
+      tl_hoverRow = 0
+      clearHostSel()
+      tl_msg = "已取消时段筛选"
+      render(view, draw)
+    end
+    return
+  end
+  if ev.type == "dblclick" then
+    if tl_sel ~= "" and ev.y >= geom.listTop - 4 then
+      for _, f in ipairs(tl_buckets) do
+        if f.key == tl_sel then
+          local idx = math.floor((ev.y - geom.listTop) / 28) + 1
+          if idx >= 1 and idx <= #f.top then
+            local it = f.top[idx]
+            if it.id and files.open then pcall(files.open, it.id) end
+          end
+          break
+        end
+      end
+    end
     return
   end
 end

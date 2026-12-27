@@ -1,11 +1,10 @@
 -- 家庭媒体库：@图表:家庭媒体库.lua
 -- 温暖家庭相册风格：总览首页（全库媒体分类 + 格式分布 + 占用目录）+ 照片 / 视频 / 音乐沉浸式画廊
--- 全部按引擎结果索引实时读取可见卡片，真实系统图标 + 悬停/选中高亮 + 点击预览；无采样、无内嵌搜索框
+-- 全部按引擎结果索引实时读取可见卡片，真实系统图标 + 悬停/选中高亮 + 单击预览 + 双击打开 + 右键菜单；无采样、无内嵌搜索框
 
 hm_kind = hm_kind or "总览"     -- 总览 / 照片 / 视频 / 音乐 / 全部（混合媒体）
 hm_mode = hm_mode or "home"     -- home / gallery / loading
 hm_total = hm_total or 0
-hm_sel = hm_sel or -1
 hm_hover = hm_hover or 0        -- 画廊卡片 / 首页分类卡索引
 hm_tabHover = hm_tabHover or ""
 hm_sum = hm_sum or nil
@@ -463,6 +462,7 @@ end
 local function drawGallery(view, draw, files)
   local w, h = view.width, view.height
   local sy = view.scrollY or 0
+  local selSet = files.selectedSet and files.selectedSet() or {}
   local cols, cardW = gridGeom(view)
   local heroY, HERO_H, titleY, gridTop = galleryTops(view)
   local rows = math.ceil(math.max(hm_total, 1) / cols)
@@ -515,7 +515,7 @@ local function drawGallery(view, draw, files)
   if ty + 22 > TAB_H and ty < h then
     draw.text(PAD + 2, ty, (hm_kind == "全部") and "全部媒体" or ("全部" .. hm_kind),
               { size = "dim", color = TEXT })
-    draw.text(w - PAD - 2, ty + 1, "点击卡片选中并预览 · 滚轮浏览全部 · 右键取消",
+    draw.text(w - PAD - 2, ty + 1, "单击选中预览 · 双击打开 · 右键菜单 · 滚轮浏览全部",
               { size = "tiny", color = TEXT_FAINT, align = "right" })
   end
 
@@ -549,7 +549,7 @@ local function drawGallery(view, draw, files)
           local fsoft = kindSoft(fk)
           local x = PAD + ci * (cardW + CARD_GAP)
           local hot = (hm_hover == idx)
-          local selected = (hm_sel == f.id)
+          local selected = (selSet[f.id] == true)
 
           draw.rect(x, y, cardW, CARD_H, { color = hot and PANEL_HOVER or PANEL, radius = 14 })
           if selected then
@@ -578,10 +578,12 @@ local function drawGallery(view, draw, files)
           draw.rect(bxx, y + 12, bw, 18, { color = fsoft, radius = 9 })
           draw.text(bxx + bw / 2, y + 15, badge, { size = "tiny", color = fcol, align = "center" })
 
-          -- 名称（给右上角格式徽标让位）
+          -- 名称（给右上角格式徽标让位；命中关键词同原生列表高亮）
           local tx = x + 80
           local nameW = math.max(30, cardW - 98 - bw)
-          draw.text(tx, y + 14, fmt.clip(f.name or "", nameW), { size = "dim", color = selected and kcol or TEXT })
+          local kw = files.matches and files.matches(f.id) or nil
+          draw.text(tx, y + 14, fmt.clip(f.name or "", nameW),
+                    { size = "dim", color = selected and kcol or TEXT, highlight = kw and kw.name or nil })
 
           -- 类型 · 大小
           local kindLabel = (fk == "其他") and (f.isdir and "文件夹" or "文件") or (fk .. " · " .. (ext ~= "" and string.upper(ext) or "文件"))
@@ -590,7 +592,8 @@ local function drawGallery(view, draw, files)
 
           -- 所在目录
           local folder = (f.folder and f.folder ~= "") and f.folder or "未知目录"
-          draw.text(tx, y + 58, fmt.clip(folder, math.max(40, cardW - 92)), { size = "tiny", color = TEXT_FAINT })
+          draw.text(tx, y + 58, fmt.clip(folder, math.max(40, cardW - 92)),
+                    { size = "tiny", color = TEXT_FAINT, highlight = kw and kw.folder or nil })
 
           -- 底部分隔与时间 / 评分
           draw.line(x + 12, y + CARD_H - 28, x + cardW - 12, y + CARD_H - 28, { color = BORDER, alpha = 0.6, width = 1 })
@@ -605,6 +608,61 @@ local function drawGallery(view, draw, files)
       end
     end
   end
+end
+
+-- 顶部原生列头带：填充当前库/分类、数量占用与交互提示，避免整条空白
+local function drawHeader(view, draw)
+  local hh = view.headerHeight or 0
+  if hh <= 0 then return end
+  local hw = view.headerWidth or view.width
+  local accent = (hm_mode ~= "home" and KIND_COLOR[hm_kind]) or TEAL
+  draw.header.rect(0, 0, hw, hh, { color = "#EFE7D8" })
+  draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = BORDER, width = 1 })
+  draw.header.rect(12, hh / 2 - 5, 3, 10, { color = accent, radius = 1.5 })
+  local hy = math.max(1, math.floor((hh - 15) / 2))
+
+  local left, right = "", ""
+  if hm_mode == "loading" then
+    local label = (hm_kind == "总览") and "全库总览" or hm_kind
+    left = "家庭媒体库 · 正在整理" .. label .. "…"
+    right = "已交给引擎重新检索"
+  elseif hm_mode == "home" then
+    local stats = hm_stats
+    local mediaN, mediaSize = 0, 0
+    if stats then
+      for _, k in ipairs({ "照片", "视频", "音乐" }) do
+        mediaN = mediaN + stats.cats[k].n
+        mediaSize = mediaSize + stats.cats[k].size
+      end
+    end
+    left = "家庭媒体库 · 全库总览 · 媒体 " .. fmt.num(mediaN) .. " 项 / " .. fmt.size(mediaSize)
+    if hw >= 620 and stats then
+      right = "照片 " .. fmt.num(stats.cats["照片"].n) ..
+              " · 视频 " .. fmt.num(stats.cats["视频"].n) ..
+              " · 音乐 " .. fmt.num(stats.cats["音乐"].n)
+    end
+  else
+    local label = (hm_kind == "全部") and "全部媒体" or hm_kind
+    local sizeTxt = ""
+    if hm_stats then
+      local c = hm_stats.cats[hm_kind]
+      if hm_kind ~= "全部" and c and c.size and c.size > 0 then
+        sizeTxt = " / " .. fmt.size(c.size)
+      end
+    end
+    left = "家庭媒体库 · " .. label .. " · 共 " .. fmt.num(hm_total) .. " 项" .. sizeTxt
+    if hw >= 540 then
+      right = "单击选中预览 · 双击打开 · 右键菜单"
+    end
+  end
+
+  if right ~= "" then
+    draw.header.text(hw - 14, hy, right, { size = "tiny", color = TEXT_DIM, align = "right" })
+    left = fit(left, math.max(80, hw - 34 - fmt.width(right)))
+  else
+    left = fit(left, math.max(80, hw - 38))
+  end
+  draw.header.text(24, hy, left, { size = "dim", color = INK })
 end
 
 local function drawLoading(view, draw)
@@ -623,6 +681,7 @@ end
 
 render = function(view, draw, files)
   local w, h = view.width, view.height
+  drawHeader(view, draw)
   if hm_mode == "loading" then
     drawLoading(view, draw)
   elseif hm_mode == "home" then
@@ -630,42 +689,23 @@ render = function(view, draw, files)
   else
     drawGallery(view, draw, files)
   end
+  -- 顶部页签独立固定层：滚动等待新帧时旧内容预平移，页签保持不动不闪烁
+  draw.fixed()
   drawNav(view, draw)
 end
 
 function on_search(files, view, draw)
+  -- 搜索只刷新数据，不替用户改页签：当前选中的分类（总览 / 照片 / 视频 / 音乐）跨搜索保留，
+  -- 只有用户自己点顶部页签才会切换（openKind），避免输入关键词时画面突然跳到别的分类。
   hm_total = files.count()
   hm_hover = 0
-  hm_sel = -1
   hm_err = ""
-
-  -- 按前 48 行判断当前结果是不是媒体集；不是的话回总览页（不采样展示，只用于模式判定）
-  local sampleN = math.min(hm_total, 48)
-  local np, nv, na = 0, 0, 0
-  for i = 0, sampleN - 1 do
-    local f = files.get(i, "ext")
-    if f then
-      local k = extKind(f.ext)
-      if k == "照片" then np = np + 1 elseif k == "视频" then nv = nv + 1 elseif k == "音乐" then na = na + 1 end
-    end
-  end
+  hm_mode = (hm_kind == "总览") and "home" or "gallery"
 
   if hm_total <= 0 then
-    hm_mode = (hm_kind == "总览") and "home" or "gallery"
     hm_sum = nil
     hm_stats = summarizeMedia(nil)
   else
-    local mediaN = np + nv + na
-    if sampleN > 0 and mediaN >= sampleN * 0.6 then
-      hm_mode = "gallery"
-      if np >= sampleN * 0.5 then hm_kind = "照片"
-      elseif nv >= sampleN * 0.5 then hm_kind = "视频"
-      elseif na >= sampleN * 0.5 then hm_kind = "音乐"
-      else hm_kind = "全部" end
-    else
-      hm_mode = "home"
-      hm_kind = "总览"
-    end
     hm_sum = files.summary()
     hm_stats = summarizeMedia(hm_sum)
     -- 分类占比（照片/视频/音乐 在媒体总量中的占比）
@@ -682,8 +722,9 @@ function on_search(files, view, draw)
 end
 
 function on_event(ev, view, draw)
+  if ev.scope and ev.scope ~= "block" then return end
   local files = files
-  if ev.type == "scroll" then
+  if ev.type == "scroll" or ev.type == "resize" then
     if hm_hover ~= 0 then hm_hover = 0 end
     render(view, draw, files)
     return
@@ -746,11 +787,16 @@ function on_event(ev, view, draw)
       if idx > 0 then
         local f = files.get(idx - 1, "id")
         if f then
-          hm_sel = f.id
-          files.select(f.id)
+          if ev.ctrl then
+            local cur = files.selectedSet and files.selectedSet() or {}
+            pcall(files.select, f.id, cur[f.id] and "移除" or "追加")
+          else
+            pcall(files.select, f.id)
+          end
         end
       else
-        hm_sel = -1
+        local ids = files.selected and files.selected() or {}
+        if #ids > 0 then pcall(files.select, ids, "移除") end
       end
       render(view, draw, files)
       return
@@ -760,12 +806,28 @@ function on_event(ev, view, draw)
 
   if ev.type == "right_click" then
     if (ev.y or 0) < TAB_H then return end
-    if hm_sel > 0 then
-      local selId = hm_sel
-      hm_sel = -1
-      pcall(files.select, selId, "移除")
+    if hm_mode == "gallery" then
+      local idx = idxAt(view, ev.x or 0, ev.y or 0)
+      if idx > 0 then
+        local f = files.get(idx - 1, "id")
+        if f then
+          if files.menu then pcall(files.menu, f.id, ev.x, ev.y) end
+          render(view, draw, files)
+        end
+      end
     end
-    render(view, draw, files)
+    return
+  end
+
+  if ev.type == "dblclick" then
+    if (ev.y or 0) < TAB_H then return end
+    if hm_mode == "gallery" then
+      local idx = idxAt(view, ev.x or 0, ev.y or 0)
+      if idx > 0 then
+        local f = files.get(idx - 1, "id")
+        if f and files.open then pcall(files.open, f.id) end
+      end
+    end
     return
   end
 end

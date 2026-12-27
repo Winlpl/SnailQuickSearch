@@ -3,7 +3,6 @@
 st_data = st_data or nil
 st_big = st_big or {}
 st_hover = st_hover or 0
-st_sel = st_sel or -1
 st_hoverExt = st_hoverExt or 0
 st_msg = st_msg or ""
 st_bigY = st_bigY or 0
@@ -31,6 +30,7 @@ end
 local function render(view, draw)
   local w, h = view.width, view.height
   local sy = view.scrollY or 0
+  local selSet = files.selectedSet and files.selectedSet() or {}
   draw.rect(0, -4000, w, 14000, { color = "bg1" })
   st_extHits = {}
   local st = st_data or {
@@ -48,7 +48,7 @@ local function render(view, draw)
           math.max(80, hw - 220)),
       { size = "dim", color = "text" })
     if hw >= 460 then
-      draw.header.text(hw - 14, hy, "悬停高亮 · 点击最大文件预览 · 右键取消",
+      draw.header.text(hw - 14, hy, "悬停高亮 · 点击最大文件预览 · 双击打开 · 右键菜单",
                        { size = "dim", color = "textDim", align = "right" })
     end
     draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
@@ -176,7 +176,7 @@ local function render(view, draw)
   else
     for i, f in ipairs(st_big) do
       local ry = y + (i - 1) * st_bigRowH
-      local selected = (st_sel == f.id)
+      local selected = (selSet[f.id] == true)
       local hot = (st_hover == i)
       if selected then
         draw.rect(10, ry, w - 20, st_bigRowH - 2, { color = "accent", alpha = 0.18, radius = 6 })
@@ -190,8 +190,10 @@ local function render(view, draw)
         draw.rect(10, ry, w - 20, st_bigRowH - 2, { color = "panel2", alpha = 0.55, radius = 6 })
       end
       draw.icon(f.id, 18, ry + 5, 20)
+      local kw = files.matches and files.matches(f.id) or nil
       draw.text(44, ry + 6, fmt.clip(i .. ". " .. (f.name or ""), math.max(80, w - 180)),
-                { size = "dim", color = selected and "accent" or "text" })
+                { size = "dim", color = selected and "accent" or "text",
+                  highlight = kw and kw.name or nil })
       draw.text(w - 22, ry + 6, fmt.size(f.size or 0),
                 { size = "dim", color = "textDim", align = "right" })
     end
@@ -215,14 +217,14 @@ function on_search(files, view, draw)
     st_big[#st_big + 1] = { id = it.id, name = f and f.name or "", size = it.size }
   end
   st_hover = 0
-  st_sel = -1
   st_hoverExt = 0
   st_msg = "全量统计完成：" .. fmt.num(s.total) .. " 项，文件 " .. fmt.num(s.files) .. " 个"
   render(view, draw)
 end
 
 function on_event(ev, view, draw)
-  if ev.type == "scroll" then render(view, draw); return end
+  if ev.scope and ev.scope ~= "block" then return end
+  if ev.type == "scroll" or ev.type == "resize" then render(view, draw); return end
   if ev.type == "move" then
     local hov, hovExt = 0, 0
     for _, r in ipairs(st_extHits) do
@@ -246,23 +248,44 @@ function on_event(ev, view, draw)
     return
   end
   if ev.type == "click" then
-    if ev.y >= st_bigY and st_bigY > 0 and #st_big > 0 then
+    if st_bigY > 0 and #st_big > 0 and ev.y >= st_bigY then
       local idx = math.floor((ev.y - st_bigY) / st_bigRowH) + 1
       if idx >= 1 and idx <= #st_big then
-        st_sel = st_big[idx].id
-        st_msg = "选中：" .. st_big[idx].name .. " · " .. fmt.size(st_big[idx].size)
-        files.select(st_sel)
+        local it = st_big[idx]
+        st_msg = "选中：" .. it.name .. " · " .. fmt.size(it.size)
+        if ev.ctrl then
+          local cur = files.selectedSet and files.selectedSet() or {}
+          pcall(files.select, it.id, cur[it.id] and "移除" or "追加")
+        else
+          pcall(files.select, it.id)
+        end
       else
-        st_sel = -1
+        local ids = files.selected and files.selected() or {}
+        if #ids > 0 then pcall(files.select, ids, "移除") end
       end
     end
     render(view, draw)
     return
   end
   if ev.type == "right_click" then
-    st_sel = -1
-    st_msg = "已取消选中"
-    render(view, draw)
+    if st_bigY > 0 and #st_big > 0 and ev.y >= st_bigY then
+      local idx = math.floor((ev.y - st_bigY) / st_bigRowH) + 1
+      if idx >= 1 and idx <= #st_big then
+        local it = st_big[idx]
+        if files.menu then pcall(files.menu, it.id, ev.x, ev.y) end
+        render(view, draw)
+      end
+    end
+    return
+  end
+  if ev.type == "dblclick" then
+    if st_bigY > 0 and #st_big > 0 and ev.y >= st_bigY then
+      local idx = math.floor((ev.y - st_bigY) / st_bigRowH) + 1
+      if idx >= 1 and idx <= #st_big then
+        local it = st_big[idx]
+        if files.open then pcall(files.open, it.id) end
+      end
+    end
     return
   end
 end

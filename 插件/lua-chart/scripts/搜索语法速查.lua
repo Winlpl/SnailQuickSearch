@@ -130,7 +130,8 @@ function on_search(files, view, draw)
 end
 
 function on_event(ev, view, draw)
-  if ev.type == "scroll" then render(view, draw); return end
+  if ev.scope and ev.scope ~= "block" then return end
+  if ev.type == "scroll" or ev.type == "resize" then render(view, draw); return end
   if ev.type == "move" then
     local i = chipAt(view, ev.x, ev.y)
     if i ~= sv_hover then sv_hover = i; render(view, draw) end

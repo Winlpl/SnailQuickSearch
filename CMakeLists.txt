@@ -517,7 +517,8 @@ endif()
 # 内置种子脚本外置在 scripts/*.lua（方便直接阅读/维护），构建时原样嵌入 DLL
 set(LUA_CHART_SEED_NAMES
     统计面板.lua 时间线.lua 文件卡片.lua 目录透视.lua 大小分布.lua 文件表格.lua
-    搜索语法速查.lua API参考.lua 极光驾驶舱.lua 琥珀编目.lua 琉璃画廊.lua 家庭媒体库.lua)
+    搜索语法速查.lua API参考.lua 极光驾驶舱.lua 琥珀编目.lua 琉璃画廊.lua 家庭媒体库.lua
+    地图空间.lua)
 set(LUA_CHART_SEED_FILES "")
 foreach(name IN LISTS LUA_CHART_SEED_NAMES)
     list(APPEND LUA_CHART_SEED_FILES "${LUA_CHART_DIR}/scripts/${name}")

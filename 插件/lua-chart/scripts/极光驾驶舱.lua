@@ -1,9 +1,8 @@
 -- 极光驾驶舱：@图表:极光驾驶舱.lua
 -- 深色极光主题的实时虚拟长页（默认列表的替代样式）：按引擎顺序实时读取可见行，只绘制视口内条目
--- 交互：滚轮/拖动实时浏览全部结果，悬停高亮，点击行选中并刷新右侧预览，右键取消
+-- 交互：滚轮/拖动实时浏览全部结果，悬停高亮，点击行选中并刷新右侧预览，双击打开，右键菜单
 
 aurora_hover = aurora_hover or 0
-aurora_sel = aurora_sel or 0
 aurora_total = aurora_total or 0
 
 local LIVE_FIELDS = "id,name,folder,size,mtime,isdir,ext,rating"
@@ -70,6 +69,7 @@ end
 local function render(view, draw)
   local w, h = view.width, view.height or 0
   local sy = view.scrollY or 0
+  local selSet = files.selectedSet and files.selectedSet() or {}
   local n = math.max(0, aurora_total)
   local naturalH = ROWS_TOP + math.max(1, n) * ROW_STEP + 24
   local contentH = math.max(naturalH, h)
@@ -87,7 +87,7 @@ local function render(view, draw)
     draw.header.text(24, hy, fit("极光驾驶舱 · 全部 " .. fmt.num(n) .. " 项 · 实时读取", math.max(100, hw - 250)),
                      { size = "dim", color = "#D7F3FF" })
     if hw >= 480 then
-      draw.header.text(hw - 14, hy, "滚轮浏览 · 点行预览 · 右键取消", { size = "tiny", color = "#7FB0D6", align = "right" })
+      draw.header.text(hw - 14, hy, "滚轮浏览 · 点行预览 · 双击打开 · 右键菜单", { size = "tiny", color = "#7FB0D6", align = "right" })
     end
   end
 
@@ -118,7 +118,7 @@ local function render(view, draw)
     local subMax = showDeco and (innerW - 222) or (innerW - 40)
     draw.text(tx, heroY + 57, fit("共 " .. fmt.num(n) .. " 项结果 · 滚动实时读取，只绘制视口内可见行", math.max(80, subMax)),
               { size = "tiny", color = TEXT_DIM })
-    draw.text(tx, heroY + 73, "实时虚拟长页 · 点行预览 · 右键取消", { size = "tiny", color = TEXT_FAINT })
+    draw.text(tx, heroY + 73, "实时虚拟长页 · 点行预览 · 双击打开 · 右键菜单", { size = "tiny", color = TEXT_FAINT })
     if showDeco then
       draw.text(hx + innerW - 20, heroY + 18, "全部结果", { size = "tiny", color = TEXT_FAINT, align = "right" })
       draw.text(hx + innerW - 20, heroY + 35, fmt.num(n), { size = "row", color = "#F4FAFF", align = "right" })
@@ -152,7 +152,7 @@ local function render(view, draw)
           local coverCol = COVER[cat] or COVER["其他"]
           local softCol = SOFT[cat] or SOFT["其他"]
           local hov = (idx == aurora_hover)
-          local selected = (aurora_sel ~= 0 and f.id == aurora_sel)
+          local selected = (selSet[f.id] == true)
 
           draw.rect(PAD, ry, innerW, ROW_H, { color = hov and PANEL_HOVER or PANEL, radius = 12 })
           if selected then
@@ -174,10 +174,12 @@ local function render(view, draw)
           draw.rect(bx + 0.5, by + 0.5, bw - 1, bh - 1, { color = "#FFFFFF", alpha = 0.16, fill = false, width = 1, radius = 9 })
           draw.icon(f.id, bx + 5, by + 1, 32)
 
-          -- 文件名与所在目录
-          draw.text(bx + bw + 12, ry + 8, fit(f.name or "", nameW), { size = "dim", color = TEXT })
+          -- 文件名与所在目录（命中关键词同原生列表高亮）
+          local kw = files.matches and files.matches(f.id) or nil
+          draw.text(bx + bw + 12, ry + 8, fit(f.name or "", nameW),
+                    { size = "dim", color = TEXT, highlight = kw and kw.name or nil })
           draw.text(bx + bw + 12, ry + 27, fit((f.folder and f.folder ~= "") and f.folder or "未知目录", nameW),
-                    { size = "tiny", color = TEXT_DIM })
+                    { size = "tiny", color = TEXT_DIM, highlight = kw and kw.folder or nil })
 
           -- 右侧遥测：大小 / 时间 / 大小信号条
           local rx = PAD + innerW - 14
@@ -214,11 +216,11 @@ end
 function on_search(files, view, draw)
   aurora_total = files.count()
   aurora_hover = 0
-  aurora_sel = 0
   render(view, draw)
 end
 
 function on_event(ev, view, draw)
+  if ev.scope and ev.scope ~= "block" then return end
   local n = math.max(0, aurora_total)
   if ev.type == "scroll" or ev.type == "resize" then
     aurora_hover = 0
@@ -245,20 +247,38 @@ function on_event(ev, view, draw)
     if idx > 0 then
       local f = files.get(idx - 1, LIVE_FIELDS)
       if f then
-        aurora_sel = f.id
         aurora_hover = idx
-        files.select(f.id)
+        if ev.ctrl then
+          local cur = files.selectedSet and files.selectedSet() or {}
+          pcall(files.select, f.id, cur[f.id] and "移除" or "追加")
+        else
+          pcall(files.select, f.id)
+        end
+        render(view, draw)
+      end
+    else
+      local ids = files.selected and files.selected() or {}
+      if #ids > 0 then pcall(files.select, ids, "移除") end
+      render(view, draw)
+    end
+    return
+  end
+  if ev.type == "right_click" then
+    local idx = rowAt(view, ev.y or 0, n)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f then
+        if files.menu then pcall(files.menu, f.id, ev.x, ev.y) end
         render(view, draw)
       end
     end
     return
   end
-  if ev.type == "right_click" then
-    if aurora_sel ~= 0 then
-      local id = aurora_sel
-      aurora_sel = 0
-      files.select(id, "移除")
-      render(view, draw)
+  if ev.type == "dblclick" then
+    local idx = rowAt(view, ev.y or 0, n)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f and files.open then pcall(files.open, f.id) end
     end
     return
   end

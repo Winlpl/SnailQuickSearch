@@ -1,6 +1,6 @@
 -- 目录透视：@图表:目录透视.lua
 -- 全量目录占用聚合（宿主原生扫描，不采样）：展示占用最大的 120 个目录并可展开最大文件
--- 顶部可在 Top 目录中按路径筛选/排序；子文件行带系统图标 + 悬停/选中高亮 + 点击预览
+-- 顶部可在 Top 目录中按路径筛选/排序；子文件行带系统图标 + 悬停/选中高亮 + 单击预览 + 双击打开 + 右键菜单
 dx_data = dx_data or nil
 dx_q = dx_q or ""
 dx_sort = dx_sort or "按占用"
@@ -8,7 +8,6 @@ dx_expanded = dx_expanded or {}
 dx_rows = dx_rows or {}
 dx_totalH = dx_totalH or 0
 dx_hover = dx_hover or 0
-dx_sel = dx_sel or -1
 dx_msg = dx_msg or ""
 dx_rendered = dx_rendered or false
 
@@ -87,6 +86,7 @@ end
 local function render(view, draw, files)
   local w, h = view.width, view.height
   local sy = view.scrollY or 0
+  local selSet = files.selectedSet and files.selectedSet() or {}
   local contentH = math.max(dx_totalH, h - 4)
   if contentH > 1e9 then contentH = 1e9 end
   draw.viewport(contentH)
@@ -104,7 +104,7 @@ local function render(view, draw, files)
               math.max(80, hw - 270)),
       { size = "dim", color = "text" })
     if hw >= 460 then
-      draw.header.text(hw - 14, hy, "点击目录展开最大文件 · 点击文件预览",
+      draw.header.text(hw - 14, hy, "点击目录展开最大文件 · 文件双击打开 · 右键菜单",
                        { size = "dim", color = "textDim", align = "right" })
     end
     draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
@@ -132,13 +132,16 @@ local function render(view, draw, files)
           draw.rect(8, ry, w - 16, r.h - 2, { color = "panel2", alpha = 0.45, radius = 6 })
         end
         draw.text(16, ry + 7, r.open and "▾" or "▸", { size = "dim", color = "accent2" })
+        local gkw = nil
+        if g.top and g.top[1] and files.matches then gkw = files.matches(g.top[1].id).folder end
         draw.text(36, ry + 7, fit(shortDir(g.folder or "", 60), math.max(80, w - 260)),
-                  { size = "dim", color = r.open and "accent2" or "text" })
+                  { size = "dim", color = r.open and "accent2" or "text",
+                    highlight = gkw })
         draw.text(w - 150, ry + 7, fmt.num(g.count) .. " 个", { size = "dim", color = "textDim", align = "right" })
         draw.text(w - 18, ry + 7, fmt.size(g.size or 0), { size = "dim", color = "textDim", align = "right" })
       else
         local f = r.f
-        local selected = (dx_sel == f.id)
+        local selected = (selSet[f.id] == true)
         local hot = (dx_hover == idx)
         if selected then
           draw.rect(26, ry, w - 34, r.h - 2, { color = "accent", alpha = 0.18, radius = 6 })
@@ -158,13 +161,16 @@ local function render(view, draw, files)
         end
         draw.text(w - 26 - rightW, ry + 5, fmt.size(f.size or 0),
                   { size = "dim", color = "textDim", align = "right" })
+        local fkw = files.matches and files.matches(f.id) or nil
         draw.text(64, ry + 5, fit(f.name or "", math.max(60, w - 64 - 26 - rightW - 92)),
-                  { size = "dim", color = selected and "accent" or "text" })
+                  { size = "dim", color = selected and "accent" or "text",
+                    highlight = fkw and fkw.name or nil })
       end
     end
   end
 
-  -- 固定顶部工具条（最后画，盖住滚上来的行）
+  -- 固定顶部工具条（最后画，盖住滚上来的行；放固定层，滚动等待新帧时不跟着位移）
+  draw.fixed()
   draw.rect(0, 0, w, BAR_H, { color = "panel" })
   draw.line(0, BAR_H - 0.5, w, BAR_H - 0.5, { color = "border", width = 1 })
   local sortW = 116
@@ -182,7 +188,6 @@ function on_search(files, view, draw)
   dx_data = files.folders()
   dx_expanded = {}
   dx_hover = 0
-  dx_sel = -1
   dx_q = ""
   dx_msg = "全量目录聚合完成"
   rebuildRows()
@@ -190,7 +195,8 @@ function on_search(files, view, draw)
 end
 
 function on_event(ev, view, draw)
-  if ev.type == "scroll" then
+  if ev.scope and ev.scope ~= "block" then return end
+  if ev.type == "scroll" or ev.type == "resize" then
     if dx_hover ~= 0 then dx_hover = 0 end
     render(view, draw, files)
     return
@@ -234,19 +240,45 @@ function on_event(ev, view, draw)
           rebuildRows()
           dx_hover = 0
         else
-          dx_sel = r.f.id
-          files.select(r.f.id)
+          if ev.ctrl then
+            local cur = files.selectedSet and files.selectedSet() or {}
+            pcall(files.select, r.f.id, cur[r.f.id] and "移除" or "追加")
+          else
+            pcall(files.select, r.f.id)
+          end
         end
       else
-        dx_sel = -1
+        local ids = files.selected and files.selected() or {}
+        if #ids > 0 then pcall(files.select, ids, "移除") end
       end
     end
     render(view, draw, files)
     return
   end
   if ev.type == "right_click" then
-    dx_sel = -1
-    render(view, draw, files)
+    if not inBar and cy >= BAR_H + 12 then
+      local idx = rowAt(cy)
+      if idx > 0 then
+        local r = dx_rows[idx]
+        if r.kind == "f" and r.f then
+          if files.menu then pcall(files.menu, r.f.id, ev.x, ev.y) end
+          render(view, draw, files)
+        end
+      end
+    end
+    return
+  end
+  if ev.type == "dblclick" then
+    if not inBar and cy >= BAR_H + 12 then
+      local idx = rowAt(cy)
+      if idx > 0 then
+        local r = dx_rows[idx]
+        -- 目录行的单击已经负责展开/收起；双击不再重复切换，避免“展开后又收起”
+        if r.kind == "f" and r.f and files.open then
+          pcall(files.open, r.f.id)
+        end
+      end
+    end
     return
   end
 end

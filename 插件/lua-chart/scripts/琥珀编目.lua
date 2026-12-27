@@ -1,8 +1,7 @@
 -- 琥珀编目：@图表:琥珀编目.lua
 -- 暖色编辑风格的精密文件清单（默认列表的替代样式）：实时虚拟列表按引擎结果顺序只取可见行
--- 交互：滚轮/拖动实时浏览全部结果，点行选中并刷新右侧预览，右键取消选择
+-- 交互：滚轮/拖动实时浏览全部结果，点行选中并刷新右侧预览，双击打开，右键菜单
 
-amber_sel = amber_sel or 0
 amber_hover = amber_hover or 0
 amber_total = amber_total or -1
 
@@ -86,6 +85,7 @@ end
 local function render(view, draw)
   local w, h = view.width, view.height or 0
   local sy = view.scrollY or 0
+  local selSet = files.selectedSet and files.selectedSet() or {}
   local n = math.max(0, amber_total)
   local c = tableCols(view)
   local innerW = w - PAD * 2
@@ -105,7 +105,7 @@ local function render(view, draw)
     draw.header.text(24, hy, fit("琥珀编目 · 全部 " .. fmt.num(n) .. " 项 · 实时读取", math.max(100, hw - 250)),
                      { size = "dim", color = "#FEF3C7" })
     if hw >= 480 then
-      draw.header.text(hw - 14, hy, "滚轮浏览 · 点行预览 · 右键取消", { size = "tiny", color = "#C7B8A5", align = "right" })
+      draw.header.text(hw - 14, hy, "滚轮浏览 · 点行预览 · 双击打开 · 右键菜单", { size = "tiny", color = "#C7B8A5", align = "right" })
     end
   end
 
@@ -146,7 +146,7 @@ local function render(view, draw)
       local f = files.get(i - 1, LIVE_FIELDS)
       if f then
         local ry = TABLE_TOP + (i - 1) * ROW_STEP - sy
-        local selected = (amber_sel ~= 0 and f.id == amber_sel)
+        local selected = (selSet[f.id] == true)
         local hov = (i == amber_hover)
         local rowW = c.rowW
         draw.rect(c.rowX, ry, rowW, ROW_H, { color = hov and "panel2" or "panel", radius = 10 })
@@ -167,9 +167,11 @@ local function render(view, draw)
         draw.rect(c.iconX, ry + 8, c.iconW, c.iconH, { color = catCol, alpha = 0.16, radius = 8 })
         draw.icon(f.id, c.iconX + 1, ry + 8, 30)
 
-        draw.text(c.nameX, ry + 5, fit(f.name or "", c.nameW), { size = "dim", color = "text" })
+        local kw = files.matches and files.matches(f.id) or nil
+        draw.text(c.nameX, ry + 5, fit(f.name or "", c.nameW),
+                  { size = "dim", color = "text", highlight = kw and kw.name or nil })
         draw.text(c.nameX, ry + 24, fit((f.folder and f.folder ~= "") and f.folder or "未知目录", c.nameW),
-                  { size = "tiny", color = "textDim" })
+                  { size = "tiny", color = "textDim", highlight = kw and kw.folder or nil })
 
         if isDir then
           draw.text(c.sizeRight, ry + 15, "—", { size = "dim", color = "textFaint", align = "right" })
@@ -202,9 +204,12 @@ local function render(view, draw)
     end
   end
 
-  -- ── 吸顶列头（滚过刊头后钉在视口顶部）──────────────────────
+  -- ── 吸顶列头（滚过刊头后钉在视口顶部；钉住后放固定层，滚动等待期不随旧帧位移）──
   local hy = HDR_Y - sy
-  if hy < 0 then hy = 0 end
+  if hy <= 0 then
+    hy = 0
+    draw.fixed()
+  end
   draw.rect(0, hy, w, HDR_H + 2, { color = "bg1" })
   draw.rect(PAD, hy, innerW, HDR_H, { color = "panel2", radius = 9 })
   draw.rect(PAD + 0.5, hy + 0.5, innerW - 1, HDR_H - 1, { color = "border", fill = false, width = 1, radius = 9 })
@@ -222,11 +227,11 @@ end
 function on_search(files, view, draw)
   amber_total = files.count()
   amber_hover = 0
-  amber_sel = 0
   render(view, draw)
 end
 
 function on_event(ev, view, draw)
+  if ev.scope and ev.scope ~= "block" then return end
   local n = math.max(0, amber_total)
   if ev.type == "scroll" or ev.type == "resize" then
     amber_hover = 0
@@ -253,20 +258,38 @@ function on_event(ev, view, draw)
     if idx > 0 then
       local f = files.get(idx - 1, LIVE_FIELDS)
       if f then
-        amber_sel = f.id
         amber_hover = idx
-        files.select(f.id)
+        if ev.ctrl then
+          local cur = files.selectedSet and files.selectedSet() or {}
+          pcall(files.select, f.id, cur[f.id] and "移除" or "追加")
+        else
+          pcall(files.select, f.id)
+        end
+        render(view, draw)
+      end
+    else
+      local ids = files.selected and files.selected() or {}
+      if #ids > 0 then pcall(files.select, ids, "移除") end
+      render(view, draw)
+    end
+    return
+  end
+  if ev.type == "right_click" then
+    local idx = rowAt(view, ev.y or 0, n)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f then
+        if files.menu then pcall(files.menu, f.id, ev.x, ev.y) end
         render(view, draw)
       end
     end
     return
   end
-  if ev.type == "right_click" then
-    if amber_sel ~= 0 then
-      local id = amber_sel
-      amber_sel = 0
-      files.select(id, "移除")
-      render(view, draw)
+  if ev.type == "dblclick" then
+    local idx = rowAt(view, ev.y or 0, n)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f and files.open then pcall(files.open, f.id) end
     end
     return
   end

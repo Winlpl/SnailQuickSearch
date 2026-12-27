@@ -1,13 +1,23 @@
 -- 文件表格：@图表:文件表格.lua
--- 实时虚拟明细表：按引擎结果索引现取可见行，真实系统图标 + 吸顶列头 + 悬停/选中高亮 + 点击预览
+-- 实时虚拟明细表：按引擎结果索引现取可见行，真实系统图标 + 顶部字段表头 + 悬停/选中高亮 + 单击预览 + 双击打开 + 右键菜单
+-- 用户设置页：插件详情页「脚本设置 · 文件表格.lua」可调行高、隔行底色（执行前压入全局 config / 同名全局变量）
+
+settings = {
+  { key = "rowHeight", type = "slider", label = "行高", desc = "每行文件占用的高度，数值越大越宽松。", default = 30, min = 24, max = 56, step = 2 },
+  { key = "zebra", type = "switch", label = "隔行底色", desc = "给偶数行铺一层浅底色，长列表更容易对齐。", default = true },
+}
+
 tb_total = tb_total or 0
 tb_hover = tb_hover or 0
-tb_sel = tb_sel or -1
 
-local HEADER_H = 30
-local ROW_H = 30
-local TOP = 8
+local TOP = 6
 local PAD_X = 14
+
+local function currentRowH()
+  local h = tonumber(config and config.rowHeight) or 30
+  if h < 24 then h = 24 elseif h > 56 then h = 56 end
+  return math.floor(h)
+end
 
 local function tableCols(view)
   local w = view.width
@@ -25,74 +35,70 @@ end
 local function render(view, draw, files)
   local w, h = view.width, view.height
   local sy = view.scrollY or 0
-  local contentH = math.min(1e9, TOP + HEADER_H + math.max(tb_total, 1) * ROW_H + 16)
+  local rh = currentRowH()
+  local showZebra = not (config and config.zebra == false)
+  local selSet = files.selectedSet and files.selectedSet() or {}
+  local contentH = math.min(1e9, TOP + math.max(tb_total, 1) * rh + 16)
   draw.viewport(contentH)
   draw.rect(0, 0, w, h, { color = "bg1" })
 
+  local nameX, nameW, sizeX, sizeW, timeX, timeW, rateX, rateW = tableCols(view)
   local hh = view.headerHeight or 0
   if hh > 0 then
     local hw = view.headerWidth or w
     local hy = math.max(2, math.floor((hh - 18) / 2))
-    draw.header.text(14, hy, "文件表格 · 共 " .. fmt.num(tb_total) .. " 项 · 实时读取",
-                     { size = "dim", color = "text" })
-    if hw >= 460 then
-      draw.header.text(hw - 14, hy, "点击行选中并预览 · 右键取消",
-                       { size = "dim", color = "textDim", align = "right" })
-    end
+    draw.header.rect(0, 0, hw, hh, { color = "panel2" })
     draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
+    draw.header.text(nameX, hy, "名称", { size = "dim", color = "textDim" })
+    draw.header.text(sizeX + sizeW, hy, "大小", { size = "dim", color = "textDim", align = "right" })
+    draw.header.text(timeX, hy, "修改时间", { size = "dim", color = "textDim" })
+    draw.header.text(rateX + rateW, hy, "评分", { size = "dim", color = "textDim", align = "right" })
   end
 
-  local nameX, nameW, sizeX, sizeW, timeX, timeW, rateX, rateW = tableCols(view)
-  local rowsTop = TOP + HEADER_H
+  local rowsTop = TOP
 
   if tb_total <= 0 then
     draw.text(w / 2, math.max(60, h / 2), "（没有结果）",
               { size = "dim", color = "textDim", align = "center" })
   else
-    local first = math.max(1, math.floor((sy - rowsTop) / ROW_H) + 1)
-    local last = math.min(tb_total, math.ceil((sy + h - rowsTop) / ROW_H) + 1)
+    local first = math.max(1, math.floor((sy - rowsTop) / rh) + 1)
+    local last = math.min(tb_total, math.ceil((sy + h - rowsTop) / rh) + 1)
     for i = first, last do
       local f = files.get(i - 1, "id,name,ext,size,mtime,rating")
       if not f then break end
-      local ry = rowsTop + (i - 1) * ROW_H - sy
-      local selected = (tb_sel == f.id)
+      local ry = rowsTop + (i - 1) * rh - sy
+      local selected = selSet[f.id] == true
       local hot = (tb_hover == i)
       if selected then
-        draw.rect(8, ry, w - 16, ROW_H - 2, { color = "accent", alpha = 0.18, radius = 6 })
-        draw.rect(8.5, ry + 0.5, w - 17, ROW_H - 3,
+        draw.rect(8, ry, w - 16, rh - 2, { color = "accent", alpha = 0.18, radius = 6 })
+        draw.rect(8.5, ry + 0.5, w - 17, rh - 3,
                   { color = "accent", fill = false, width = 1.2, radius = 6 })
       elseif hot then
-        draw.rect(8, ry, w - 16, ROW_H - 2, { color = "accent", alpha = 0.09, radius = 6 })
-        draw.rect(8.5, ry + 0.5, w - 17, ROW_H - 3,
+        draw.rect(8, ry, w - 16, rh - 2, { color = "accent", alpha = 0.09, radius = 6 })
+        draw.rect(8.5, ry + 0.5, w - 17, rh - 3,
                   { color = "borderStrong", fill = false, width = 1, radius = 6 })
-      elseif i % 2 == 0 then
-        draw.rect(8, ry, w - 16, ROW_H - 2, { color = "panel2", alpha = 0.55, radius = 6 })
+      elseif showZebra and i % 2 == 0 then
+        draw.rect(8, ry, w - 16, rh - 2, { color = "panel2", alpha = 0.55, radius = 6 })
       end
 
-      draw.icon(f.id, 16, ry + 5, 20)
+      local iy = ry + math.floor((rh - 20) / 2)
+      draw.icon(f.id, 16, iy, 20)
+      local kw = files.matches and files.matches(f.id) or nil
       local nameCol = selected and "accent" or "text"
-      draw.text(nameX, ry + 6, fmt.clip(f.name or "", math.max(40, nameW - 4)),
-                { size = "dim", color = nameCol })
-      draw.text(sizeX + sizeW, ry + 6, fmt.size(f.size or 0),
+      local ty = ry + math.floor((rh - 18) / 2)
+      draw.text(nameX, ty, fmt.clip(f.name or "", math.max(40, nameW - 4)),
+                { size = "dim", color = nameCol, highlight = kw and kw.name or nil })
+      draw.text(sizeX + sizeW, ty, fmt.size(f.size or 0),
                 { size = "dim", color = "textDim", align = "right" })
-      draw.text(timeX, ry + 6, fmt.time(f.mtime or 0),
+      draw.text(timeX, ty, fmt.time(f.mtime or 0),
                 { size = "dim", color = "textDim" })
       local rating = f.rating or 0
       local score = (rating > 0 and rating <= 100) and string.format("%.1f", rating / 10) or "-"
-      draw.text(rateX + rateW, ry + 6, score,
+      draw.text(rateX + rateW, ty, score,
                 { size = "dim", color = (rating > 0 and rating <= 100) and "warn" or "textFaint",
                   align = "right" })
     end
   end
-
-  -- 吸顶列头 (视口坐标固定在最上方，盖住滚上来的行)
-  draw.rect(0, TOP, w, HEADER_H, { color = "panel2" })
-  draw.line(0, TOP + HEADER_H - 0.5, w, TOP + HEADER_H - 0.5, { color = "border", width = 1 })
-  draw.rect(0, TOP - 8, w, 8, { color = "bg1" })
-  draw.text(PAD_X + 2, TOP + 6, "名称", { size = "dim", color = "textDim" })
-  draw.text(sizeX + sizeW, TOP + 6, "大小", { size = "dim", color = "textDim", align = "right" })
-  draw.text(timeX, TOP + 6, "修改时间", { size = "dim", color = "textDim" })
-  draw.text(rateX + rateW, TOP + 6, "评分", { size = "dim", color = "textDim", align = "right" })
 end
 
 function on_search(files, view, draw)
@@ -101,25 +107,36 @@ function on_search(files, view, draw)
   render(view, draw, files)
 end
 
+local function rowAt(ev, view)
+  local rowsTop = TOP
+  if (ev.y or 0) < rowsTop then return 0 end
+  local cy = (ev.y or 0) + (view.scrollY or 0)
+  local idx = math.floor((cy - rowsTop) / currentRowH()) + 1
+  if idx < 1 or idx > tb_total then return 0 end
+  return idx
+end
+
 function on_event(ev, view, draw)
-  if ev.type == "scroll" then
+  if ev.scope and ev.scope ~= "block" then return end
+  if ev.type == "scroll" or ev.type == "resize" then
     if tb_hover ~= 0 then tb_hover = 0 end
     render(view, draw, files)
     return
   end
   local sy = view.scrollY or 0
-  local rowsTop = TOP + HEADER_H
+  local rowsTop = TOP
+  local rh = currentRowH()
   if ev.type == "move" then
     if (ev.y or 0) < rowsTop then
       if tb_hover ~= 0 then tb_hover = 0; render(view, draw, files) end
       return
     end
     local cy = (ev.y or 0) + sy
-    if cy < rowsTop or cy >= rowsTop + tb_total * ROW_H then
+    if cy < rowsTop or cy >= rowsTop + tb_total * rh then
       if tb_hover ~= 0 then tb_hover = 0; render(view, draw, files) end
       return
     end
-    local idx = math.floor((cy - rowsTop) / ROW_H) + 1
+    local idx = math.floor((cy - rowsTop) / rh) + 1
     if idx > tb_total then idx = 0 end
     if idx ~= tb_hover then tb_hover = idx; render(view, draw, files) end
     return
@@ -130,23 +147,41 @@ function on_event(ev, view, draw)
   end
   if ev.type == "click" then
     if (ev.y or 0) < rowsTop then return end
-    local cy = (ev.y or 0) + sy
-    if cy >= rowsTop then
-      local idx = math.floor((cy - rowsTop) / ROW_H) + 1
-      if idx >= 1 and idx <= tb_total then
-        local f = files.get(idx - 1, "id")
-        if f then
-          tb_sel = f.id
-          files.select(f.id)
+    local idx = rowAt(ev, view)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f then
+        if ev.ctrl then
+          local cur = files.selectedSet and files.selectedSet() or {}
+          pcall(files.select, f.id, cur[f.id] and "移除" or "追加")
+        else
+          pcall(files.select, f.id)
         end
       end
+    else
+      local ids = files.selected and files.selected() or {}
+      if #ids > 0 then pcall(files.select, ids, "移除") end
     end
     render(view, draw, files)
     return
   end
   if ev.type == "right_click" then
-    tb_sel = -1
-    render(view, draw, files)
+    local idx = rowAt(ev, view)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f then
+        if files.menu then pcall(files.menu, f.id, ev.x, ev.y) end
+        render(view, draw, files)
+      end
+    end
+    return
+  end
+  if ev.type == "dblclick" then
+    local idx = rowAt(ev, view)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f and files.open then pcall(files.open, f.id) end
+    end
     return
   end
 end

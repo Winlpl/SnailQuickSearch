@@ -1,9 +1,8 @@
 -- 琉璃画廊：@图表:琉璃画廊.lua
 -- 视觉系卡片画廊（默认网格样式的替代样式）：实时虚拟网格只取可见卡片，底部详情停靠栏
--- 交互：滚轮/拖动实时浏览全部结果，悬停高亮，点击卡片选中并刷新右侧预览，右键取消
+-- 交互：滚轮/拖动实时浏览全部结果，悬停高亮，点击卡片选中并刷新右侧预览，双击打开，右键菜单
 
 glass_hover = glass_hover or 0
-glass_sel_id = glass_sel_id or 0
 glass_sel_idx = glass_sel_idx or 0
 glass_total = glass_total or 0
 
@@ -71,13 +70,16 @@ local function cardAt(view, x, y, total)
   return idx
 end
 
-local function drawDock(view, draw)
+local function drawDock(view, draw, selSet)
   local w, h = view.width, view.height or 0
   local dockY = h - DOCK_H
   draw.rect(0, dockY, w, DOCK_H, { color = "panel" })
   draw.line(0, dockY, w, dockY, { color = "border", width = 1 })
   local rec = nil
-  if glass_sel_idx > 0 then rec = files.get(glass_sel_idx - 1, LIVE_FIELDS) end
+  if glass_sel_idx > 0 then
+    local cand = files.get(glass_sel_idx - 1, LIVE_FIELDS)
+    if cand and selSet and selSet[cand.id] then rec = cand end
+  end
   if rec then
     local ext = string.lower(rec.ext or "")
     local isDir = rec.isdir and true or false
@@ -90,9 +92,11 @@ local function drawDock(view, draw)
     draw.icon(rec.id, tx + 2, ty + 2, 30)
     local metaW = math.min(260, math.max(120, math.floor(w * 0.38)))
     local nameW = math.max(60, w - 72 - 16 - metaW - 14)
-    draw.text(72, dockY + 10, fit(rec.name or "", nameW), { size = "dim", color = "text" })
+    local rkw = files.matches and files.matches(rec.id) or nil
+    draw.text(72, dockY + 10, fit(rec.name or "", nameW),
+              { size = "dim", color = "text", highlight = rkw and rkw.name or nil })
     draw.text(72, dockY + 28, fit((rec.folder and rec.folder ~= "") and rec.folder or "未知目录", nameW),
-              { size = "tiny", color = "textDim" })
+              { size = "tiny", color = "textDim", highlight = rkw and rkw.folder or nil })
     local meta1 = (isDir and "文件夹" or fmt.size(rec.size or 0)) .. " · " .. fmt.time(rec.mtime or 0, "%Y-%m-%d %H:%M")
     local rating = rec.rating or 0
     if rating > 0 and rating <= 100 then meta1 = meta1 .. " · ★ " .. string.format("%.1f", rating / 10) end
@@ -101,7 +105,7 @@ local function drawDock(view, draw)
   else
     draw.circle(31, dockY + DOCK_H / 2, 12, { color = "#8B5CF6", alpha = 0.16 })
     draw.circle(31, dockY + DOCK_H / 2, 4, { color = "#8B5CF6", alpha = 0.9 })
-    draw.text(52, dockY + 22, fit("实时读取当前结果 · 点击卡片预览 · 右键取消选择", math.max(80, w - 72)),
+    draw.text(52, dockY + 22, fit("实时读取当前结果 · 点击卡片预览 · 双击打开 · 右键菜单", math.max(80, w - 72)),
               { size = "tiny", color = "textDim" })
   end
 end
@@ -109,6 +113,7 @@ end
 local function render(view, draw)
   local w, h = view.width, view.height or 0
   local sy = view.scrollY or 0
+  local selSet = files.selectedSet and files.selectedSet() or {}
   local cols, cardW = gridGeom(w)
   local n = math.max(0, glass_total)
   local rowCount = math.ceil(n / cols)
@@ -130,7 +135,7 @@ local function render(view, draw)
                      fit("琉璃画廊 · 全部 " .. fmt.num(n) .. " 项 · 实时读取", math.max(100, hw - 250)),
                      { size = "dim", color = "#EDE9FE" })
     if hw >= 480 then
-      draw.header.text(hw - 14, hy, "点卡片预览 · 右键取消", { size = "tiny", color = "#A5B4FC", align = "right" })
+      draw.header.text(hw - 14, hy, "点卡片预览 · 双击打开 · 右键菜单", { size = "tiny", color = "#A5B4FC", align = "right" })
     end
   end
 
@@ -169,7 +174,7 @@ local function render(view, draw)
         if f then
           local x = PAD + ci * (cardW + CARD_GAP)
           local hov = (idx == glass_hover)
-          local selected = (glass_sel_id ~= 0 and f.id == glass_sel_id)
+          local selected = (selSet[f.id] == true)
           draw.rect(x, ry, cardW, CARD_H, { color = hov and "panel2" or "panel", radius = 14 })
           if selected then
             draw.rect(x, ry, cardW, CARD_H, { color = "#8B5CF6", alpha = 0.11, radius = 14 })
@@ -210,9 +215,11 @@ local function render(view, draw)
                       { size = "tiny", color = "#FDE68A", align = "right" })
           end
 
-          draw.text(x + 12, ry + 84, fit(f.name or "", cardW - 24), { size = "dim", color = "text" })
+          local kw = files.matches and files.matches(f.id) or nil
+          draw.text(x + 12, ry + 84, fit(f.name or "", cardW - 24),
+                    { size = "dim", color = "text", highlight = kw and kw.name or nil })
           draw.text(x + 12, ry + 102, fit((f.folder and f.folder ~= "") and f.folder or "未知目录", cardW - 24),
-                    { size = "tiny", color = "textDim" })
+                    { size = "tiny", color = "textDim", highlight = kw and kw.folder or nil })
 
           draw.text(x + 12, ry + 124, isDir and "文件夹" or fmt.size(f.size or 0), { size = "tiny", color = "textDim" })
           local timeTxt = fmt.time(f.mtime or 0, cardW < 190 and "%m-%d" or "%m-%d %H:%M")
@@ -234,18 +241,20 @@ local function render(view, draw)
     end
   end
 
-  drawDock(view, draw)
+  -- 底部信息 dock 放固定层：滚动等待新帧时卡片预平移，dock 保持不动不闪烁
+  draw.fixed()
+  drawDock(view, draw, selSet)
 end
 
 function on_search(files, view, draw)
   glass_total = files.count()
   glass_hover = 0
-  glass_sel_id = 0
   glass_sel_idx = 0
   render(view, draw)
 end
 
 function on_event(ev, view, draw)
+  if ev.scope and ev.scope ~= "block" then return end
   local n = math.max(0, glass_total)
   if ev.type == "scroll" or ev.type == "resize" then
     glass_hover = 0
@@ -272,22 +281,43 @@ function on_event(ev, view, draw)
     if idx > 0 then
       local f = files.get(idx - 1, LIVE_FIELDS)
       if f then
-        glass_sel_id = f.id
-        glass_sel_idx = idx
         glass_hover = idx
-        files.select(f.id)
+        if ev.ctrl then
+          local cur = files.selectedSet and files.selectedSet() or {}
+          pcall(files.select, f.id, cur[f.id] and "移除" or "追加")
+        else
+          pcall(files.select, f.id)
+        end
+        local cur = files.selectedSet and files.selectedSet() or {}
+        if cur[f.id] then glass_sel_idx = idx elseif glass_sel_idx == idx then glass_sel_idx = 0 end
+        render(view, draw)
+      end
+    else
+      local ids = files.selected and files.selected() or {}
+      if #ids > 0 then pcall(files.select, ids, "移除") end
+      glass_sel_idx = 0
+      render(view, draw)
+    end
+    return
+  end
+  if ev.type == "right_click" then
+    local idx = cardAt(view, ev.x or 0, ev.y or 0, n)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f then
+        if files.menu then pcall(files.menu, f.id, ev.x, ev.y) end
+        local cur = files.selectedSet and files.selectedSet() or {}
+        if cur[f.id] then glass_sel_idx = idx elseif glass_sel_idx == idx then glass_sel_idx = 0 end
         render(view, draw)
       end
     end
     return
   end
-  if ev.type == "right_click" then
-    if glass_sel_id ~= 0 then
-      local id = glass_sel_id
-      glass_sel_id = 0
-      glass_sel_idx = 0
-      files.select(id, "移除")
-      render(view, draw)
+  if ev.type == "dblclick" then
+    local idx = cardAt(view, ev.x or 0, ev.y or 0, n)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f and files.open then pcall(files.open, f.id) end
     end
     return
   end

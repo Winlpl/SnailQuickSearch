@@ -1,10 +1,9 @@
 -- 大小分布：@图表:大小分布.lua
--- 全量 8 档大小分桶（宿主原生扫描，不采样）+ 悬停提示 + 点击柱形下钻 + 点击文件预览
+-- 全量 8 档大小分桶（宿主原生扫描，不采样）+ 悬停提示 + 点击柱形下钻 + 点击文件预览 + 双击打开 + 右键菜单
 sz_metric = sz_metric or "文件数"
 sz_buckets = sz_buckets or {}
 sz_sel = sz_sel or 0
 sz_hover = sz_hover or 0
-sz_selId = sz_selId or -1
 sz_hoverRow = sz_hoverRow or 0
 sz_total = sz_total or 0
 sz_files = sz_files or 0
@@ -36,6 +35,7 @@ end
 local function render(view, draw)
   local w, h = view.width, view.height
   local sy = view.scrollY or 0
+  local selSet = files and files.selectedSet and files.selectedSet() or {}
   draw.rect(0, -3000, w, 10000, { color = "bg1" })
   local bs = sz_buckets
   local sel = bs[sz_sel]
@@ -49,7 +49,7 @@ local function render(view, draw)
           " 个 · 合计 " .. fmt.size(sz_sum), math.max(80, hw - 260)),
       { size = "dim", color = "text" })
     if hw >= 460 then
-      draw.header.text(hw - 14, hy, "悬停看统计 · 点击柱形下钻 · 点击文件预览",
+      draw.header.text(hw - 14, hy, "点击柱形下钻 · 单击预览 · 双击打开 · 右键菜单",
                        { size = "dim", color = "textDim", align = "right" })
     end
     draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
@@ -130,7 +130,7 @@ local function render(view, draw)
     local topList = sel.top or {}
     for i, f in ipairs(topList) do
       local ry = listTop + (i - 1) * ROW_H
-      local selected = (sz_selId == f.id)
+      local selected = (selSet[f.id] == true)
       local hot = (sz_hoverRow == i)
       if selected then
         draw.rect(10, ry, w - 20, ROW_H - 2, { color = "accent", alpha = 0.18, radius = 6 })
@@ -144,8 +144,10 @@ local function render(view, draw)
         draw.rect(10, ry, w - 20, ROW_H - 2, { color = "panel2", alpha = 0.55, radius = 6 })
       end
       draw.icon(f.id, 18, ry + 4, 20)
+      local kw = files.matches and files.matches(f.id) or nil
       draw.text(44, ry + 5, string.format("%d. %s", i, fit(f.name or "", math.max(60, w - 190))),
-                { size = "dim", color = selected and "accent" or "text" })
+                { size = "dim", color = selected and "accent" or "text",
+                  highlight = kw and kw.name or nil })
       draw.text(w - 22, ry + 5, fmt.size(f.size or 0), { size = "dim", color = "textDim", align = "right" })
     end
   else
@@ -156,7 +158,7 @@ local function render(view, draw)
   local contentH = math.max(listTop + (sel and #(sel.top or {}) or 0) * ROW_H + 52, 340)
   draw.content(contentH)
   draw.rect(0, sy + h - 30, w, 30, { color = "bg1" })
-  draw.text(20, sy + h - 24, sz_msg ~= "" and sz_msg or "滚轮查看 · 点击柱形下钻 · 点击文件预览 · 右键取消",
+  draw.text(20, sy + h - 24, sz_msg ~= "" and sz_msg or "滚轮查看 · 点击柱形下钻 · 单击预览 · 双击打开 · 右键菜单",
             { size = "dim", color = "textDim" })
 end
 
@@ -179,14 +181,14 @@ function on_search(files, view, draw)
   end
   sz_hover = 0
   sz_sel = 0
-  sz_selId = -1
   sz_hoverRow = 0
   sz_msg = "全量统计完成：" .. fmt.num(sz_total) .. " 项（文件 " .. fmt.num(sz_files) .. " 个）"
   render(view, draw)
 end
 
 function on_event(ev, view, draw)
-  if ev.type == "scroll" then render(view, draw); return end
+  if ev.scope and ev.scope ~= "block" then return end
+  if ev.type == "scroll" or ev.type == "resize" then render(view, draw); return end
   if ev.type == "change" and ev.id == "sz_metric" then
     sz_metric = ev.value
     sz_msg = "指标切换：" .. ev.value
@@ -220,14 +222,14 @@ function on_event(ev, view, draw)
     if #sz_buckets > 0 and ev.y >= top - 12 and ev.y <= bottom + 26 then
       local idx = bucketAt(view, ev.x)
       if idx > 0 then
+        local hadIds = files.selected and files.selected() or {}
+        if #hadIds > 0 then pcall(files.select, hadIds, "移除") end
         if sz_sel == idx then
           sz_sel = 0
-          sz_selId = -1
-          sz_msg = "取消选中 " .. sz_buckets[idx].name
+          sz_msg = "收起 " .. sz_buckets[idx].name
         else
           sz_sel = idx
           sz_hover = idx
-          sz_selId = -1
           sz_hoverRow = 0
           local b = sz_buckets[idx]
           sz_msg = "选中 " .. b.name .. "：" .. fmt.num(b.n) .. " 个文件 · " .. fmt.size(b.size)
@@ -238,21 +240,46 @@ function on_event(ev, view, draw)
       local topList = sz_buckets[sz_sel] and sz_buckets[sz_sel].top or {}
       if idx >= 1 and idx <= #topList then
         local it = topList[idx]
-        sz_selId = it.id
         sz_msg = "选中 " .. (it.name or "") .. " · " .. fmt.size(it.size or 0)
-        if it.id then files.select(it.id) end
+        if it.id then
+          if ev.ctrl then
+            local cur = files.selectedSet and files.selectedSet() or {}
+            pcall(files.select, it.id, cur[it.id] and "移除" or "追加")
+          else
+            pcall(files.select, it.id)
+          end
+        end
+      else
+        local ids = files.selected and files.selected() or {}
+        if #ids > 0 then pcall(files.select, ids, "移除") end
       end
     end
     render(view, draw)
     return
   end
   if ev.type == "right_click" then
-    sz_sel = 0
-    sz_hover = 0
-    sz_selId = -1
-    sz_hoverRow = 0
-    sz_msg = "已取消柱形下钻"
-    render(view, draw)
+    if sz_sel > 0 and sz_listTop > 0 and ev.y >= sz_listTop then
+      local idx = math.floor((ev.y - sz_listTop) / ROW_H) + 1
+      local topList = sz_buckets[sz_sel] and sz_buckets[sz_sel].top or {}
+      if idx >= 1 and idx <= #topList then
+        local it = topList[idx]
+        if it.id and files.menu then pcall(files.menu, it.id, ev.x, ev.y) end
+        render(view, draw)
+        return
+      end
+    end
+    -- 柱形区 / 空白处右键：不改变现有选中
+    return
+  end
+  if ev.type == "dblclick" then
+    if sz_sel > 0 and sz_listTop > 0 and ev.y >= sz_listTop then
+      local idx = math.floor((ev.y - sz_listTop) / ROW_H) + 1
+      local topList = sz_buckets[sz_sel] and sz_buckets[sz_sel].top or {}
+      if idx >= 1 and idx <= #topList then
+        local it = topList[idx]
+        if it.id and files.open then pcall(files.open, it.id) end
+      end
+    end
     return
   end
 end

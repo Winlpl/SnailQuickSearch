@@ -1,7 +1,6 @@
 -- 文件卡片：@图表:文件卡片.lua
--- 实时虚拟卡片网格：按引擎结果索引现取可见项，真实系统图标 + 悬停高亮 + 选中态 + 点击预览
+-- 实时虚拟卡片网格：按引擎结果索引现取可见项，真实系统图标 + 悬停/选中高亮 + 单击预览 + 双击打开 + 右键菜单
 card_total = card_total or 0
-card_sel = card_sel or -1
 card_hover = card_hover or 0
 
 local PAD, GAP, CARD_H, TOP = 18, 12, 88, 14
@@ -33,6 +32,7 @@ end
 local function render(view, draw, files)
   local w, h = view.width, view.height
   local sy = view.scrollY or 0
+  local selSet = files.selectedSet and files.selectedSet() or {}
   local cols, cardW = gridGeom(view)
   local rows = math.ceil(card_total / cols)
   local contentH = math.min(1e9, TOP + rows * (CARD_H + GAP) + 16)
@@ -46,7 +46,7 @@ local function render(view, draw, files)
     draw.header.text(14, hy, "文件卡片 · 共 " .. fmt.num(card_total) .. " 项 · 实时读取",
                      { size = "dim", color = "text" })
     if hw >= 460 then
-      draw.header.text(hw - 14, hy, "滚轮浏览 · 点击卡片选中并预览 · 右键取消",
+      draw.header.text(hw - 14, hy, "单击选中预览 · 双击打开 · 右键菜单",
                        { size = "dim", color = "textDim", align = "right" })
     end
     draw.header.line(0, hh - 0.5, hw, hh - 0.5, { color = "border", width = 1 })
@@ -69,7 +69,7 @@ local function render(view, draw, files)
       if not f then break end
       local x = PAD + ci * (cardW + GAP)
       local hot = (card_hover == idx)
-      local selected = (card_sel == f.id)
+      local selected = selSet[f.id] == true
 
       draw.rect(x, y, cardW, CARD_H, { color = "panel2", radius = 12 })
       if hot or selected then
@@ -78,6 +78,9 @@ local function render(view, draw, files)
         draw.rect(x + 0.5, y + 0.5, cardW - 1, CARD_H - 1,
                   { color = selected and "accent" or "borderStrong", fill = false,
                     width = selected and 1.8 or 1.1, radius = 12 })
+        if selected then
+          draw.rect(x + 1, y + 18, 3, CARD_H - 36, { color = "accent", radius = 1.5 })
+        end
       else
         draw.rect(x + 0.5, y + 0.5, cardW - 1, CARD_H - 1,
                   { color = "border", fill = false, width = 1, radius = 12 })
@@ -95,9 +98,10 @@ local function render(view, draw, files)
       local hasScore = (rating > 0 and rating <= 100)
       if hasScore then textW = cardW - 68 - 60 end
 
+      local kw = files.matches and files.matches(f.id) or nil
       local nameCol = selected and "accent" or (hot and "text" or "text")
       draw.text(tx, y + 13, fmt.clip(f.name or "", math.max(40, textW)),
-                { size = "dim", color = nameCol })
+                { size = "dim", color = nameCol, highlight = kw and kw.name or nil })
 
       local kind = "文件"
       if f.isdir then
@@ -126,8 +130,9 @@ function on_search(files, view, draw)
 end
 
 function on_event(ev, view, draw)
+  if ev.scope and ev.scope ~= "block" then return end
   local files = files
-  if ev.type == "scroll" then
+  if ev.type == "scroll" or ev.type == "resize" then
     if card_hover ~= 0 then card_hover = 0 end
     render(view, draw, files)
     return
@@ -152,18 +157,37 @@ function on_event(ev, view, draw)
     if idx > 0 then
       local f = files.get(idx - 1, "id")
       if f then
-        card_sel = f.id
-        files.select(f.id)
+        if ev.ctrl then
+          local cur = files.selectedSet and files.selectedSet() or {}
+          pcall(files.select, f.id, cur[f.id] and "移除" or "追加")
+        else
+          pcall(files.select, f.id)
+        end
       end
     else
-      card_sel = -1
+      local ids = files.selected and files.selected() or {}
+      if #ids > 0 then pcall(files.select, ids, "移除") end
     end
     render(view, draw, files)
     return
   end
   if ev.type == "right_click" then
-    card_sel = -1
-    render(view, draw, files)
+    local idx = idxAt(view, ev.x, ev.y)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f then
+        if files.menu then pcall(files.menu, f.id, ev.x, ev.y) end
+        render(view, draw, files)
+      end
+    end
+    return
+  end
+  if ev.type == "dblclick" then
+    local idx = idxAt(view, ev.x, ev.y)
+    if idx > 0 then
+      local f = files.get(idx - 1, "id")
+      if f and files.open then pcall(files.open, f.id) end
+    end
     return
   end
 end
