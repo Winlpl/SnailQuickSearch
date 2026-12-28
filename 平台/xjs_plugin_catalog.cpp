@@ -54,6 +54,7 @@ QJsonArray PluginHost::ListJson() const {
         o.insert(QStringLiteral("名称"), e->name);
         o.insert(QStringLiteral("版本"), e->version);
         o.insert(QStringLiteral("作者"), e->author);
+        o.insert(QStringLiteral("官方"), e->official);
         o.insert(QStringLiteral("简介"), e->desc);
         o.insert(QStringLiteral("类型"), e->type);
         o.insert(QStringLiteral("启用"), e->enabled);
@@ -75,6 +76,7 @@ QJsonObject PluginHost::StateJson(const QString& id) const {
         o.insert(QStringLiteral("名称"), e->name);
         o.insert(QStringLiteral("版本"), e->version);
         o.insert(QStringLiteral("作者"), e->author);
+        o.insert(QStringLiteral("官方"), e->official);
         o.insert(QStringLiteral("简介"), e->desc);
         o.insert(QStringLiteral("类型"), e->type);
         o.insert(QStringLiteral("错误"), e->error);

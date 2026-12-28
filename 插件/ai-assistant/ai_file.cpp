@@ -20,35 +20,61 @@
  * 不碰引擎/宿主/UI。工具结果一律遵守"省略数恒给精确值"口径。
  */
 #include "ai_assistant.h"
+#ifdef _WIN32
 #include <shellapi.h>    /* SHFileOperationW (删除=回收站 FOF_ALLOWUNDO) */
 #include <wincodec.h>    /* WIC (read_image 解码/缩放/重编码) */
 #include <wrl/client.h>  /* ComPtr (WIC/Shell COM 接口指针管理) */
 #include <exdisp.h>      /* IShellWindows/IWebBrowser2 (list_explorer_windows 枚举) */
+#endif
+#include <QBuffer>
+#include <QDateTime>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QImageReader>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QString>
+#include <filesystem>
 #include <functional>
 
 /* ==================== 通用小工具 ==================== */
 
 /* 绝对路径且无通配/非法字符 (防相对路径落错目录、防 SHFileOperation 通配展开) */
 bool FilePathOk(const std::wstring& p) {
-    if (p.size() < 3 || p.size() > 1024) return false;
+    if (p.size() < 2 || p.size() > 1024) return false;
+#ifdef _WIN32
+    if (p.size() < 3) return false;
     bool abs = (p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) || (p.rfind(L"\\\\", 0) == 0);
     if (!abs) return false;
     for (wchar_t c : p)
         if (c < 0x20 || wcschr(L"<>|\"?*", c)) return false;
+#else
+    if (p[0] != L'/') return false;
+    for (wchar_t c : p)
+        if (c < 0x20) return false;
+#endif
     return true;
 }
 
-static std::wstring NormSlash(std::wstring p) {   /* 正斜杠归一 (UNC 的 \\ 不受影响) + 去尾分隔符 */
+static std::wstring NormSlash(std::wstring p) {   /* 分隔符归一 + 去尾分隔符 */
+#ifdef _WIN32
     for (auto& c : p) if (c == L'/') c = L'\\';
-    /* 尾随 '\' 剥掉 (盘根 "C:\" 与 UNC 根除外): 带尾分隔符时 FileNameOf 返回空串 =
-       copy/move 的"目标已存在"误报 + SHFileOperation 按"作用于目录内容"语义平铺,
-       rename 的 from 同失真 (三路共用此归一, 一处收口) */
     while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+#else
+    while (p.size() > 1 && p.back() == L'/') p.pop_back();
+#endif
     return p;
 }
 
 static std::wstring FileNameOf(const std::wstring& p) {   /* 末段名 (无分隔符 = 原样) */
+#ifdef _WIN32
     size_t s = p.find_last_of(L'\\');
+#else
+    size_t s = p.find_last_of(L'/');
+#endif
     return s == std::wstring::npos ? p : p.substr(s + 1);
 }
 
@@ -65,31 +91,6 @@ static std::wstring ExtLowerOf(const std::wstring& p) {
 static size_t Utf8Floor(const std::string& s, size_t pos) {
     while (pos > 0 && (unsigned char)s[pos] >= 0x80 && (unsigned char)s[pos] < 0xC0) pos--;
     return pos;
-}
-
-static bool AiReadWholeFile(const std::wstring& path, size_t cap, std::string* out, std::wstring* err) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        *err = GetLastError() == ERROR_FILE_NOT_FOUND ? L"文件不存在" : L"无法打开文件 (被占用或无权限)";
-        return false;
-    }
-    LARGE_INTEGER sz;
-    bool ok = GetFileSizeEx(h, &sz) != FALSE && sz.QuadPart >= 0 && (unsigned long long)sz.QuadPart <= cap;
-    if (ok) {
-        out->resize((size_t)sz.QuadPart);
-        DWORD rd = 0;
-        ok = sz.QuadPart == 0 ||
-             (ReadFile(h, &(*out)[0], (DWORD)out->size(), &rd, NULL) && rd == (DWORD)sz.QuadPart);
-        if (ok) out->resize(rd);
-        if (!ok) *err = L"读取失败 (磁盘错误或文件被截断)";
-    } else {
-        wchar_t mb[96];
-        swprintf(mb, 96, L"文件超过 %.0f MB 读取上限", cap / 1048576.0);
-        *err = mb;
-    }
-    CloseHandle(h);
-    return ok;
 }
 
 /* 工具参数 ids[] + paths[] + path → 绝对路径清单 (反斜杠归一/去重; id 经 xjs_db_GetPath)。
@@ -640,7 +641,7 @@ static bool AiOfficeExtract(const std::wstring& path, const std::wstring& ext,
     const size_t cap = 512 * 1024;
     *truncOut = false;
     std::string raw;
-    if (!AiReadWholeFile(path, 64ull * 1024 * 1024, &raw, err)) return false;
+    if (!AiReadWholeFile(path, &raw, 64ull * 1024 * 1024, err)) return false;
     std::vector<AiZipEnt> ents;
     if (!AiZipOpen(raw, &ents, err)) {
         if (raw.size() >= 4 && (unsigned char)raw[0] == 0xD0 && (unsigned char)raw[1] == 0xCF &&
@@ -798,10 +799,8 @@ std::wstring FileOpPrepare(const Jv& v, AiFileOp* op) {
 
     if (op->action == 0 || op->action == 1) {   /* copy/move: target = 目标目录 */
         op->target = NormSlash(TrimW(v.S(L"target")));
-        while (op->target.size() > 3 && op->target.back() == L'\\') op->target.pop_back();
         if (!FilePathOk(op->target)) return L"target 必须是目标目录的合法绝对路径";
-        DWORD at = GetFileAttributesW(op->target.c_str());
-        if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY))
+        if (!AiPathIsDir(op->target))
             return L"目标目录不存在: " + op->target;
         op->summary = (op->action == 0 ? L"复制 " : L"移动 ") + std::to_wstring(op->items.size()) +
                       L" 项 → " + op->target + (op->overwrite ? L" (覆盖已存在)" : L"");
@@ -818,7 +817,11 @@ std::wstring FileOpPrepare(const Jv& v, AiFileOp* op) {
     bool unc = false;   /* 网络共享路径没有回收站: FOF_ALLOWUNDO 对 UNC 无效 = 实为永久删除,
                            确认卡必须如实说 (曾一律承诺"移入回收站") */
     for (auto& ip : op->items)
+#ifdef _WIN32
         if (ip.size() >= 2 && ip[0] == L'\\' && ip[1] == L'\\') { unc = true; break; }
+#else
+        if (ip.size() >= 2 && ip[0] == L'/' && ip[1] == L'/') { unc = true; break; }
+#endif
     op->summary = (op->permanent ? L"彻底删除 " : L"删除 ") + std::to_wstring(op->items.size()) +
                   L" 项" + (op->permanent ? L" ⚠"
                                           : (unc ? L" ⚠ (网络路径无法进回收站, 将直接删除)" : L" (移入回收站)"));
@@ -835,8 +838,66 @@ std::wstring FileOpPrepare(const Jv& v, AiFileOp* op) {
     return L"";
 }
 
-/* 单项 SHFileOperation (静默+不弹错误框; 确认已由权限档/询问卡完成) */
+#ifndef _WIN32
+#ifndef FO_MOVE
+#define FO_MOVE 1
+#define FO_COPY 2
+#define FO_DELETE 3
+#endif
+static bool PosixRemovePath(const QString& p) {
+    const QFileInfo fi(p);
+    if (!fi.exists() && !fi.isSymLink()) return true;
+    if (fi.isDir() && !fi.isSymLink()) return QDir(p).removeRecursively();
+    return QFile::remove(p);
+}
+static bool PosixCopyRec(const QString& src, const QString& dst) {
+    const QFileInfo fi(src);
+    if (fi.isDir() && !fi.isSymLink()) {
+        if (!QDir().mkpath(dst)) return false;
+        const QFileInfoList list = QDir(src).entryInfoList(
+            QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
+        for (const QFileInfo& e : list) {
+            if (!PosixCopyRec(e.absoluteFilePath(), QDir(dst).filePath(e.fileName()))) return false;
+        }
+        return true;
+    }
+    if (!QDir().mkpath(QFileInfo(dst).absolutePath())) return false;
+    if (QFileInfo::exists(dst) || QFileInfo(dst).isSymLink()) PosixRemovePath(dst);
+    return QFile::copy(src, dst);
+}
+static bool PosixMoveToTrash(const QString& p, QString* why) {
+    if (QFile::moveToTrash(p)) return true;
+#if defined(__linux__)
+    const QString gio = QStandardPaths::findExecutable(QStringLiteral("gio"));
+    if (!gio.isEmpty()) {
+        QProcess pr;
+        pr.start(gio, {QStringLiteral("trash"), p});
+        if (pr.waitForStarted(3000) && pr.waitForFinished(8000) &&
+            pr.exitStatus() == QProcess::NormalExit && pr.exitCode() == 0)
+            return true;
+    }
+#endif
+#if defined(__APPLE__)
+    const QString trash = QDir::homePath() + QStringLiteral("/.Trash");
+    QDir().mkpath(trash);
+    const QString base = QFileInfo(p).fileName();
+    QString dst = QDir(trash).filePath(base);
+    for (int n = 1; QFileInfo::exists(dst); n++)
+        dst = QDir(trash).filePath(base + QStringLiteral(" ") + QString::number(n));
+    std::error_code ec;
+    std::filesystem::rename(std::filesystem::path(p.toStdWString()),
+                            std::filesystem::path(dst.toStdWString()), ec);
+    if (!ec) return true;
+    if (PosixCopyRec(p, dst) && PosixRemovePath(p)) return true;
+#endif
+    if (why) *why = QStringLiteral("系统回收站不可用");
+    return false;
+}
+#endif /* !_WIN32 */
+
+/* 单项文件操作 (静默+不弹错误框; 确认已由权限档/询问卡完成) */
 static std::wstring ShOpOne(UINT func, const std::wstring& from, const std::wstring& to, bool allowUndo) {
+#ifdef _WIN32
     std::wstring f = from;
     f.push_back(L'\0');
     SHFILEOPSTRUCTW fo;
@@ -865,9 +926,37 @@ static std::wstring ShOpOne(UINT func, const std::wstring& from, const std::wstr
             swprintf(mb, 64, L"系统拒绝 (代码 %d)", rc);
             return mb;
     }
+#else
+    const QString fromQ = QString::fromStdWString(from);
+    const QString toQ = QString::fromStdWString(to);
+    if (func == FO_DELETE) {
+        if (allowUndo) {
+            QString why;
+            if (PosixMoveToTrash(fromQ, &why)) return L"";
+            return L"移入回收站失败: " + why.toStdWString();
+        }
+        if (PosixRemovePath(fromQ) && !QFileInfo::exists(fromQ)) return L"";
+        return L"删除失败 (被占用或无权限)";
+    }
+    if (func == FO_MOVE) {
+        if (QFileInfo::exists(toQ) || QFileInfo(toQ).isSymLink()) PosixRemovePath(toQ);
+        std::error_code ec;
+        std::filesystem::rename(std::filesystem::path(fromQ.toStdWString()),
+                                std::filesystem::path(toQ.toStdWString()), ec);
+        if (!ec) return L"";
+        if (PosixCopyRec(fromQ, toQ)) {
+            if (PosixRemovePath(fromQ)) return L"";
+            return L"移动后清理源失败";
+        }
+        return L"移动失败 (被占用或无权限)";
+    }
+    if (!PosixCopyRec(fromQ, toQ)) return L"复制失败 (目标不可写或无权限)";
+    return L"";
+#endif
 }
 
 static std::wstring MkdirDeep(const std::wstring& path) {
+#ifdef _WIN32
     /* UNC (\\server\share\...) 不能逐级建: "\\server\" 不是可创建目录, CreateDirectoryW
        报 ERROR_INVALID_NAME — 服务器/共享必须已存在, 直接对完整路径建一次 */
     if (path.rfind(L"\\\\", 0) == 0) {
@@ -888,6 +977,10 @@ static std::wstring MkdirDeep(const std::wstring& path) {
     if (!CreateDirectoryW(path.c_str(), NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
         return L"无法创建 " + path + L" (错误码 " + std::to_wstring(GetLastError()) + L")";
     return L"";
+#else
+    if (QDir().mkpath(QString::fromStdWString(path))) return L"";
+    return L"无法创建 " + path + L" (目录不存在或无写入权限)";
+#endif
 }
 
 /* 执行 (worker 线程; j 仅用于逐项间 abort 检查)。部分失败不算工具失败 —
@@ -911,15 +1004,19 @@ std::wstring FileOpExecute(AiJob* j, const AiFileOp& op, AiToolStep* st) {
      * 无变化不执行、不计成功、不留记录, 单独计 unchanged 让模型如实告知"本就是目标状态"。 */
     auto samePath = [](const std::wstring& a, const std::wstring& b) {
         if (a.size() != b.size()) return false;
+#ifdef _WIN32
         for (size_t i = 0; i < a.size(); i++)
             if (towlower(a[i]) != towlower(b[i])) return false;
         return true;
+#else
+        return a == b;
+#endif
     };
     auto abortHit = [&]() {
         return InterlockedCompareExchange(&j->abort, 0, 0) != 0;
     };
     if (op.action == 4) {   /* mkdir */
-        if (GetFileAttributesW(op.target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (AiPathExists(op.target)) {
             st->top.push_back(op.target);
             fail1(4, L"", op.target, L"已存在同名文件/目录");
         } else {
@@ -932,7 +1029,7 @@ std::wstring FileOpExecute(AiJob* j, const AiFileOp& op, AiToolStep* st) {
             if (abortHit()) { fail1(2, pr.first, pr.second, L"已停止 (该调用被用户中止, 未执行)"); continue; }
             if (samePath(pr.first, pr.second)) { unchanged++; continue; }
             if (st->top.size() < 20) st->top.push_back(pr.first);
-            if (!op.overwrite && GetFileAttributesW(pr.second.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (!op.overwrite && AiPathExists(pr.second)) {
                 fail1(2, pr.first, pr.second, L"目标已存在 (overwrite=false)");
                 continue;
             }
@@ -944,7 +1041,7 @@ std::wstring FileOpExecute(AiJob* j, const AiFileOp& op, AiToolStep* st) {
         for (auto& p : op.items) {
             if (abortHit()) { fail1(3, p, L"", L"已停止 (该调用被用户中止, 未执行)"); continue; }
             if (st->top.size() < 20) st->top.push_back(p);
-            if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            if (!AiPathExists(p)) {
                 fail1(3, p, L"", L"源不存在");
                 continue;
             }
@@ -956,13 +1053,13 @@ std::wstring FileOpExecute(AiJob* j, const AiFileOp& op, AiToolStep* st) {
         for (auto& p : op.items) {
             if (abortHit()) { fail1(op.action, p, L"", L"已停止 (该调用被用户中止, 未执行)"); continue; }
             if (st->top.size() < 20) st->top.push_back(p);
-            if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            if (!AiPathExists(p)) {
                 fail1(op.action, p, L"", L"源不存在");
                 continue;
             }
-            std::wstring dst = op.target + L"\\" + FileNameOf(p);
+            std::wstring dst = AiPathJoin(op.target, FileNameOf(p));
             if (samePath(p, dst)) { unchanged++; continue; }   /* 复制/移动到原位置 = 空跑 */
-            if (!op.overwrite && GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (!op.overwrite && AiPathExists(dst)) {
                 fail1(op.action, p, dst, L"目标已存在 (overwrite=false)");
                 continue;
             }
@@ -1027,49 +1124,34 @@ std::string AiCapUtf8HeadTail(const std::string& content8, int capKB) {
 std::wstring AiSpillText(const std::string& content8, const char* tag8) {
     static const size_t SPILL_CAP = 8u * 1024 * 1024;
     if (!tag8 || content8.empty() || content8.size() > SPILL_CAP) return L"";
-    wchar_t tmp[MAX_PATH];
-    DWORD n = GetTempPathW(MAX_PATH, tmp);
-    if (!n || n >= MAX_PATH) return L"";
-    std::wstring dir = std::wstring(tmp) + L"SnailQuickSearch-AI";
-    CreateDirectoryW(dir.c_str(), NULL);   /* 已存在 = ERROR_ALREADY_EXISTS, 无妨 */
+    const QString dir = QDir(QDir::tempPath()).filePath(QStringLiteral("SnailQuickSearch-AI"));
+    if (!QDir().mkpath(dir)) return L"";
     static LONG swept = 0;                 /* 首次写入顺手清 7 天前的旧外溢 (进程一次) */
     if (InterlockedCompareExchange(&swept, 1, 0) == 0) {
-        FILETIME nowFt;
-        GetSystemTimeAsFileTime(&nowFt);
-        ULONGLONG cutoff = ((ULONGLONG)nowFt.dwHighDateTime << 32 | nowFt.dwLowDateTime) -
-                           7ull * 24 * 3600 * 10000000;
-        WIN32_FIND_DATAW fd;
-        HANDLE fh = FindFirstFileW((dir + L"\\*.txt").c_str(), &fd);
-        if (fh != INVALID_HANDLE_VALUE) {
-            do {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                ULONGLONG wt = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) |
-                               fd.ftLastWriteTime.dwLowDateTime;
-                if (wt < cutoff) DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
-            } while (FindNextFileW(fh, &fd));
-            FindClose(fh);
+        const QDateTime cutoff = QDateTime::currentDateTimeUtc().addDays(-7);
+        QDirIterator it(dir, QStringList() << QStringLiteral("*.txt"), QDir::Files);
+        while (it.hasNext()) {
+            const QString p = it.next();
+            if (QFileInfo(p).lastModified().toUTC() < cutoff) QFile::remove(p);
         }
     }
     static LONG seq = 0;   /* 同毫秒同名防覆盖 */
-    wchar_t name[64];
-    swprintf(name, 64, L"溢存-%S-%llu-%ld.txt", tag8,
-             (unsigned long long)GetTickCount64(), InterlockedIncrement(&seq));
-    std::wstring path = dir + L"\\" + name;
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return L"";
-    DWORD wr = 0;
-    /* 半截写 (磁盘满/配额/杀软拦截) = 没写: 删掉残件维持"写失败=空串"口径,
-     * 调用方回退原头尾封顶行为 — 否则模型按"外溢文件"续读到的是静默截断的内容 */
-    BOOL okW = WriteFile(f, "\xEF\xBB\xBF", 3, &wr, NULL) && wr == 3;   /* UTF-8 BOM: read_file/notepad 都认 */
-    okW = okW && WriteFile(f, content8.data(), (DWORD)content8.size(), &wr, NULL) &&
-          wr == (DWORD)content8.size();
-    CloseHandle(f);
+    const QString name = QStringLiteral("溢存-%1-%2-%3.txt")
+        .arg(QString::fromUtf8(tag8))
+        .arg(QDateTime::currentMSecsSinceEpoch())
+        .arg((qlonglong)InterlockedIncrement(&seq));
+    const QString path = QDir(dir).filePath(name);
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return L"";
+    /* 半截写 (磁盘满/配额) = 没写: 删掉残件维持"写失败=空串"口径 */
+    bool okW = f.write("\xEF\xBB\xBF", 3) == 3 &&
+               f.write(content8.data(), (qint64)content8.size()) == (qint64)content8.size();
+    f.close();
     if (!okW) {
-        DeleteFileW(path.c_str());
+        QFile::remove(path);
         return L"";
     }
-    return path;
+    return QDir::toNativeSeparators(path).toStdWString();
 }
 
 /* 行窗口切取 (read_file offset/limit 分页, dsh read 口径): offset=1-based 起始行,
@@ -1155,9 +1237,8 @@ std::wstring ReadFileToolExec(AiJob* j, const Jv& v, AiToolStep* st) {
     const std::wstring& path = list[0];
     st->argz = FileNameOf(path);
     if (st->argz.size() > 200) { st->argz.resize(200); st->argz += L"…"; }
-    DWORD at = GetFileAttributesW(path.c_str());
-    if (at == INVALID_FILE_ATTRIBUTES) return L"文件不存在或无法访问: " + path;
-    if (at & FILE_ATTRIBUTE_DIRECTORY)
+    if (!AiPathExists(path)) return L"文件不存在或无法访问: " + path;
+    if (AiPathIsDir(path))
         return L"这是一个目录, 不是文件: " + path + L" (目录清单用 run_search 的 ParentPath 条件)";
     std::wstring ext = ExtLowerOf(path);
     std::string content8;
@@ -1178,7 +1259,7 @@ std::wstring ReadFileToolExec(AiJob* j, const Jv& v, AiToolStep* st) {
     } else {
         std::string raw;
         std::wstring rerr;
-        if (!AiReadWholeFile(path, RF_READ_CAP, &raw, &rerr)) return rerr;
+        if (!AiReadWholeFile(path, &raw, RF_READ_CAP, &rerr)) return rerr;
         rawSize = raw.size();
         /* UTF-16 文本天然含 NUL 高位字节 — 先认 BOM 再做二进制判定, 顺序不能反 */
         bool utf16 = raw.size() >= 2 &&
@@ -1256,6 +1337,7 @@ static const wchar_t* ImageMimeOf(const std::string& d) {
 
 /* WIC 解码 → 最长边 >2000 时等比缩放 → JPEG(0.9) 重编码 (超大图/未知格式兜底) */
 static bool WicShrinkToJpeg(const std::wstring& path, std::string* jpeg) {
+#ifdef _WIN32
     HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool comHere = SUCCEEDED(co);
     bool ok = false;
@@ -1321,6 +1403,26 @@ static bool WicShrinkToJpeg(const std::wstring& path, std::string* jpeg) {
     } while (0);
     if (comHere) CoUninitialize();
     return ok;
+#else
+    QImageReader reader(QString::fromStdWString(path));
+    reader.setAutoTransform(true);
+    const QSize sz = reader.size();
+    if (sz.isValid() && (sz.width() > 2000 || sz.height() > 2000)) {
+        QSize target = sz;
+        target.scale(2000, 2000, Qt::KeepAspectRatio);
+        if (target.width() > 0 && target.height() > 0) reader.setScaledSize(target);
+    }
+    QImage img = reader.read();
+    if (img.isNull()) return false;
+    if (img.width() > 2000 || img.height() > 2000)
+        img = img.scaled(2000, 2000, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    QByteArray ba;
+    QBuffer buf(&ba);
+    if (!buf.open(QIODevice::WriteOnly)) return false;
+    if (!img.save(&buf, "JPEG", 90) || ba.isEmpty()) return false;
+    jpeg->assign(ba.constData(), (size_t)ba.size());
+    return true;
+#endif
 }
 
 /* read_image 实体: 图片 → data URL 注入 j->injImgs (请求体构建时组 input_image) */
@@ -1337,12 +1439,11 @@ std::wstring ReadImageToolExec(AiJob* j, const Jv& v, AiToolStep* st) {
     const std::wstring& path = list[0];
     st->argz = FileNameOf(path);
     if (st->argz.size() > 200) { st->argz.resize(200); st->argz += L"…"; }
-    DWORD at = GetFileAttributesW(path.c_str());
-    if (at == INVALID_FILE_ATTRIBUTES) return L"文件不存在或无法访问: " + path;
-    if (at & FILE_ATTRIBUTE_DIRECTORY) return L"这是一个目录, 不是图片文件: " + path;
+    if (!AiPathExists(path)) return L"文件不存在或无法访问: " + path;
+    if (AiPathIsDir(path)) return L"这是一个目录, 不是图片文件: " + path;
     std::string raw;
     std::wstring rerr;
-    if (!AiReadWholeFile(path, RI_REENCODE_CAP, &raw, &rerr)) return rerr;
+    if (!AiReadWholeFile(path, &raw, RI_REENCODE_CAP, &rerr)) return rerr;
     const wchar_t* mime = ImageMimeOf(raw);
     std::string b64;
     std::wstring fmtName;
@@ -1387,16 +1488,24 @@ std::wstring ReadImageToolExec(AiJob* j, const Jv& v, AiToolStep* st) {
  * (此电脑/回收站/控制面板…) = 空串, 调用方标 virtual; 非 file: 协议 = 空串。
  * '+' 不还原成空格 (那是表单编码, 不是 URI 路径); 单遍解码不二次展开 (%25 → %)。 */
 std::wstring ExplorerUrlToPath(const std::wstring& url) {
-    if (_wcsnicmp(url.c_str(), L"file:", 5) != 0) return L"";
+    if (QString::fromStdWString(url).left(5).compare(QStringLiteral("file:"), Qt::CaseInsensitive) != 0)
+        return L"";
     std::wstring rest = url.substr(5);
     if (rest.rfind(L"//", 0) != 0) return L"";
     rest = rest.substr(2);
     if (rest.rfind(L"::{", 0) == 0 || rest.rfind(L"/::{", 0) == 0) return L"";   /* 虚拟命名空间 */
     std::wstring path;
+#ifdef _WIN32
     if (!rest.empty() && rest[0] == L'/')
         path = rest.substr(1);                    /* file:///D:/... → D:/... */
     else
         path = L"\\\\" + rest;                    /* file://server/share → \\server\share */
+#else
+    if (!rest.empty() && rest[0] == L'/')
+        path = rest;                              /* file:///home/a → /home/a */
+    else
+        path = L"//" + rest;                      /* file://server/share → //server/share */
+#endif
     /* 百分号 → 字节流; 段间夹杂的裸宽字符先冲刷字节流 (UTF-8→宽) 再原样接上 */
     std::string u8;
     std::wstring out;
@@ -1424,9 +1533,13 @@ std::wstring ExplorerUrlToPath(const std::wstring& url) {
         }
     }
     flush();
+#ifdef _WIN32
     for (auto& ch : out)
         if (ch == L'/') ch = L'\\';
     while (out.size() > 3 && out.back() == L'\\') out.pop_back();   /* 去尾分隔 (盘根 D:\ 保留) */
+#else
+    while (out.size() > 1 && out.back() == L'/') out.pop_back();    /* 去尾分隔 (根 / 保留) */
+#endif
     return out;
 }
 
@@ -1436,6 +1549,7 @@ std::wstring ExplorerUrlToPath(const std::wstring& url) {
  * 失败 = false (err=原因)。CoInitializeEx 模式照 WicShrinkToJpeg (SUCCEEDED 含 S_FALSE,
  * 配对 CoUninitialize; RPC_E_CHANGED_MODE = 已按别的模式初始化, COM 照用)。 */
 bool ExplorerWindowEnumerator(std::vector<ExplorerWinInfo>* out, std::wstring* err) {
+#ifdef _WIN32
     HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool comHere = SUCCEEDED(co);
     bool ok = false;
@@ -1494,6 +1608,11 @@ bool ExplorerWindowEnumerator(std::vector<ExplorerWinInfo>* out, std::wstring* e
     sw.Reset();
     if (comHere) CoUninitialize();
     return ok;
+#else
+    (void)out;
+    if (err) *err = L"当前平台不支持枚举文件管理器窗口 (仅支持 Windows 资源管理器)";
+    return false;
+#endif
 }
 
 /* list_explorer_windows 实体 (ai_agent.cpp AgentToolExec 分发, kind 17)。
@@ -1545,13 +1664,13 @@ std::wstring ExplorerWindowOpExec(const Jv& v, AiToolStep* st) {
     if (ai == 5) {
         std::wstring p = TrimW(v.S(L"path"));
         if (p.size() >= 2 && p.front() == L'"' && p.back() == L'"') p = p.substr(1, p.size() - 2);
+#ifdef _WIN32
         for (auto& c : p) if (c == L'/') c = L'\\';
+#endif
         if (p.empty() || !FilePathOk(p)) return L"open 需要 path (文件夹绝对路径)";
-        DWORD at = GetFileAttributesW(p.c_str());
-        if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY))
+        if (!AiPathIsDir(p))
             return L"不是可访问的文件夹: " + p + L" (打开/定位文件用 open_file)";
-        HINSTANCE r = ShellExecuteW(NULL, L"open", p.c_str(), NULL, NULL, SW_SHOWNORMAL);
-        if ((intptr_t)r <= 32) return L"打开失败 (ShellExecute 错误)";
+        if (!AiOpenPath(p)) return L"打开失败 (系统未能启动默认文件管理器)";
         st->argz = p.size() > 120 ? p.substr(0, 120) + L"…" : p;
         picojson::object o;
         o["ok"] = picojson::value(true);
@@ -1561,6 +1680,9 @@ std::wstring ExplorerWindowOpExec(const Jv& v, AiToolStep* st) {
         return L"";
     }
 
+    #ifndef _WIN32
+    return L"当前平台不支持管理文件管理器窗口 (仅 Windows 资源管理器支持 activate/close/minimize/maximize/restore; 可用 open 打开文件夹)";
+#else
     /* 其余动作按 hwnd 定向 */
     const Jv* hv = v.Get(L"hwnd");
     long long hwndN = hv && hv->t == 2 ? (long long)hv->num : 0;
@@ -1633,4 +1755,5 @@ std::wstring ExplorerWindowOpExec(const Jv& v, AiToolStep* st) {
     if (!note.empty()) o["note"] = JS(note);
     st->res8 = picojson::value(o).serialize();
     return L"";
+#endif
 }

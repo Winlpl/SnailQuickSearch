@@ -26,6 +26,7 @@
 #include <QAction>
 #include <QAbstractButton>
 #include <QAbstractScrollArea>
+#include <QAbstractTextDocumentLayout>
 #include <QApplication>
 #include <QBuffer>
 #include <QByteArray>
@@ -78,6 +79,7 @@
 #include <QStackedWidget>
 #include <QStringList>
 #include <QStyle>
+#include <QStyleOptionSlider>
 #include <QSyntaxHighlighter>
 #include <QTextBlock>
 #include <QTextBrowser>
@@ -86,6 +88,7 @@
 #include <QTextDocument>
 #include <QTextDocumentFragment>
 #include <QTextFragment>
+#include <QTextOption>
 #include <QTextTable>
 #include <QTimer>
 #include <QToolButton>
@@ -1548,11 +1551,77 @@ private:
     QColor m_color = QColor(0x5c, 0x65, 0x77);
 };
 
+/* AI 输入框高度口径（与旧前端 .ai-input 的 min-height 22 / max-height 132 对齐）：
+   13px 字体单行实测 18px（QTextLayout 行高，比 QFontMetrics::lineSpacing() 的 17.3 取整高 1px），
+   上下再留 6px 呼吸；132 ≈ 7 行封顶，再多就交给内部纵向滚动条。 */
+constexpr int kAiInputMinH = 24;
+constexpr int kAiInputMaxH = 132;
+constexpr int kAiInputVSpace = 6;
+
+/* 面板内纵向滚动条：自绘抗锯齿胶囊滑块（悬停/拖动加深），不用原生样式，也不靠 QSS 圆角
+   （QSS 的 border-radius 无抗锯齿、拐角有台阶）。QScrollBar 基类照旧管拖拽/翻页命中，
+   滑块矩形取自 style()->subControlRect（与 QSS 的 min-height 等规则同一份几何），
+   绘制只在这个矩形里缩一圈画圆角 —— 命中区与画面一致。 */
+class AiScrollBar : public QScrollBar {
+public:
+    explicit AiScrollBar(QWidget* parent = nullptr) : QScrollBar(Qt::Vertical, parent) {
+        setObjectName(QStringLiteral("aiScrollBar"));
+        setFocusPolicy(Qt::NoFocus);
+        setFixedWidth(10);
+    }
+    void SetColors(const QColor& idle, const QColor& hover, const QColor& press) {
+        m_idle = idle;
+        m_hover = hover;
+        m_press = press;
+        update();
+    }
+    QSize sizeHint() const override { return QSize(10, QScrollBar::sizeHint().height()); }
+    QSize minimumSizeHint() const override { return QSize(10, 24); }
+
+protected:
+    void enterEvent(QEnterEvent* e) override {
+        m_hovered = true;
+        update();
+        QScrollBar::enterEvent(e);
+    }
+    void leaveEvent(QEvent* e) override {
+        m_hovered = false;
+        update();
+        QScrollBar::leaveEvent(e);
+    }
+    void paintEvent(QPaintEvent*) override {
+        QStyleOptionSlider opt;
+        initStyleOption(&opt);
+        const QRect slider = style()->subControlRect(QStyle::CC_ScrollBar, &opt,
+                                                     QStyle::SC_ScrollBarSlider, this);
+        if (slider.isEmpty()) return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(isSliderDown() ? m_press : (m_hovered ? m_hover : m_idle));
+        QRectF pill = QRectF(slider).adjusted(2, 2, -2, -2);
+        if (pill.height() < 20) {   /* 超长文本时别把滑块缩成一条看不清的线 */
+            const qreal cy = pill.center().y();
+            pill.setTop(cy - 10);
+            pill.setBottom(cy + 10);
+        }
+        const qreal r = pill.width() / 2.0;
+        p.drawRoundedRect(pill, r, r);
+    }
+
+private:
+    QColor m_idle = QColor(90, 100, 120, 90);
+    QColor m_hover = QColor(90, 100, 120, 170);
+    QColor m_press = QColor(90, 100, 120, 220);
+    bool m_hovered = false;
+};
+
 /* 输入框：Enter 发送 / Shift+Enter 换行；不做 Q_OBJECT，避免 moc。 */
 class AiInputEdit : public QPlainTextEdit {
 public:
     std::function<void()> onSend;
     std::function<void(bool)> onFocusChange;
+    std::function<void()> onResize;
 
     explicit AiInputEdit(QWidget* parent = nullptr) : QPlainTextEdit(parent) {}
 
@@ -1575,6 +1644,12 @@ protected:
     void focusOutEvent(QFocusEvent* ev) override {
         QPlainTextEdit::focusOutEvent(ev);
         if (onFocusChange) onFocusChange(false);
+    }
+
+    /* 宽度变了会重新折行（行数变 → 高度得跟着变），通知面板重新算高度。 */
+    void resizeEvent(QResizeEvent* ev) override {
+        QPlainTextEdit::resizeEvent(ev);
+        if (onResize) onResize();
     }
 };
 
@@ -2222,7 +2297,7 @@ private:
         QColor userAccent, border, overlay, divider, hover, sideBg;
     };
 
-    static QColor Col(const Gdiplus::Color& c, const QColor& fallback) {
+    static QColor Col(const AiColor& c, const QColor& fallback) {
         if (c.GetA() == 0) return fallback;
         return QColor(c.GetR(), c.GetG(), c.GetB(), c.GetA());
     }
@@ -3644,6 +3719,9 @@ private:
         m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         m_scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         m_scroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        auto* threadBar = new AiScrollBar(m_scroll);
+        m_scroll->setVerticalScrollBar(threadBar);
+        m_threadBar = threadBar;
 
         m_thread = new QWidget(m_scroll);
         m_thread->setObjectName(QStringLiteral("aiThread"));
@@ -3723,17 +3801,26 @@ private:
         m_input->setObjectName(QStringLiteral("aiInput"));
         m_input->setFont(PanelFont(13));
         m_input->setPlaceholderText(QStringLiteral("描述你的目标，例如：找上周的文档"));
-        UpdateInputPalette();
         m_input->setFrameShape(QFrame::NoFrame);
-        m_input->setFixedHeight(22);
+        m_input->setFixedHeight(kAiInputMinH);
         m_input->setTabChangesFocus(false);
+        /* 长文在框内自动换行、横向滚动条恒关（原生横向滚动条又丑又会挤掉文字高度）；
+           多出来的行由 AdjustInputHeight 撑高输入框，超过 kAiInputMaxH 才轮到纵向滚动条。 */
+        m_input->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+        m_input->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        m_input->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         m_input->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         m_input->document()->setDocumentMargin(0);
+        auto* inputBar = new AiScrollBar(m_input);
+        m_input->setVerticalScrollBar(inputBar);
+        m_inputBar = inputBar;
+        UpdateInputPalette();
         m_input->onSend = [this] { OnSend(); };
         m_input->onFocusChange = [this](bool on) {
             if (!m_composerBox) return;
             static_cast<AaFrame*>(m_composerBox)->SetBorder(on ? Ac(m_pal.accent, 150) : Ac(m_pal.text, 28));
         };
+        m_input->onResize = [this] { AdjustInputHeight(); };
         connect(m_input, &QPlainTextEdit::textChanged, this, [this] {
             AdjustInputHeight();
             RefreshChrome();
@@ -3927,7 +4014,7 @@ private:
         m_histLayout = new QVBoxLayout(m_histHost);
         m_histLayout->setContentsMargins(0, 0, 0, 0);
         m_histLayout->setSpacing(4);
-        m_histBar = new QScrollBar(Qt::Vertical, m_historySidebar);
+        m_histBar = new AiScrollBar(m_historySidebar);
         m_histBar->setObjectName(QStringLiteral("aiHistoryBar"));
         m_histBar->setFixedWidth(10);
         m_histBar->setSingleStep(34);
@@ -4105,8 +4192,24 @@ private:
 
     void AdjustInputHeight() {
         if (!m_input) return;
-        int h = static_cast<int>(std::ceil(m_input->document()->size().height()));
-        h = std::clamp(h + 2, 22, 132);
+        QTextDocument* doc = m_input->document();
+        if (!doc) return;
+        /* 旧实现读 document()->size().height() 是错的：QPlainTextDocumentLayout::documentSize()
+           返回 (最宽行宽, 可视行数)，height 是行数不是像素 —— clamp(行数+2, 22, 132) 恒等于 22，
+           输入框永远停在单行高（多行时文字被裁切 + 冒出滚动条）。真实文本高度要读文档布局里
+           最后一段的底边；但刚 setPlainText / 粘贴多行时 textChanged 早于新块排版完成
+           （最后一段还是旧几何），所以再用 行数 × 单行高 兜底取大值。 */
+        int contentH = 0;
+        if (doc->documentLayout()) {
+            const QTextBlock last = doc->lastBlock();
+            if (last.isValid()) {
+                contentH = static_cast<int>(
+                    std::ceil(doc->documentLayout()->blockBoundingRect(last).bottom()));
+            }
+        }
+        const int lineH = static_cast<int>(std::ceil(QFontMetricsF(m_input->font()).lineSpacing()));
+        contentH = std::max(contentH, doc->lineCount() * std::max(1, lineH));
+        const int h = std::clamp(contentH + kAiInputVSpace, kAiInputMinH, kAiInputMaxH);
         if (m_input->height() != h) m_input->setFixedHeight(h);
     }
 
@@ -5294,11 +5397,20 @@ private:
     }
 
     void UpdateInputPalette() {
-        if (!m_input) return;
-        QPalette p = m_input->palette();
-        p.setColor(QPalette::PlaceholderText, m_pal.tertiary);
-        p.setColor(QPalette::Text, m_pal.text);
-        m_input->setPalette(p);
+        if (m_input) {
+            QPalette p = m_input->palette();
+            p.setColor(QPalette::PlaceholderText, m_pal.tertiary);
+            p.setColor(QPalette::Text, m_pal.text);
+            m_input->setPalette(p);
+        }
+        /* 面板内三条自绘纵向滚动条（输入框 / 对话区 / 历史侧栏）统一按皮肤色走。
+           颜色是给 QPainter 的 QColor，必须用 Ac() 带 alpha；Rgba() 是 QSS 字符串，传给 QColor 会变纯黑。 */
+        const QColor idle = Ac(m_pal.secondary, 90);
+        const QColor hover = Ac(m_pal.secondary, 170);
+        const QColor press = Ac(m_pal.secondary, 215);
+        for (AiScrollBar* b : {m_inputBar, m_threadBar, m_histBar}) {
+            if (b) b->SetColors(idle, hover, press);
+        }
     }
 
     QString BuildHistKey() const {
@@ -6887,6 +6999,7 @@ private:
     QTimer m_cfgDelTimer;
 
     QScrollArea* m_scroll = nullptr;
+    AiScrollBar* m_threadBar = nullptr;   /* 对话区自绘纵向滚动条（换肤重着色） */
     QWidget* m_thread = nullptr;
     QWidget* m_composerWrap = nullptr;
     QWidget* m_pendWrap = nullptr;
@@ -6902,6 +7015,7 @@ private:
     QWidget* m_attRow = nullptr;
     std::vector<AiAttach> m_atts;
     AiInputEdit* m_input = nullptr;
+    AiScrollBar* m_inputBar = nullptr;    /* 输入框自绘纵向滚动条（超出 kAiInputMaxH 才出现） */
     QToolButton* m_attachBtn = nullptr;
     AiChipButton* m_filePolicy = nullptr;
     AiChipButton* m_execPolicy = nullptr;
@@ -6921,7 +7035,7 @@ private:
     HistoryViewport* m_histViewport = nullptr;
     QWidget* m_histHost = nullptr;
     QVBoxLayout* m_histLayout = nullptr;
-    QScrollBar* m_histBar = nullptr;
+    AiScrollBar* m_histBar = nullptr;
     QToolButton* m_histClear = nullptr;
     bool m_historyVisible = false;
     bool m_histClearArmed = false;

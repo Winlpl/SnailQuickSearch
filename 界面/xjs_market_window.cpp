@@ -26,11 +26,15 @@
 #include <QLinearGradient>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QScreen>
 #include <QShowEvent>
@@ -65,9 +69,24 @@ constexpr int kCardHeader = 64;
 constexpr int kRowH = 78;
 constexpr int kFeaturedRowH = 58;
 constexpr int kSide = 24;
+constexpr qreal kIntroImageMaxH = 560;
+constexpr qreal kIntroImagePortraitMaxH = 640;
+
+/* 介绍正文只做最轻量的行内清理：粗体标记 / 行内代码 / 链接只保留可读文字，
+   图片、标题、列表由 BuildIntroBlocks 按块排版。 */
+QString IntroPlainText(const QString& raw) {
+    static const QRegularExpression linkRe(QStringLiteral("\\[([^\\]]+)\\]\\([^)]+\\)"));
+    static const QRegularExpression boldRe(QStringLiteral("\\*\\*([^*]+)\\*\\*"));
+    QString s = raw;
+    s.replace(linkRe, QStringLiteral("\\1"));
+    s.replace(boldRe, QStringLiteral("\\1"));
+    s.remove(QStringLiteral("**"));
+    s.remove(QLatin1Char('`'));
+    return s;
+}
 constexpr int kCardRadius = 8;
-constexpr int kNavRowH = 36;    /* 分类导航行高：44 太笨重，贴近 WinUI 设置的紧凑档 */
-constexpr int kNavStep = 38;
+constexpr int kNavRowH = 34;    /* 分类导航行高：9 个用户分类在最小窗高下也能完整放下 */
+constexpr int kNavStep = 34;
 
 QString InstallButtonText(bool installing, const QString& phase, int percent, bool update) {
     if (!installing) return update ? QStringLiteral("更新") : QStringLiteral("安装");
@@ -79,6 +98,20 @@ QString InstallButtonText(bool installing, const QString& phase, int percent, bo
         return percent >= 0 ? QStringLiteral("解压 %1%").arg(percent) : QStringLiteral("解压中…");
     }
     return update ? QStringLiteral("更新中…") : QStringLiteral("安装中…");
+}
+
+/* 面向普通用户的错误文案：原始系统错误含本机路径/错误码，只在内部保留，界面给可理解的原因和建议。 */
+QString FriendlyPluginError(const QString& raw) {
+    if (raw.isEmpty()) return QString();
+    const QString low = raw.toLower();
+    if (low.contains(QStringLiteral("cannot load library")) ||
+        low.contains(QStringLiteral("不是有效的 win32")) ||
+        low.contains(QStringLiteral("找不到指定的模块")) ||
+        low.contains(QStringLiteral("specified module could not be found")) ||
+        low.contains(QStringLiteral("image format")) ||
+        low.contains(QStringLiteral("dll")))
+        return QStringLiteral("插件文件损坏、缺少组件或与当前系统不兼容，建议卸载后重新安装。");
+    return QStringLiteral("插件加载异常，可以尝试先关闭再启用；仍然失败请卸载后重新安装。");
 }
 
 // 插件版本号口径与服务端一致：1~4 段无符号整数（容忍前缀 v）。解析失败返回空。
@@ -300,6 +333,15 @@ void DrawChevron(QPainter& p, const QPointF& c, const QColor& color, qreal size 
                QPointF(c.x(), c.y() + size * 0.24));
     p.drawLine(QPointF(c.x(), c.y() + size * 0.24),
                QPointF(c.x() + size * 0.5, c.y() - size * 0.28));
+}
+
+void DrawRightChevron(QPainter& p, const QPointF& c, const QColor& color, qreal size = 9.0) {
+    p.setPen(QPen(color, 1.4));
+    p.setBrush(Qt::NoBrush);
+    p.drawLine(QPointF(c.x() - size * 0.28, c.y() - size * 0.5),
+               QPointF(c.x() + size * 0.24, c.y()));
+    p.drawLine(QPointF(c.x() + size * 0.24, c.y()),
+               QPointF(c.x() - size * 0.28, c.y() + size * 0.5));
 }
 
 void DrawFoldMark(QPainter& p, const QPointF& c, bool folded, const QColor& color, qreal size = 9.0) {
@@ -547,7 +589,17 @@ XjsMarketWindow* XjsMarketWindow::Open(QWidget* owner, bool topmost, const QStri
     if (!detailId.isEmpty()) {
         const QJsonObject st = g_pluginSource
             ? g_pluginSource->StateJson(detailId) : QJsonObject();
-        if (!st.value(QStringLiteral("存在")).toBool()) {
+        bool exists = st.value(QStringLiteral("存在")).toBool();
+        if (!exists) {
+            for (const MarketPlugin& p : PluginMarketService::Instance().Catalog()) {
+                if (p.id == detailId) { exists = true; break; }
+            }
+        }
+        const QString marketStatus = PluginMarketService::Instance().Status();
+        const bool waitingCatalog = marketStatus.isEmpty() ||
+                                    marketStatus == QLatin1String("idle") ||
+                                    marketStatus == QLatin1String("loading");
+        if (!exists && !waitingCatalog) {
             if (err) *err = QStringLiteral("插件不存在: ") + detailId;
             return nullptr;
         }
@@ -602,6 +654,7 @@ void XjsMarketWindow::CloseInstance() {
 
 void XjsMarketWindow::Reload() {
     EndCfgEdit(false);
+    m_lightbox.Close();
     m_all.clear();
     QHash<QString, int> localIndex;
     const QJsonArray all = g_pluginSource
@@ -614,6 +667,7 @@ void XjsMarketWindow::Reload() {
         if (it.name.isEmpty()) it.name = it.id;
         it.version = o.value(QStringLiteral("版本")).toString();
         it.author = o.value(QStringLiteral("作者")).toString();
+        it.official = o.value(QStringLiteral("官方")).toBool();
         it.desc = o.value(QStringLiteral("简介")).toString();
         it.type = o.value(QStringLiteral("类型")).toString();
         it.error = o.value(QStringLiteral("错误")).toString();
@@ -639,6 +693,18 @@ void XjsMarketWindow::Reload() {
         const auto localIt = localIndex.constFind(p.id);
         if (localIt != localIndex.constEnd()) {
             Item& local = m_all[localIt.value()];
+            /* 已安装插件也优先沿用商城目录里的名称/大白话简介/作者，避免列表里仍看到
+               本机清单那套偏技术的旧简介；离线或无目录数据时自然回退到本机清单。 */
+            if (!p.name.isEmpty()) local.name = p.name;
+            if (!p.desc.isEmpty()) local.desc = p.desc;
+            if (!p.author.isEmpty()) local.author = p.author;
+            local.detail = p.detail;
+            local.shots = p.shots;
+            local.videoUrl = p.videoUrl;
+            local.videoCover = p.videoCover;
+            local.sizeText = p.sizeText;
+            local.platform = p.platform;
+            local.minHost = p.minHost;
             local.updateAvailable = IsNewerPluginVersion(p.version, local.version);
             local.updateVersion = local.updateAvailable ? p.version : QString();
             if (!installing.isEmpty() && installingUpdate && p.id == installing) {
@@ -654,7 +720,15 @@ void XjsMarketWindow::Reload() {
         it.version = p.version;
         it.author = p.author;
         it.desc = p.desc;
+        it.detail = p.detail;
+        it.shots = p.shots;
+        it.videoUrl = p.videoUrl;
+        it.videoCover = p.videoCover;
+        it.sizeText = p.sizeText;
+        it.platform = p.platform;
+        it.minHost = p.minHost;
         it.remote = true;
+        it.official = p.official;   /* 远程条目：官网包签名通过内置公钥校验才显示官方 */
         it.installing = !installing.isEmpty() && p.id == installing;
         if (it.installing) {
             it.installPhase = market.InstallingPhase();
@@ -672,7 +746,12 @@ void XjsMarketWindow::Reload() {
                 break;
             }
         }
-        if (m_detailItem < 0) m_detailId.clear();
+        if (m_detailItem < 0) {
+            const QString st = market.Status();
+            const bool waitingCatalog = st.isEmpty() || st == QLatin1String("idle") ||
+                                        st == QLatin1String("loading");
+            if (!waitingCatalog) m_detailId.clear();
+        }
     }
     m_cfgFor.clear();
     m_cfgCard = QRectF();
@@ -686,32 +765,35 @@ void XjsMarketWindow::Reload() {
 
 void XjsMarketWindow::RebuildView() {
     m_view.clear();
-    for (int i = 0; i < m_all.size(); ++i) {
-        const Item& it = m_all.at(i);
-        bool catOk = true;
-        if (it.remote) {
-            catOk = (m_cat == CatAll || m_cat == CatAvailable);
-        } else {
-            switch (m_cat) {
-            case CatAvailable: catOk = it.updateAvailable; break;
-            case CatEnabled: catOk = it.enabled; break;
-            case CatDisabled: catOk = !it.enabled; break;
-            case CatLibrary: catOk = it.type == QStringLiteral("library"); break;
-            case CatApp: catOk = it.type == QStringLiteral("app"); break;
-            case CatError: catOk = !it.error.isEmpty(); break;
-            default: break;
-            }
+    auto matches = [&](const Item& it) -> bool {
+        if (m_cat == CatAll) return true;
+        if (m_cat == CatAvailable) return it.remote || (!it.remote && it.updateAvailable);
+        if (m_cat == CatInstalled) return !it.remote;
+        if (m_cat == CatError) return !it.remote && !it.error.isEmpty();
+        return ItemCategory(it) == m_cat;
+    };
+    auto hitSearch = [&](const Item& it) -> bool {
+        if (m_searchText.isEmpty()) return true;
+        return it.name.contains(m_searchText, Qt::CaseInsensitive) ||
+               it.id.contains(m_searchText, Qt::CaseInsensitive) ||
+               it.desc.contains(m_searchText, Qt::CaseInsensitive) ||
+               it.detail.contains(m_searchText, Qt::CaseInsensitive) ||
+               it.author.contains(m_searchText, Qt::CaseInsensitive) ||
+               (it.official ? QStringLiteral("官方") : QStringLiteral("第三方"))
+                   .contains(m_searchText, Qt::CaseInsensitive) ||
+               it.caps.contains(m_searchText, Qt::CaseInsensitive) ||
+               CategoryLabel(it).contains(m_searchText, Qt::CaseInsensitive);
+    };
+    /* 两轮遍历：先放「可安装 / 有更新」，再放已安装且最新的插件。
+       这样默认页和分类页都能先看到值得装、值得更新的内容，而不是先划过一长串本机插件。 */
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < m_all.size(); ++i) {
+            const Item& it = m_all.at(i);
+            if (!matches(it) || !hitSearch(it)) continue;
+            const bool actionable = it.remote || (!it.remote && it.updateAvailable);
+            if ((pass == 0) != actionable) continue;
+            m_view.append(i);
         }
-        if (!catOk) continue;
-        if (!m_searchText.isEmpty()) {
-            const bool hit = it.name.contains(m_searchText, Qt::CaseInsensitive) ||
-                             it.id.contains(m_searchText, Qt::CaseInsensitive) ||
-                             it.desc.contains(m_searchText, Qt::CaseInsensitive) ||
-                             it.author.contains(m_searchText, Qt::CaseInsensitive) ||
-                             it.caps.contains(m_searchText, Qt::CaseInsensitive);
-            if (!hit) continue;
-        }
-        m_view.append(i);
     }
     m_scroll = qBound(0, m_scroll, MaxScroll());
 }
@@ -759,13 +841,56 @@ QVector<int> XjsMarketWindow::FeaturedItems() const {
     return out;
 }
 
+int XjsMarketWindow::ItemCategory(const Item& item) const {
+    const QString& id = item.id;
+    if (id == QLatin1String("ai-assistant") || id == QLatin1String("mcp-service"))
+        return CatAI;
+    if (id == QLatin1String("media-preview") || id == QLatin1String("lua-chart") ||
+        id == QLatin1String("type-stats"))
+        return CatPreview;
+    if (id == QLatin1String("common-places") || id == QLatin1String("volumes") ||
+        id == QLatin1String("saved-searches") || id == QLatin1String("quick-filters") ||
+        id == QLatin1String("side-groups"))
+        return CatSidebar;
+    if (id == QLatin1String("batch-rename") || id == QLatin1String("space-map") ||
+        id == QLatin1String("disk-activity"))
+        return CatFiles;
+    if (id == QLatin1String("sql-generator") || id == QLatin1String("everything-bridge"))
+        return CatSearch;
+    /* 以后新增的插件：优先按能力做兜底归类，不认识就只出现在「全部插件 / 可安装与更新」里。 */
+    const QString caps = item.caps;
+    if (caps.contains(QStringLiteral("preview")) || caps.contains(QStringLiteral("listPaint")))
+        return CatPreview;
+    if (caps.contains(QStringLiteral("sidebar"))) return CatSidebar;
+    if (caps.contains(QStringLiteral("batchRename")) ||
+        caps.contains(QStringLiteral("fileContextMenu")))
+        return CatFiles;
+    if (caps.contains(QStringLiteral("searchBoxMenu")) ||
+        caps.contains(QStringLiteral("urlCommand")) ||
+        caps.contains(QStringLiteral("searchModes")))
+        return CatSearch;
+    return -1;
+}
+
+QString XjsMarketWindow::CategoryLabel(const Item& item) const {
+    const int c = ItemCategory(item);
+    if (c == CatPreview) return QStringLiteral("预览与图表");
+    if (c == CatSidebar) return QStringLiteral("侧边栏");
+    if (c == CatFiles) return QStringLiteral("文件与磁盘");
+    if (c == CatSearch) return QStringLiteral("搜索与连接");
+    if (c == CatAI) return QStringLiteral("AI 与自动化");
+    return QStringLiteral("其他");
+}
+
 QString XjsMarketWindow::CategoryTitle(int cat) const {
     switch (cat) {
-    case CatAvailable: return QStringLiteral("可安装");
-    case CatEnabled: return QStringLiteral("已启用");
-    case CatDisabled: return QStringLiteral("未启用");
-    case CatLibrary: return QStringLiteral("库型插件");
-    case CatApp: return QStringLiteral("应用型插件");
+    case CatAvailable: return QStringLiteral("可安装与更新");
+    case CatInstalled: return QStringLiteral("已安装");
+    case CatPreview: return QStringLiteral("预览与图表");
+    case CatSidebar: return QStringLiteral("侧边栏");
+    case CatFiles: return QStringLiteral("文件与磁盘");
+    case CatSearch: return QStringLiteral("搜索与连接");
+    case CatAI: return QStringLiteral("AI 与自动化");
     case CatError: return QStringLiteral("需要处理");
     default: return QStringLiteral("全部插件");
     }
@@ -778,15 +903,17 @@ QString XjsMarketWindow::CategorySubtitle(int cat) const {
         if (market.Status() == QLatin1String("loading"))
             return QStringLiteral("正在从插件商城获取匹配当前平台的插件…");
         if (market.Status() == QLatin1String("error"))
-            return QStringLiteral("插件商城暂不可用：%1").arg(market.ErrorText());
-        return QStringLiteral("插件商城按当前平台与宿主版本匹配的可安装、可更新插件");
+            return QStringLiteral("暂时连不上插件商城，请检查网络后重试");
+        return QStringLiteral("商城可安装的新插件，以及本机可更新的插件");
     }
-    case CatEnabled: return QStringLiteral("当前启用并尝试加载的插件");
-    case CatDisabled: return QStringLiteral("已停用、暂不加载的插件");
-    case CatLibrary: return QStringLiteral("随宿主进程加载的功能扩展");
-    case CatApp: return QStringLiteral("独立窗口型插件");
-    case CatError: return QStringLiteral("清单或加载状态异常的插件");
-    default: return QStringLiteral("本机安装的全部插件");
+    case CatInstalled: return QStringLiteral("已经安装到本机的插件，可在这里启用、停用或修改设置");
+    case CatPreview: return QStringLiteral("在预览面板或图表视图里看视频、图片和统计结果");
+    case CatSidebar: return QStringLiteral("把常用位置、筛选条件、磁盘等放在左侧栏，点一下就能用");
+    case CatFiles: return QStringLiteral("批量改名、查看磁盘读写、找出占空间的文件");
+    case CatSearch: return QStringLiteral("扩充搜索方式，或让其他搜索工具也能调用蜗牛快搜");
+    case CatAI: return QStringLiteral("用大白话让 AI 帮你找文件、处理任务，也能把搜索结果交给外部 AI 工具");
+    case CatError: return QStringLiteral("文件损坏、缺少组件或与当前系统不兼容的插件");
+    default: return QStringLiteral("本机已安装与商城可安装的全部插件");
     }
 }
 
@@ -860,22 +987,16 @@ void XjsMarketWindow::Layout() {
 void XjsMarketWindow::LayoutGrid() {
     const int cw = ContentW();
     const int nv = m_view.size();
-    m_showSummary = (m_cat == CatAll && m_searchText.isEmpty());
-    const QVector<int> featured = FeaturedItems();
-    m_showFeatured = m_showSummary && !featured.isEmpty();
-
-    int y = 0;
-    m_summaryRect = QRectF(0, 0, cw, 92);
-    m_summaryLinkRect = QRectF(80, 56, 150, 22);
-    if (m_showSummary) y += 110;
-
+    /* 旧版的「品牌大卡 + 推荐插件」和下面的全部列表重复，首屏信息密度低；
+       现在把首屏还给真正的插件清单，默认停靠「可安装与更新」。 */
+    m_showSummary = false;
+    m_showFeatured = false;
+    m_summaryRect = QRectF();
+    m_summaryLinkRect = QRectF();
     m_featuredCard = QRectF();
-    if (m_showFeatured) {
-        const int fh = kCardHeader + featured.size() * kFeaturedRowH + 8;
-        m_featuredCard = QRectF(0, y, cw, fh);
-        y += fh + 18;
-    }
+    m_retryRect = QRectF();
 
+    const int y = 0;
     if (!m_searchText.isEmpty()) {
         m_listTitle = QStringLiteral("搜索结果");
         m_listSubtitle = QStringLiteral("包含“%1”的插件").arg(m_searchText);
@@ -884,25 +1005,20 @@ void XjsMarketWindow::LayoutGrid() {
         m_listSubtitle = CategorySubtitle(m_cat);
     } else {
         m_listTitle = QStringLiteral("全部插件");
-        m_listSubtitle = QStringLiteral("本机已安装与插件商城可安装的插件");
+        m_listSubtitle = QStringLiteral("本机已安装与商城可安装的全部插件");
     }
 
+    const PluginMarketService& market = PluginMarketService::Instance();
+    const bool catalogError = m_searchText.isEmpty() && m_cat == CatAvailable &&
+                              market.Status() == QLatin1String("error");
     const int rowCount = nv;
-    const int listH = kCardHeader + (rowCount > 0 ? rowCount * kRowH : 64) + 8;
+    const int emptyH = catalogError ? 132 : 72;
+    const int listH = kCardHeader + (rowCount > 0 ? rowCount * kRowH : emptyH) + 8;
     m_allCard = QRectF(0, y, cw, listH);
+    if (catalogError)
+        m_retryRect = QRectF((cw - 124) / 2.0, m_allCard.top() + kCardHeader + 64, 124, 34);
 
     m_rows.clear();
-    if (m_showFeatured) {
-        for (int k = 0; k < featured.size(); ++k) {
-            RowHit row;
-            row.featured = true;
-            row.item = featured.at(k);
-            row.rect = QRectF(m_featuredCard.left(), m_featuredCard.top() + kCardHeader + k * kFeaturedRowH,
-                              cw, kFeaturedRowH);
-            row.chevron = QPointF(m_featuredCard.right() - 24, row.rect.center().y());
-            m_rows.append(row);
-        }
-    }
     for (int k = 0; k < nv; ++k) {
         RowHit row;
         row.item = m_view.at(k);
@@ -910,14 +1026,14 @@ void XjsMarketWindow::LayoutGrid() {
         const qreal cy = row.rect.center().y();
         const Item& it = m_all.at(row.item);
         if (it.remote) {
-            row.install = QRectF(m_allCard.right() - 106, cy - 15, 80, 30);
+            row.install = QRectF(m_allCard.right() - 142, cy - 15, 82, 30);
         } else if (it.updateAvailable) {
             row.install = QRectF(m_allCard.right() - 214, cy - 15, 80, 30);
             if (!it.installing) row.toggle = QRectF(m_allCard.right() - 94, cy - 10, 40, 20);
         } else {
             row.toggle = QRectF(m_allCard.right() - 94, cy - 10, 40, 20);
         }
-        row.chevron = QPointF(m_allCard.right() - 30, cy);
+        row.chevron = QPointF(m_allCard.right() - 28, cy);
         m_rows.append(row);
     }
 
@@ -1399,18 +1515,26 @@ void XjsMarketWindow::DrawConfigSection(QPainter& p) {
     if (m_cfgRows.isEmpty() || m_cfgCard.isEmpty()) return;
     const UiPalette c = Palette();
     const QFont base = font();
+    int configurable = 0;
+    for (const CfgRow& row : m_cfgRows) {
+        if (row.kind != QStringLiteral("分组") && row.kind != QStringLiteral("信息"))
+            ++configurable;
+    }
     p.setPen(QPen(c.stroke, 1));
     p.setBrush(c.card);
     p.drawRoundedRect(m_cfgCard, kCardRadius, kCardRadius);
     p.setFont(FontOf(base, 15, QFont::DemiBold));
     p.setPen(c.text);
     p.drawText(QRectF(m_cfgCard.left() + 24, m_cfgCard.top() + 12, 220, 28),
-               Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("插件配置"));
-    p.setFont(FontOf(base, 11));
-    p.setPen(c.faint);
-    p.drawText(QRectF(m_cfgCard.right() - 220, m_cfgCard.top() + 14, 196, 24),
-               Qt::AlignRight | Qt::AlignVCenter,
-               QStringLiteral("%1 项").arg(m_cfgRows.size()));
+               Qt::AlignLeft | Qt::AlignVCenter,
+               configurable > 0 ? QStringLiteral("插件设置") : QStringLiteral("使用说明"));
+    if (configurable > 0) {
+        p.setFont(FontOf(base, 11));
+        p.setPen(c.faint);
+        p.drawText(QRectF(m_cfgCard.right() - 220, m_cfgCard.top() + 14, 196, 24),
+                   Qt::AlignRight | Qt::AlignVCenter,
+                   QStringLiteral("%1 项可调").arg(configurable));
+    }
 
     bool prevVisible = false;
     for (int i = 0; i < m_cfgRows.size(); ++i) {
@@ -1487,6 +1611,15 @@ void XjsMarketWindow::LayoutDetail() {
     const int cw = ContentW();
     m_crumbRect = QRectF(ContentX(), 16, 76, 30);
     m_detailUninstallRect = QRectF();
+    m_detailInstallRect = QRectF();
+    m_previewCard = QRectF();
+    m_overviewToggleRect = QRectF();
+    m_previewRects.clear();
+    m_previewKeys.clear();
+    m_introBlocks.clear();
+    m_introImageRects.clear();
+    m_introImageUrls.clear();
+    m_infoRows = 7;
     if (m_detailItem < 0) {
         for (int i = 0; i < m_all.size(); ++i) {
             if (m_all.at(i).id == m_detailId) {
@@ -1502,35 +1635,130 @@ void XjsMarketWindow::LayoutDetail() {
         m_detailCard = QRectF(0, 0, cw, 112);
         m_detailSwitchRect = QRectF(cw - 92, 24, 44, 22);
         m_overviewCard = QRectF(0, 128, cw, 96);
-        m_infoCard = QRectF(0, m_overviewCard.bottom() + 16, cw, kCardHeader + 6 * 40 + 8);
+        m_overviewToggleRect = QRectF(16, m_overviewCard.top() + 6, cw - 32, 40);
+        m_infoCard = QRectF(0, m_overviewCard.bottom() + 16, cw, kCardHeader + 7 * 40 + 8);
         m_contentH = int(m_infoCard.bottom()) + 24;
         m_rows.clear();
         return;
     }
 
     const Item& it = m_all.at(m_detailItem);
-    /* 头部右侧危险药丸：与标题同一垂直带，右缘对齐资料卡右缘；卸载的靶区/绘制/命中
-       共用这一份矩形，禁止在 DrawHeader/mousePress 各算一遍。 */
+    /* 概述默认状态：未安装的商城插件展开（用户要先看介绍再决定装不装）；
+       已安装插件默认收起，避免每次进详情页都被大段图文顶走。用户点标题行可手动展开/收起。 */
+    const bool installed = !it.remote;
+    if (m_overviewFor != it.id) {
+        m_overviewFor = it.id;
+        m_overviewOpen = !installed;
+        m_overviewWasInstalled = installed;
+    } else if (!m_overviewWasInstalled && installed) {
+        /* 详情页里刚点安装并完成：远程条目变成已安装，自动收起概述。 */
+        m_overviewWasInstalled = true;
+        m_overviewOpen = false;
+    } else {
+        m_overviewWasInstalled = installed;
+    }
+    /* 头部右侧操作药丸：未安装插件只显示「安装插件」，不显示启用开关/卸载；
+       已安装且有更新时与「卸载插件」并排。靶区/绘制/命中共用这一份矩形。 */
     const QFont btnFont = FontOf(font(), 12);
-    const int btnW = qBound(96, QFontMetrics(btnFont).horizontalAdvance(QStringLiteral("卸载插件")) + 32, 128);
-    m_detailUninstallRect = QRectF(ContentX() + cw - btnW, 66, btnW, 34);
+    const QFontMetrics btnFm(btnFont);
+    int rightEdge = cw;
+    if (!it.remote) {
+        const int btnW = qBound(96, btnFm.horizontalAdvance(QStringLiteral("卸载插件")) + 32, 128);
+        m_detailUninstallRect = QRectF(ContentX() + cw - btnW, 66, btnW, 34);
+        rightEdge = cw - btnW - 8;
+    }
+    if (it.remote || it.updateAvailable) {
+        const QString actionText = it.installing
+                                       ? InstallButtonText(true, it.installPhase, it.installPercent,
+                                                           !it.remote)
+                                       : (it.remote ? QStringLiteral("安装插件")
+                                                    : QStringLiteral("更新插件"));
+        const int btnW = qBound(96, btnFm.horizontalAdvance(actionText) + 32, 156);
+        m_detailInstallRect = QRectF(ContentX() + rightEdge - btnW, 66, btnW, 34);
+    }
     m_detailCard = QRectF(0, 0, cw, 112);
-    m_detailSwitchRect = QRectF(cw - 94, 24, 44, 22);
+    m_detailSwitchRect = it.remote ? QRectF() : QRectF(cw - 94, 24, 44, 22);
 
-    const QFont descFont = FontOf(font(), 13);
-    int descH = TextHeight(it.desc.isEmpty() ? QStringLiteral("暂无简介") : it.desc, descFont, cw - 48);
-    int errH = it.error.isEmpty() ? 0 : TextHeight(it.error, FontOf(font(), 12), cw - 48);
-    int overviewH = 48 + errH + (errH > 0 ? 8 : 0) + descH + 20;
+    const QString detailText = it.detail.isEmpty()
+                                   ? (it.desc.isEmpty() ? QStringLiteral("暂无简介") : it.desc)
+                                   : it.detail;
+    const int errH = it.error.isEmpty() ? 0 : TextHeight(it.error, FontOf(font(), 12), cw - 48);
+    const int overviewH = m_overviewOpen ? BuildIntroBlocks(detailText, errH) : 52;
     m_overviewCard = QRectF(0, 144, cw, overviewH);
-    m_infoCard = QRectF(0, m_overviewCard.bottom() + 16, cw, kCardHeader + 6 * 40 + 8);
+    m_overviewToggleRect = QRectF(16, m_overviewCard.top() + 6, cw - 32, 40);
+
+    qreal y = m_overviewCard.bottom();
+    /* 详情里已经用 Markdown 图片展示过的截图不再在「预览展示」重复一遍；
+       视频与未被正文引用的额外截图照常留在预览卡。概述收起时没有布局正文，
+       但同样要从正文提取图片地址，避免收起后截图又跑到预览卡里重复展示。 */
+    QSet<QString> inlineUrls;
+    if (m_overviewOpen) {
+        for (const IntroBlock& b : m_introBlocks)
+            if (b.kind == IntroBlock::Image) inlineUrls.insert(b.url);
+    } else {
+        static const QRegularExpression imgRe(
+            QStringLiteral("^!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)$"));
+        const QStringList lines = detailText.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
+        for (QString line : lines) {
+            const QRegularExpressionMatch im = imgRe.match(line.trimmed());
+            if (im.hasMatch()) inlineUrls.insert(im.captured(2).trimmed());
+        }
+    }
+    QStringList galleryShots;
+    for (const QString& shot : it.shots)
+        if (!inlineUrls.contains(shot)) galleryShots.append(shot);
+    const int mediaCount = galleryShots.size() + (it.videoUrl.isEmpty() ? 0 : 1);
+    if (mediaCount > 0) {
+        const int cols = mediaCount == 1 ? 1 : 2;
+        const qreal innerW = cw - 48;
+        const qreal cellW = (innerW - (cols - 1) * 12) / cols;
+        const qreal cellH = cols == 1
+                                ? qMin<qreal>(360, qMax<qreal>(180, cellW * 0.60))
+                                : qBound<qreal>(150, cellW * 0.62, 260);
+        const int rows = (mediaCount + cols - 1) / cols;
+        m_previewCard = QRectF(0, y + 16, cw,
+                               kCardHeader + rows * cellH + (rows - 1) * 12 + 16);
+        qreal py = m_previewCard.top() + kCardHeader;
+        int slot = 0;
+        if (!it.videoUrl.isEmpty()) {
+            const int col = slot % cols;
+            const int row = slot / cols;
+            m_previewKeys.append(QStringLiteral("vid:") + it.videoUrl);
+            m_previewRects.append(QRectF(24 + col * (cellW + 12), py + row * (cellH + 12),
+                                         cellW, cellH));
+            ++slot;
+        }
+        for (const QString& url : galleryShots) {
+            const int col = slot % cols;
+            const int row = slot / cols;
+            m_previewKeys.append(QStringLiteral("img:") + url);
+            m_previewRects.append(QRectF(24 + col * (cellW + 12), py + row * (cellH + 12),
+                                         cellW, cellH));
+            ++slot;
+        }
+        y = m_previewCard.bottom();
+    }
+
+    /* 已安装插件的主要诉求是启停与改设置：有配置项时把「插件设置/使用说明」放在
+       插件信息前面，减少为了找个开关先滚过一大段技术资料的情况。 */
     if (m_cfgFor != m_detailId) RebuildConfigRows();
     m_cfgCard = QRectF();
-    if (!m_cfgRows.isEmpty()) {
+    const bool hasCfg = !m_cfgRows.isEmpty();
+    const bool cfgFirst = !it.remote && hasCfg;
+    if (cfgFirst) {
+        m_cfgCard = QRectF(0, y + 16, cw, 0);
+        LayoutConfigRows(m_cfgCard.top() + kCardHeader);
+        y = m_cfgCard.bottom();
+    }
+    m_infoRows = it.remote ? 7 : 5;
+    m_infoCard = QRectF(0, y + 16, cw, kCardHeader + m_infoRows * 40 + 8);
+    if (hasCfg && !cfgFirst) {
         m_cfgCard = QRectF(0, m_infoCard.bottom() + 16, cw, 0);
         LayoutConfigRows(m_cfgCard.top() + kCardHeader);
     } else {
         m_contentH = int(m_infoCard.bottom()) + 24;
     }
+    EnsurePreviewImages(it);
     m_rows.clear();
 }
 
@@ -1580,12 +1808,14 @@ void XjsMarketWindow::SyncCaptionTheme() {
 void XjsMarketWindow::GoDetail(const QString& id) {
     if (id.isEmpty()) return;
     EndCfgEdit(true);
+    m_lightbox.Close();
     const bool found = std::any_of(m_all.cbegin(), m_all.cend(),
                                    [&](const Item& it) { return it.id == id; });
     if (!found) return;
     m_gridScroll = m_scroll;
     m_detailId = id;
     m_detailItem = -1;
+    m_overviewFor.clear();
     m_cfgRows.clear();
     m_cfgFor.clear();
     m_cfgCard = QRectF();
@@ -1600,8 +1830,10 @@ void XjsMarketWindow::GoDetail(const QString& id) {
 void XjsMarketWindow::LeaveDetail() {
     if (m_detailId.isEmpty()) return;
     EndCfgEdit(true);
+    m_lightbox.Close();
     m_detailId.clear();
     m_detailItem = -1;
+    m_overviewFor.clear();
     m_cfgRows.clear();
     m_cfgFor.clear();
     m_cfgCard = QRectF();
@@ -1737,8 +1969,435 @@ void XjsMarketWindow::OpenPluginDirectory() {
 void XjsMarketWindow::Notice(const QString& text, bool err) {
     m_notice = text;
     m_noticeErr = err;
-    if (m_noticeTimer) m_noticeTimer->start(4500);
+    if (m_noticeTimer) {
+        /* 成功提示 4.5 秒淡出即可；失败提示常驻到用户关闭或发起下一次操作，避免还没看清就消失。 */
+        if (err) m_noticeTimer->stop();
+        else m_noticeTimer->start(4500);
+    }
     update();
+}
+
+void XjsMarketWindow::StartItemInstall(const Item& it) {
+    const bool isUpdate = !it.remote && it.updateAvailable;
+    if (!it.remote && !isUpdate) return;
+    if (it.installing) {
+        Notice(isUpdate ? QStringLiteral("正在更新“%1”…").arg(it.name)
+                        : QStringLiteral("正在安装“%1”…").arg(it.name),
+               false);
+        return;
+    }
+    if (isUpdate) {
+        /* 热更新前让用户自己确认：明确告知版本变化、无需重启以及配置/数据保留。 */
+        QMessageBox box(this);
+        box.setWindowTitle(QStringLiteral("更新插件"));
+        box.setIcon(QMessageBox::Question);
+        const QString verFrom = it.version.isEmpty() ? QStringLiteral("当前版本")
+                                                      : QStringLiteral("v") + it.version;
+        const QString verTo = it.updateVersion.isEmpty() ? QStringLiteral("最新版本")
+                                                          : QStringLiteral("v") + it.updateVersion;
+        box.setText(QStringLiteral("把“%1”从 %2 更新到 %3？").arg(it.name, verFrom, verTo));
+        box.setInformativeText(QStringLiteral(
+            "更新时会在后台下载并校验新版本，完成后插件自动换成新版并恢复原来的启用状态，"
+            "不需要退出蜗牛快搜；配置和个人数据都会保留。"));
+        QAbstractButton* goBtn = box.addButton(QStringLiteral("立即更新"), QMessageBox::AcceptRole);
+        QAbstractButton* laterBtn = box.addButton(QStringLiteral("暂不更新"), QMessageBox::RejectRole);
+        box.setDefaultButton(qobject_cast<QPushButton*>(laterBtn));
+        box.exec();
+        if (box.clickedButton() != goBtn) return;
+    }
+    QString err;
+    PluginMarketService& market = PluginMarketService::Instance();
+    const bool started = isUpdate ? market.Update(it.id, &err) : market.Install(it.id, &err);
+    if (!started) {
+        Notice(err.isEmpty() ? (isUpdate ? QStringLiteral("无法开始更新")
+                                         : QStringLiteral("无法开始安装"))
+                             : err,
+               true);
+    } else if (isUpdate) {
+        Notice(QStringLiteral("正在下载并更新“%1”至 v%2，无需退出…")
+                   .arg(it.name, it.updateVersion),
+               false);
+    } else {
+        Notice(QStringLiteral("正在下载安装“%1”…").arg(it.name), false);
+    }
+    update();
+}
+
+int XjsMarketWindow::BuildIntroBlocks(const QString& text, int errH) {
+    m_introBlocks.clear();
+    m_introImageRects.clear();
+    m_introImageUrls.clear();
+    const QFont base = font();
+    const QFont body = FontOf(base, 13);
+    const QFont h1 = FontOf(base, 17, QFont::DemiBold);
+    const QFont h2 = FontOf(base, 15, QFont::DemiBold);
+    const QFont h3 = FontOf(base, 13, QFont::DemiBold);
+    const int cw = ContentW();
+    const qreal x = 24;
+    const qreal w = qMax(80, cw - 48);
+    const int cardTop = 144;
+    qreal y = cardTop + 46 + errH + (errH > 0 ? 8 : 0);
+    bool any = false;
+    QStringList para;
+
+    auto flushPara = [&]() {
+        if (para.isEmpty()) return;
+        const QString joined = IntroPlainText(para.join(QLatin1Char('\n')).trimmed());
+        para.clear();
+        if (joined.isEmpty()) return;
+        if (any) y += 8;
+        const int h = TextHeight(joined, body, int(w));
+        IntroBlock b;
+        b.kind = IntroBlock::Paragraph;
+        b.text = joined;
+        b.rect = QRectF(x, y, w, h);
+        m_introBlocks.append(b);
+        y += h;
+        any = true;
+    };
+
+    static const QRegularExpression imgRe(
+        QStringLiteral("^!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)$"));
+    const QStringList lines = text.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
+    for (QString line : lines) {
+        if (line.endsWith(QLatin1Char('\r'))) line.chop(1);
+        const QString t = line.trimmed();
+        if (t.isEmpty()) {
+            flushPara();
+            continue;
+        }
+        const QRegularExpressionMatch im = imgRe.match(t);
+        if (im.hasMatch()) {
+            flushPara();
+            const QString url = im.captured(2).trimmed();
+            if (!url.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive) &&
+                !url.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive))
+                continue;
+            const QString alt = IntroPlainText(im.captured(1).trimmed());
+            if (any) y += 8;
+            const QPixmap pm = m_imgCache.value(url);
+            const bool failed = m_imgFailed.contains(url);
+            qreal boxH = 220;
+            QRectF imgRect;
+            if (!pm.isNull()) {
+                const qreal aspect = qreal(pm.height()) / qMax(1, pm.width());
+                // 竖版截图（例如对话记录）按 380 高会压成很窄的一条，给它更高的上限。
+                const qreal maxH = aspect > 1.1 ? kIntroImagePortraitMaxH : kIntroImageMaxH;
+                boxH = qBound<qreal>(150.0, qMin<qreal>(maxH, w * aspect), maxH);
+                const qreal scale = qMin(w / qMax(1, pm.width()),
+                                         boxH / qMax(1, pm.height()));
+                const qreal dw = pm.width() * scale;
+                const qreal dh = pm.height() * scale;
+                imgRect = QRectF(x + (w - dw) / 2.0, y + (boxH - dh) / 2.0, dw, dh);
+            } else if (failed) {
+                boxH = 88;
+            }
+            IntroBlock b;
+            b.kind = IntroBlock::Image;
+            b.url = url;
+            b.text = alt;
+            b.rect = QRectF(x, y, w, boxH);
+            b.imageRect = imgRect;
+            m_introBlocks.append(b);
+            m_introImageRects.append(b.rect);
+            m_introImageUrls.append(url);
+            y += boxH;
+            if (!alt.isEmpty()) y += 22;
+            y += 10;
+            any = true;
+            continue;
+        }
+        int level = 0;
+        QString ht = t;
+        if (t.startsWith(QStringLiteral("### "))) {
+            level = 3;
+            ht = t.mid(4);
+        } else if (t.startsWith(QStringLiteral("## "))) {
+            level = 2;
+            ht = t.mid(3);
+        } else if (t.startsWith(QStringLiteral("# "))) {
+            level = 1;
+            ht = t.mid(2);
+        }
+        if (level > 0) {
+            flushPara();
+            const QString clean = IntroPlainText(ht.trimmed());
+            if (clean.isEmpty()) continue;
+            if (any) y += 12;
+            const QFont hf = level == 1 ? h1 : (level == 2 ? h2 : h3);
+            const int hh = TextHeight(clean, hf, int(w));
+            IntroBlock b;
+            b.kind = IntroBlock::Heading;
+            b.level = level;
+            b.text = clean;
+            b.rect = QRectF(x, y, w, hh);
+            m_introBlocks.append(b);
+            y += hh + 4;
+            any = true;
+            continue;
+        }
+        if (t.startsWith(QStringLiteral("- ")) || t.startsWith(QStringLiteral("* ")) ||
+            t.startsWith(QStringLiteral("• "))) {
+            flushPara();
+            const QString bt = IntroPlainText(t.mid(2).trimmed());
+            if (bt.isEmpty()) continue;
+            if (any) y += 5;
+            const int bh = TextHeight(bt, body, int(w - 18));
+            IntroBlock b;
+            b.kind = IntroBlock::Bullet;
+            b.text = bt;
+            b.rect = QRectF(x + 18, y, w - 18, bh);
+            m_introBlocks.append(b);
+            y += bh;
+            any = true;
+            continue;
+        }
+        para << t;
+    }
+    flushPara();
+    if (!any) {
+        IntroBlock b;
+        b.kind = IntroBlock::Paragraph;
+        b.text = QStringLiteral("暂无简介");
+        b.rect = QRectF(x, y, w, TextHeight(b.text, body, int(w)));
+        m_introBlocks.append(b);
+        y += b.rect.height();
+    }
+    return int(y + 16 - cardTop);
+}
+
+void XjsMarketWindow::DrawImageLoading(QPainter& p, const QRectF& rect, const QString& text) {
+    if (rect.isEmpty()) return;
+    const UiPalette c = Palette();
+    const QFont base = font();
+    const qreal radius = 8;
+    const QColor bg = c.dark ? QColor(255, 255, 255, 10) : QColor(0, 0, 0, 8);
+    p.save();
+    p.setPen(QPen(c.stroke, 1));
+    p.setBrush(bg);
+    p.drawRoundedRect(rect, radius, radius);
+
+    /* 一道柔和的高光从左到右扫过占位框，告诉用户“在加载，不是卡住了”。 */
+    p.save();
+    p.setClipPath(Rounded(rect.adjusted(1, 1, -1, -1), radius - 1), Qt::IntersectClip);
+    const qreal bandW = qMax<qreal>(70.0, rect.width() * 0.34);
+    const qreal travel = rect.width() + bandW * 2.0;
+    const qreal t = qreal(m_imgSpinPhase) / 24.0;
+    const qreal x0 = rect.left() - bandW + travel * t;
+    QLinearGradient g(x0, 0, x0 + bandW, 0);
+    const QColor hi = c.dark ? QColor(255, 255, 255, 22) : QColor(255, 255, 255, 170);
+    QColor lo = hi;
+    lo.setAlpha(0);
+    g.setColorAt(0.0, lo);
+    g.setColorAt(0.45, hi);
+    g.setColorAt(0.55, hi);
+    g.setColorAt(1.0, lo);
+    p.fillRect(rect, g);
+    p.restore();
+
+    const bool compact = rect.height() < 150 || rect.width() < 240;
+    const qreal R = compact ? 9.0 : 12.0;
+    const QFont tf = FontOf(base, compact ? 11 : 12);
+    const int dots = (m_imgSpinPhase / 3) % 4;
+    const QString label = text + QString(dots, QLatin1Char('.'));
+    const QFontMetrics fm(tf);
+    const qreal blockH = R * 2 + 6 + fm.height();
+    const qreal cy = rect.top() + (rect.height() - blockH) / 2.0 + R;
+    const QPointF center(rect.center().x(), cy);
+    const QRectF ring(center.x() - R, center.y() - R, R * 2, R * 2);
+
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(WithAlpha(c.stroke, 150), 2.0));
+    p.drawEllipse(ring);
+    p.setPen(QPen(c.accent, 2.2, Qt::SolidLine, Qt::RoundCap));
+    p.drawArc(ring, (90 - m_imgSpinPhase * 15) * 16, 100 * 16);
+
+    p.setFont(tf);
+    p.setPen(c.dim);
+    const QRectF tr(rect.left() + 8, center.y() + R + 6, rect.width() - 16, fm.height());
+    p.drawText(tr, Qt::AlignCenter, label);
+    p.restore();
+}
+
+void XjsMarketWindow::DrawIntroBlocks(QPainter& p) {
+    const UiPalette c = Palette();
+    const QFont base = font();
+    const QFont body = FontOf(base, 13);
+    for (const IntroBlock& b : m_introBlocks) {
+        switch (b.kind) {
+        case IntroBlock::Paragraph:
+            p.setFont(body);
+            p.setPen(c.dim);
+            p.drawText(b.rect, Qt::TextWordWrap | Qt::TextWrapAnywhere, b.text);
+            break;
+        case IntroBlock::Heading: {
+            const QFont hf = b.level == 1 ? FontOf(base, 17, QFont::DemiBold)
+                                          : (b.level == 2 ? FontOf(base, 15, QFont::DemiBold)
+                                                          : FontOf(base, 13, QFont::DemiBold));
+            p.setFont(hf);
+            p.setPen(c.text);
+            p.drawText(b.rect, Qt::TextWordWrap | Qt::TextWrapAnywhere, b.text);
+            break;
+        }
+        case IntroBlock::Bullet: {
+            p.setFont(body);
+            p.setPen(c.accent);
+            p.drawText(QRectF(b.rect.left() - 18, b.rect.top(), 14,
+                              QFontMetrics(body).height()),
+                       Qt::AlignLeft | Qt::AlignTop, QStringLiteral("•"));
+            p.setPen(c.dim);
+            p.drawText(b.rect, Qt::TextWordWrap | Qt::TextWrapAnywhere, b.text);
+            break;
+        }
+        case IntroBlock::Image: {
+            const QPixmap pm = m_imgCache.value(b.url);
+            p.save();
+            if (!pm.isNull()) {
+                const QPainterPath clip = Rounded(b.imageRect, 8);
+                p.setClipPath(clip, Qt::IntersectClip);
+                p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                p.drawPixmap(b.imageRect, pm, QRectF(0, 0, pm.width(), pm.height()));
+                p.restore();
+                p.save();
+                p.setBrush(Qt::NoBrush);
+                p.setPen(QPen(c.stroke, 1));
+                p.drawRoundedRect(b.imageRect, 8, 8);
+            } else if (m_imgFailed.contains(b.url)) {
+                const QColor bg = c.dark ? QColor(255, 255, 255, 10)
+                                         : QColor(0, 0, 0, 8);
+                p.setPen(QPen(c.stroke, 1));
+                p.setBrush(bg);
+                p.drawRoundedRect(b.rect, 8, 8);
+                p.setFont(FontOf(base, 12));
+                p.setPen(c.faint);
+                p.drawText(b.rect, Qt::AlignCenter, QStringLiteral("配图加载失败 · 点击重试"));
+            } else {
+                DrawImageLoading(p, b.rect, QStringLiteral("正在加载配图"));
+            }
+            p.restore();
+            if (!b.text.isEmpty()) {
+                p.setFont(FontOf(base, 11));
+                p.setPen(c.faint);
+                p.drawText(QRectF(b.rect.left(), b.rect.bottom() + 4, b.rect.width(), 18),
+                           Qt::AlignHCenter | Qt::AlignVCenter, b.text);
+            }
+            break;
+        }
+        }
+    }
+}
+
+/* 配图/预览图点击后的窗内灯箱：直接使用已经加载的缓存图，不跳转浏览器。
+   灯箱统一深色底，避免详情页浅色皮肤下半透明遮罩发白、工具条文字看不清。 */
+void XjsMarketWindow::OpenImageZoom(const QString& url) {
+    const QPixmap pm = m_imgCache.value(url);
+    if (pm.isNull()) return;
+    m_zoomRot = 0;
+    if (!m_lightbox.Open(pm.toImage(), 0)) return;
+    m_lightbox.SetFullRequest(0);
+    ClearHover();
+    update();
+}
+
+void XjsMarketWindow::DrawImageZoom(QPainter& p) {
+    if (!m_lightbox.Active()) return;
+    const UiPalette c = Palette();
+    Skin lb = App::Get().skin;
+    lb.bg1 = QColor(8, 10, 14);
+    lb.panel2 = QColor(32, 35, 42);
+    lb.border = QColor(78, 84, 94);
+    lb.rowHover = QColor(255, 255, 255, 30);
+    lb.text = QColor(245, 246, 248);
+    lb.textDim = QColor(206, 210, 218);
+    lb.textFaint = QColor(160, 166, 176);
+    lb.accent = c.accent.lightness() > 140 ? c.accent : QColor(96, 165, 250);
+    m_lightbox.Paint(p, 1.0, width(), height(), lb);
+
+    const QString hint = QStringLiteral("点击空白处或按 Esc 关闭 · 滚轮缩放 · 按住图片拖动");
+    const QFont hf = FontOf(font(), 12);
+    const QFontMetrics fm(hf);
+    const qreal tw = fm.horizontalAdvance(hint) + 24;
+    const QRectF pill((width() - tw) / 2.0, 10, tw, 26);
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0, 0, 0, 150));
+    p.drawRoundedRect(pill, 13, 13);
+    p.setFont(hf);
+    p.setPen(QColor(235, 238, 244));
+    p.drawText(pill, Qt::AlignCenter, hint);
+    p.restore();
+}
+
+void XjsMarketWindow::SyncImageSpin() {
+    if (!m_imgSpinTimer) {
+        m_imgSpinTimer = new QTimer(this);
+        m_imgSpinTimer->setInterval(70);
+        connect(m_imgSpinTimer, &QTimer::timeout, this, [this]() {
+            if (m_imgLoading.isEmpty() || !IsDetail()) {
+                m_imgSpinTimer->stop();
+                return;
+            }
+            m_imgSpinPhase = (m_imgSpinPhase + 1) % 24;
+            update();
+        });
+    }
+    if (!m_imgLoading.isEmpty() && IsDetail()) {
+        if (!m_imgSpinTimer->isActive()) m_imgSpinTimer->start();
+    } else {
+        m_imgSpinTimer->stop();
+    }
+}
+
+void XjsMarketWindow::EnsurePreviewImages(const Item& it) {
+    QStringList urls = it.shots;
+    for (const QString& u : m_introImageUrls)
+        if (!urls.contains(u)) urls.append(u);
+    if (!it.videoCover.isEmpty()) urls.prepend(it.videoCover);
+    if (urls.isEmpty()) {
+        SyncImageSpin();
+        return;
+    }
+    if (!m_imgNam) m_imgNam = new QNetworkAccessManager(this);
+    for (const QString& raw : urls) {
+        const QString url = raw.trimmed();
+        if (url.isEmpty() || m_imgCache.contains(url) || m_imgLoading.contains(url) ||
+            m_imgFailed.contains(url))
+            continue;
+        m_imgLoading.insert(url);
+        QNetworkRequest req{QUrl(url)};
+        // 网络慢时多等一会儿；等待期间占位框有加载动画，不会像卡死。
+        req.setTransferTimeout(20000);
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+        QNetworkReply* reply = m_imgNam->get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, url]() {
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const bool ok = reply->error() == QNetworkReply::NoError && status == 200;
+            const QByteArray data = ok ? reply->readAll() : QByteArray();
+            reply->deleteLater();
+            m_imgLoading.remove(url);
+            if (ok && !data.isEmpty() && data.size() <= 12 * 1024 * 1024) {
+                QPixmap pm;
+                if (pm.loadFromData(data) && !pm.isNull()) m_imgCache.insert(url, pm);
+                else m_imgFailed.insert(url);
+            } else {
+                m_imgFailed.insert(url);
+            }
+            SyncImageSpin();
+            // 图文介绍里的配图从占位高度变为真实比例后，概述卡和下方卡片都要跟着重排。
+            if (IsDetail()) {
+                const qreal keep = m_scroll;
+                Layout();
+                m_scroll = qBound<qreal>(0, keep, MaxScroll());
+                update();
+            } else {
+                update();
+            }
+            SyncImageSpin();
+        });
+    }
+    SyncImageSpin();
 }
 
 QPointF XjsMarketWindow::ContentPoint(const QPointF& pt) const {
@@ -1789,7 +2448,15 @@ QJsonObject XjsMarketWindow::UiLayout() {
         if (PluginMarketService::Instance().InstallingIsUpdate())
             o.insert(QStringLiteral("更新中"), PluginMarketService::Instance().InstallingId());
     }
-    if (!m_detailId.isEmpty()) o.insert(QStringLiteral("详情插件"), m_detailId);
+    if (!m_detailId.isEmpty()) {
+        o.insert(QStringLiteral("详情插件"), m_detailId);
+        if (m_detailItem >= 0 && m_detailItem < m_all.size()) {
+            const Item& dit = m_all.at(m_detailItem);
+            o.insert(QStringLiteral("官方"), dit.official);
+            o.insert(QStringLiteral("来源"), dit.official ? QStringLiteral("官方")
+                                                           : QStringLiteral("第三方"));
+        }
+    }
     if (!m_searchText.isEmpty()) o.insert(QStringLiteral("搜索"), m_searchText);
     auto rectJson = [](const QRectF& r) {
         QJsonArray a;
@@ -1813,7 +2480,7 @@ QJsonObject XjsMarketWindow::UiLayout() {
     for (int i = 0; i < m_navRects.size(); ++i) {
         QJsonObject c = baseCtl(CategoryTitle(i), QStringLiteral("点击"), m_navRects[i]);
         c.insert(QStringLiteral("分类"), i);
-        c.insert(QStringLiteral("选中"), i == m_cat);
+        c.insert(QStringLiteral("选中"), !IsDetail() && i == m_cat);
         controls.append(c);
     }
     controls.append(baseCtl(QStringLiteral("打开插件目录"), QStringLiteral("点击"), m_openDirRect));
@@ -1824,6 +2491,9 @@ QJsonObject XjsMarketWindow::UiLayout() {
         if (m_showSummary)
             controls.append(baseCtl(QStringLiteral("打开插件目录（推荐卡）"),
                                     QStringLiteral("点击"), contentToClient(m_summaryLinkRect)));
+        if (!m_retryRect.isEmpty())
+            controls.append(baseCtl(QStringLiteral("重新加载"), QStringLiteral("点击"),
+                                    contentToClient(m_retryRect)));
         for (int i = 0; i < m_rows.size(); ++i) {
             const RowHit& row = m_rows[i];
             if (row.item < 0 || row.item >= m_all.size()) continue;
@@ -1831,6 +2501,9 @@ QJsonObject XjsMarketWindow::UiLayout() {
             QJsonObject c = baseCtl(it.name, QStringLiteral("点击"), contentToClient(row.rect));
             c.insert(QStringLiteral("行"), i);
             c.insert(QStringLiteral("标识"), it.id);
+            c.insert(QStringLiteral("官方"), it.official);
+            c.insert(QStringLiteral("来源"), it.official ? QStringLiteral("官方")
+                                                           : QStringLiteral("第三方"));
             c.insert(QStringLiteral("启用"), it.enabled);
             c.insert(QStringLiteral("精选"), row.featured);
             c.insert(QStringLiteral("可安装"), it.remote);
@@ -1869,14 +2542,60 @@ QJsonObject XjsMarketWindow::UiLayout() {
     } else {
         controls.append(baseCtl(QStringLiteral("返回"), QStringLiteral("点击"), m_backRect));
         controls.append(baseCtl(QStringLiteral("面包屑"), QStringLiteral("点击"), m_crumbRect));
+        if (!m_detailInstallRect.isEmpty() && m_detailItem >= 0) {
+            const Item& it = m_all.at(m_detailItem);
+            const bool isUpdate = !it.remote && it.updateAvailable;
+            QJsonObject btn = baseCtl(
+                it.installing
+                    ? InstallButtonText(true, it.installPhase, it.installPercent, isUpdate)
+                    : (it.remote ? QStringLiteral("安装插件") : QStringLiteral("更新插件")),
+                QStringLiteral("点击"), m_detailInstallRect);
+            btn.insert(QStringLiteral("标识"), it.id);
+            btn.insert(QStringLiteral("可安装"), it.remote);
+            btn.insert(QStringLiteral("可更新"), isUpdate);
+            btn.insert(QStringLiteral("安装中"), it.installing);
+            btn.insert(QStringLiteral("安装阶段"), it.installing ? it.installPhase : QString());
+            btn.insert(QStringLiteral("安装进度"), it.installing ? it.installPercent : -1);
+            controls.append(btn);
+        }
         if (!m_detailUninstallRect.isEmpty())
             controls.append(baseCtl(QStringLiteral("卸载插件"), QStringLiteral("点击"),
                                     m_detailUninstallRect));
-        QJsonObject sw = baseCtl(QStringLiteral("详情开关"), QStringLiteral("点击"),
-                                  contentToClient(m_detailSwitchRect));
-        if (m_detailItem >= 0 && m_detailItem < m_all.size())
-            sw.insert(QStringLiteral("启用"), m_all.at(m_detailItem).enabled);
-        controls.append(sw);
+        if (!m_detailSwitchRect.isEmpty()) {
+            QJsonObject sw = baseCtl(QStringLiteral("详情开关"), QStringLiteral("点击"),
+                                      contentToClient(m_detailSwitchRect));
+            if (m_detailItem >= 0 && m_detailItem < m_all.size())
+                sw.insert(QStringLiteral("启用"), m_all.at(m_detailItem).enabled);
+            controls.append(sw);
+        }
+        if (!m_overviewToggleRect.isEmpty()) {
+            QJsonObject ov = baseCtl(QStringLiteral("概述"), QStringLiteral("点击"),
+                                     contentToClient(m_overviewToggleRect));
+            ov.insert(QStringLiteral("类型"), QStringLiteral("概述折叠"));
+            ov.insert(QStringLiteral("展开"), m_overviewOpen);
+            if (m_detailItem >= 0 && m_detailItem < m_all.size())
+                ov.insert(QStringLiteral("已安装"), !m_all.at(m_detailItem).remote);
+            controls.append(ov);
+        }
+        for (int i = 0; i < m_previewRects.size() && i < m_previewKeys.size(); ++i) {
+            const QString key = m_previewKeys.at(i);
+            const bool isVideo = key.startsWith(QStringLiteral("vid:"));
+            QJsonObject ctl = baseCtl(isVideo ? QStringLiteral("播放演示视频")
+                                               : QStringLiteral("预览图片 %1").arg(i + 1),
+                                      QStringLiteral("点击"), contentToClient(m_previewRects.at(i)));
+            ctl.insert(QStringLiteral("类型"), isVideo ? QStringLiteral("视频")
+                                                       : QStringLiteral("图片"));
+            ctl.insert(QStringLiteral("地址"), key.mid(4));
+            controls.append(ctl);
+        }
+        for (int i = 0; i < m_introImageRects.size(); ++i) {
+            QJsonObject ctl = baseCtl(QStringLiteral("介绍配图 %1").arg(i + 1),
+                                      QStringLiteral("点击"),
+                                      contentToClient(m_introImageRects.at(i)));
+            ctl.insert(QStringLiteral("类型"), QStringLiteral("介绍配图"));
+            ctl.insert(QStringLiteral("地址"), m_introImageUrls.value(i));
+            controls.append(ctl);
+        }
         for (int i = 0; i < m_cfgRows.size(); ++i) {
             const CfgRow& r = m_cfgRows.at(i);
             if (r.hidden) continue;
@@ -1929,6 +2648,7 @@ QJsonObject XjsMarketWindow::UiLayout() {
 }
 
 void XjsMarketWindow::UpdateHover(const QPointF& pt) {
+    if (m_lightbox.Active()) return;
     const int oldNav = m_hoverNav;
     const int oldRow = m_hoverRow;
     const int oldToggle = m_hoverToggleRow;
@@ -1936,9 +2656,13 @@ void XjsMarketWindow::UpdateHover(const QPointF& pt) {
     const bool oldBack = m_hoverBack, oldCrumb = m_hoverCrumb;
     const bool oldOpenDir = m_hoverOpenDir, oldClear = m_hoverClear;
     const bool oldSummary = m_hoverSummaryLink;
+    const bool oldRetry = m_hoverRetry;
     const bool oldNotice = m_hoverNoticeClose, oldSb = m_hoverSb;
     const bool oldDS = m_hoverDetailSwitch;
+    const bool oldDI = m_hoverDetailInstall;
     const bool oldDU = m_hoverDetailUninstall;
+    const bool oldIntroImg = m_hoverIntroImg;
+    const bool oldOverview = m_hoverOverviewToggle;
     const int oldCfgGroup = m_hoverCfgGroup;
     const int oldCfgLink = m_hoverCfgLink;
 
@@ -1950,7 +2674,9 @@ void XjsMarketWindow::UpdateHover(const QPointF& pt) {
     m_hoverCfgLink = -1;
     m_hoverBack = m_hoverCrumb = m_hoverOpenDir = m_hoverClear = m_hoverNoticeClose = false;
     m_hoverSummaryLink = false;
-    m_hoverSb = m_hoverDetailSwitch = m_hoverDetailUninstall = false;
+    m_hoverRetry = false;
+    m_hoverSb = m_hoverDetailSwitch = m_hoverDetailInstall = m_hoverDetailUninstall =
+        m_hoverIntroImg = m_hoverOverviewToggle = false;
 
     if (!m_notice.isEmpty() && m_noticeCloseRect.contains(pt)) m_hoverNoticeClose = true;
     if (MaxScroll() > 0 && ScrollThumb().adjusted(-4, -2, 4, 2).contains(pt)) m_hoverSb = true;
@@ -1964,11 +2690,30 @@ void XjsMarketWindow::UpdateHover(const QPointF& pt) {
     if (m_openDirRect.contains(pt)) m_hoverOpenDir = true;
     if (IsDetail() && m_backRect.contains(pt)) m_hoverBack = true;
     if (IsDetail() && m_crumbRect.contains(pt)) m_hoverCrumb = true;
-    if (IsDetail() && m_detailUninstallRect.contains(pt)) m_hoverDetailUninstall = true;
+    if (IsDetail() && !m_detailInstallRect.isEmpty() && m_detailInstallRect.contains(pt))
+        m_hoverDetailInstall = true;
+    if (IsDetail() && !m_detailUninstallRect.isEmpty() && m_detailUninstallRect.contains(pt))
+        m_hoverDetailUninstall = true;
 
     if (IsDetail()) {
         const QPointF cp = ContentPoint(pt);
-        if (m_detailSwitchRect.contains(cp) && m_detailItem >= 0)
+        if (!m_overviewToggleRect.isEmpty() && m_overviewToggleRect.contains(cp))
+            m_hoverOverviewToggle = true;
+        for (const QRectF& r : m_introImageRects)
+            if (r.contains(cp)) {
+                m_hoverIntroImg = true;
+                break;
+            }
+        if (!m_hoverIntroImg) {
+            for (int i = 0; i < m_previewRects.size() && i < m_previewKeys.size(); ++i) {
+                if (m_previewKeys.at(i).startsWith(QStringLiteral("img:")) &&
+                    m_previewRects.at(i).contains(cp)) {
+                    m_hoverIntroImg = true;   /* 图片可点击放大；视频仍保持原动作 */
+                    break;
+                }
+            }
+        }
+        if (!m_detailSwitchRect.isEmpty() && m_detailSwitchRect.contains(cp) && m_detailItem >= 0)
             m_hoverDetailSwitch = true;
         if (!m_cfgCard.isEmpty() && m_cfgCard.contains(cp)) {
             const int cfg = CfgRowAt(cp);
@@ -1983,8 +2728,9 @@ void XjsMarketWindow::UpdateHover(const QPointF& pt) {
             }
         }
     } else {
-        if (!m_searchText.isEmpty() && m_clearRect.contains(pt)) m_hoverClear = true;
+        if (!m_searchText.isEmpty() && !m_clearRect.isEmpty() && m_clearRect.contains(pt)) m_hoverClear = true;
         if (m_showSummary && m_summaryLinkRect.contains(ContentPoint(pt))) m_hoverSummaryLink = true;
+        if (!m_retryRect.isEmpty() && m_retryRect.contains(ContentPoint(pt))) m_hoverRetry = true;
         const int r = RowAt(pt);
         if (r >= 0) {
             m_hoverRow = r;
@@ -2000,9 +2746,11 @@ void XjsMarketWindow::UpdateHover(const QPointF& pt) {
         oldInstall != m_hoverInstallRow ||
         oldBack != m_hoverBack || oldCrumb != m_hoverCrumb ||
         oldOpenDir != m_hoverOpenDir || oldClear != m_hoverClear ||
-        oldSummary != m_hoverSummaryLink ||
+        oldSummary != m_hoverSummaryLink || oldRetry != m_hoverRetry ||
         oldNotice != m_hoverNoticeClose || oldSb != m_hoverSb ||
-        oldDS != m_hoverDetailSwitch || oldDU != m_hoverDetailUninstall ||
+        oldDS != m_hoverDetailSwitch || oldDI != m_hoverDetailInstall ||
+        oldDU != m_hoverDetailUninstall || oldIntroImg != m_hoverIntroImg ||
+        oldOverview != m_hoverOverviewToggle ||
         oldCfgGroup != m_hoverCfgGroup || oldCfgLink != m_hoverCfgLink) {
         UpdateCursor();
         update();
@@ -2012,13 +2760,15 @@ void XjsMarketWindow::UpdateHover(const QPointF& pt) {
 void XjsMarketWindow::ClearHover() {
     if (m_hoverNav == -1 && m_hoverRow == -1 && !m_hoverBack && !m_hoverCrumb &&
         !m_hoverOpenDir && !m_hoverSummaryLink && !m_hoverClear && !m_hoverNoticeClose &&
-        !m_hoverSb && !m_hoverDetailSwitch && !m_hoverDetailUninstall && m_hoverToggleRow == -1 &&
-        m_hoverInstallRow == -1 && m_hoverCfgGroup == -1 && m_hoverCfgLink == -1)
-        return;
+        !m_hoverRetry && !m_hoverSb && !m_hoverDetailSwitch && !m_hoverDetailInstall &&
+        !m_hoverDetailUninstall && !m_hoverIntroImg && !m_hoverOverviewToggle &&
+        m_hoverToggleRow == -1 && m_hoverInstallRow == -1 &&
+        m_hoverCfgGroup == -1 && m_hoverCfgLink == -1) return;
     m_hoverNav = m_hoverRow = m_hoverToggleRow = m_hoverInstallRow = m_hoverCfgGroup = m_hoverCfgLink = -1;
     m_hoverBack = m_hoverCrumb = m_hoverOpenDir = m_hoverSummaryLink = m_hoverClear =
-        m_hoverNoticeClose = false;
-    m_hoverSb = m_hoverDetailSwitch = m_hoverDetailUninstall = false;
+        m_hoverNoticeClose = m_hoverRetry = false;
+    m_hoverSb = m_hoverDetailSwitch = m_hoverDetailInstall = m_hoverDetailUninstall =
+        m_hoverIntroImg = m_hoverOverviewToggle = false;
     unsetCursor();
     update();
 }
@@ -2027,8 +2777,9 @@ void XjsMarketWindow::UpdateCursor() {
     const bool hand = m_hoverNav >= 0 || m_hoverRow >= 0 || m_hoverToggleRow >= 0 ||
                       m_hoverInstallRow >= 0 ||
                       m_hoverBack || m_hoverCrumb || m_hoverOpenDir || m_hoverSummaryLink ||
-                      m_hoverClear || m_hoverNoticeClose || m_hoverDetailSwitch ||
-                      m_hoverDetailUninstall || m_hoverCfgGroup >= 0 || m_hoverCfgLink >= 0;
+                      m_hoverRetry || m_hoverClear || m_hoverNoticeClose || m_hoverDetailSwitch ||
+                      m_hoverDetailInstall || m_hoverDetailUninstall || m_hoverIntroImg ||
+                      m_hoverOverviewToggle || m_hoverCfgGroup >= 0 || m_hoverCfgLink >= 0;
     if (hand) setCursor(Qt::PointingHandCursor);
     else unsetCursor();
 }
@@ -2066,6 +2817,7 @@ void XjsMarketWindow::paintEvent(QPaintEvent*) {
 
     DrawScrollbar(p);
     DrawNotice(p);
+    DrawImageZoom(p);
 }
 
 void XjsMarketWindow::DrawBackground(QPainter& p) {
@@ -2131,28 +2883,29 @@ void XjsMarketWindow::DrawRail(QPainter& p) {
     p.drawText(QRectF(24, 176, rw - 48, 20), Qt::AlignLeft | Qt::AlignVCenter,
                QStringLiteral("浏览"));
 
-    const QStringList labels = {QStringLiteral("全部插件"), QStringLiteral("可安装"),
-                                QStringLiteral("已启用"), QStringLiteral("未启用"),
-                                QStringLiteral("库型插件"), QStringLiteral("应用型插件"),
+    const QStringList labels = {QStringLiteral("可安装与更新"), QStringLiteral("已安装"),
+                                QStringLiteral("全部插件"), QStringLiteral("预览与图表"),
+                                QStringLiteral("侧边栏"), QStringLiteral("文件与磁盘"),
+                                QStringLiteral("搜索与连接"), QStringLiteral("AI 与自动化"),
                                 QStringLiteral("需要处理")};
-    const int iconKinds[] = {0, 6, 1, 2, 3, 4, 5};
-    int counts[CatCount] = {0, 0, 0, 0, 0, 0, 0};
+    const int iconKinds[] = {6, 1, 0, 4, 8, 3, 7, 1, 5};
+    int counts[CatCount] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     for (const Item& it : m_all) {
         ++counts[CatAll];
         if (it.remote) {
             ++counts[CatAvailable];
-            continue;
+        } else {
+            ++counts[CatInstalled];
+            if (it.updateAvailable) ++counts[CatAvailable];
+            if (!it.error.isEmpty()) ++counts[CatError];
         }
-        if (it.updateAvailable) ++counts[CatAvailable];
-        if (it.enabled) ++counts[CatEnabled]; else ++counts[CatDisabled];
-        if (it.type == QStringLiteral("library")) ++counts[CatLibrary];
-        if (it.type == QStringLiteral("app")) ++counts[CatApp];
-        if (!it.error.isEmpty()) ++counts[CatError];
+        const int itemCat = ItemCategory(it);
+        if (itemCat >= 0 && itemCat < CatCount) ++counts[itemCat];
     }
 
     for (int i = 0; i < m_navRects.size(); ++i) {
         const QRectF r = m_navRects.at(i);
-        const bool selected = (m_cat == i);
+        const bool selected = !IsDetail() && (m_cat == i);
         const bool hot = (m_hoverNav == i);
         if (selected || hot) {
             p.setPen(Qt::NoPen);
@@ -2225,9 +2978,10 @@ void XjsMarketWindow::DrawHeader(QPainter& p) {
         p.drawText(QRectF(cx + crumbW + 8, 16, cw - crumbW - 8, 30),
                    Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("›  插件详情"));
         const QString name = (m_detailItem >= 0) ? m_all.at(m_detailItem).name : m_detailId;
-        const int nameW = m_detailUninstallRect.isEmpty()
-                              ? cw - 110
-                              : qMax(160, int(m_detailUninstallRect.left() - cx - 16));
+        qreal titleRight = cx + cw;
+        if (!m_detailUninstallRect.isEmpty()) titleRight = qMin(titleRight, m_detailUninstallRect.left());
+        if (!m_detailInstallRect.isEmpty()) titleRight = qMin(titleRight, m_detailInstallRect.left());
+        const int nameW = qMax(160, int(titleRight - cx - 16));
         p.setFont(FontOf(base, 28, QFont::DemiBold));
         p.setPen(c.text);
         p.drawText(QRectF(cx, 66, nameW, 42), Qt::AlignLeft | Qt::AlignVCenter,
@@ -2235,7 +2989,7 @@ void XjsMarketWindow::DrawHeader(QPainter& p) {
         QString meta;
         if (m_detailItem >= 0) {
             const Item& it = m_all.at(m_detailItem);
-            meta = it.id;
+            meta = CategoryLabel(it);
             if (!it.version.isEmpty()) meta += QStringLiteral("  ·  v") + it.version;
             if (!it.author.isEmpty()) meta += QStringLiteral("  ·  ") + it.author;
         } else {
@@ -2245,6 +2999,19 @@ void XjsMarketWindow::DrawHeader(QPainter& p) {
         p.setPen(c.faint);
         p.drawText(QRectF(cx, 112, nameW, 24), Qt::AlignLeft | Qt::AlignVCenter,
                    ElideText(meta, FontOf(base, 12), nameW));
+        if (!m_detailInstallRect.isEmpty() && m_detailItem >= 0) {
+            const Item& it = m_all.at(m_detailItem);
+            p.setPen(Qt::NoPen);
+            p.setBrush(it.installing ? c.strokeStrong
+                                     : (m_hoverDetailInstall ? c.accent2 : c.accent));
+            p.drawRoundedRect(m_detailInstallRect, m_detailInstallRect.height() / 2,
+                              m_detailInstallRect.height() / 2);
+            p.setFont(FontOf(base, 12, QFont::DemiBold));
+            p.setPen(it.installing ? c.dim : c.onAccent);
+            p.drawText(m_detailInstallRect, Qt::AlignCenter,
+                       InstallButtonText(it.installing, it.installPhase, it.installPercent,
+                                         !it.remote));
+        }
         if (!m_detailUninstallRect.isEmpty()) {
             /* 危险红淡底药丸：与启用/停用分开，右缘和资料卡对齐；悬停加深一档。 */
             p.setPen(Qt::NoPen);
@@ -2319,7 +3086,8 @@ void XjsMarketWindow::DrawGridContent(QPainter& p) {
     p.save();
     p.setClipPath(Rounded(m_allCard, kCardRadius), Qt::IntersectClip);
     if (m_view.isEmpty()) {
-        const QRectF empty(m_allCard.left(), m_allCard.top() + kCardHeader, m_allCard.width(), 64);
+        const QRectF empty(m_allCard.left(), m_allCard.top() + kCardHeader,
+                           m_allCard.width(), m_retryRect.isNull() ? 72 : 64);
         p.setFont(FontOf(base, 13));
         p.setPen(c.faint);
         QString emptyText = m_searchText.isEmpty() ? QStringLiteral("这个分类下没有插件")
@@ -2329,11 +3097,19 @@ void XjsMarketWindow::DrawGridContent(QPainter& p) {
             if (market.Status() == QLatin1String("loading"))
                 emptyText = QStringLiteral("正在从插件商城获取匹配当前平台的插件…");
             else if (market.Status() == QLatin1String("error"))
-                emptyText = QStringLiteral("插件商城暂不可用：%1").arg(market.ErrorText());
+                emptyText = QStringLiteral("暂时连不上插件商城，请检查网络后重试");
             else if (market.Status() == QLatin1String("ready"))
-                emptyText = QStringLiteral("当前平台与宿主版本下没有可安装的商城插件");
+                emptyText = QStringLiteral("当前平台与宿主版本下没有可安装的插件，且本机插件都是最新版");
         }
-        p.drawText(empty, Qt::AlignCenter, emptyText);
+        p.drawText(empty, Qt::AlignCenter | Qt::TextWordWrap, emptyText);
+        if (!m_retryRect.isEmpty()) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(m_hoverRetry ? c.accent2 : c.accent);
+            p.drawRoundedRect(m_retryRect, 6, 6);
+            p.setFont(FontOf(base, 12, QFont::DemiBold));
+            p.setPen(c.onAccent);
+            p.drawText(m_retryRect, Qt::AlignCenter, QStringLiteral("重新加载"));
+        }
     } else {
         int seen = 0;
         for (int i = 0; i < m_rows.size(); ++i) {
@@ -2438,6 +3214,35 @@ void XjsMarketWindow::DrawCardHeader(QPainter& p, const QRectF& card, const QStr
                Qt::AlignRight | Qt::AlignVCenter, CountText(count));
 }
 
+QSizeF XjsMarketWindow::SourceBadgeSize(bool official, int px) const {
+    const QFont f = FontOf(font(), px, QFont::DemiBold);
+    const QFontMetrics fm(f);
+    const QString text = official ? QStringLiteral("官方") : QStringLiteral("第三方");
+    return QSizeF(fm.horizontalAdvance(text) + 16, 18);
+}
+
+QRectF XjsMarketWindow::DrawSourceBadge(QPainter& p, const QPointF& topLeft, bool official,
+                                        int px) {
+    const UiPalette c = Palette();
+    const QFont f = FontOf(font(), px, QFont::DemiBold);
+    const QString text = official ? QStringLiteral("官方") : QStringLiteral("第三方");
+    const QSizeF sz = SourceBadgeSize(official, px);
+    const QRectF r(topLeft, sz);
+    const QColor bg = official ? WithAlpha(c.accent, c.dark ? 46 : 26)
+                               : WithAlpha(c.stroke, c.dark ? 150 : 110);
+    const QColor border = official ? WithAlpha(c.accent, c.dark ? 150 : 120) : c.stroke;
+    const QColor fg = official ? c.accent : c.dim;
+    p.save();
+    p.setPen(QPen(border, 1));
+    p.setBrush(bg);
+    p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), r.height() / 2, r.height() / 2);
+    p.setFont(f);
+    p.setPen(fg);
+    p.drawText(r, Qt::AlignCenter, text);
+    p.restore();
+    return r;
+}
+
 void XjsMarketWindow::DrawRow(QPainter& p, const RowHit& row, const Item& item) {
     const UiPalette c = Palette();
     const QFont base = font();
@@ -2475,7 +3280,7 @@ void XjsMarketWindow::DrawRow(QPainter& p, const RowHit& row, const Item& item) 
     const qreal textX = iconRect.right() + 16;
     int rightReserve = 46;
     if (!row.featured) {
-        if (item.remote) rightReserve = 128;
+        if (item.remote) rightReserve = 160;
         else if (item.updateAvailable) rightReserve = 230;
     }
     const int textRight = int(row.rect.right() - rightReserve);
@@ -2484,28 +3289,32 @@ void XjsMarketWindow::DrawRow(QPainter& p, const RowHit& row, const Item& item) 
     const QFont descFont = FontOf(base, row.featured ? 11 : 12);
 
     const qreal nameY = row.featured ? row.rect.top() + 5 : row.rect.top() + 11;
-    DrawElided(p, QRectF(textX, nameY, textRight - textX, row.featured ? 20 : 22), item.name,
-               nameFont, c.text);
-    QString meta;
-    if (item.remote) {
-        meta = QStringLiteral("插件商城");
-        if (!item.version.isEmpty()) meta += QStringLiteral(" · v") + item.version;
-        if (!item.author.isEmpty()) meta += QStringLiteral(" · ") + item.author;
-    } else {
-        meta = TypeLabel(item.type);
-        if (!item.version.isEmpty()) meta += QStringLiteral(" · v") + item.version;
-        if (!item.author.isEmpty()) meta += QStringLiteral(" · ") + item.author;
-        if (item.updateAvailable && !item.updateVersion.isEmpty())
-            meta += QStringLiteral(" · 可更新 v") + item.updateVersion;
-    }
+    const qreal nameH = row.featured ? 20 : 22;
+    const QSizeF badgeSz = SourceBadgeSize(item.official, 10);
+    const qreal nameAvail = qMax<qreal>(60.0, textRight - textX - badgeSz.width() - 8);
+    const QString shownName = ElideText(item.name, nameFont, int(nameAvail));
+    p.setFont(nameFont);
+    p.setPen(c.text);
+    p.drawText(QRectF(textX, nameY, nameAvail, nameH),
+               Qt::AlignLeft | Qt::AlignVCenter, shownName);
+    const qreal nameUsed = qMin<qreal>(nameAvail,
+                                       QFontMetrics(nameFont).horizontalAdvance(shownName));
+    DrawSourceBadge(p, QPointF(textX + nameUsed + 8, nameY + (nameH - badgeSz.height()) / 2.0),
+                    item.official, 10);
+    QString meta = CategoryLabel(item);
+    if (!item.version.isEmpty()) meta += QStringLiteral(" · v") + item.version;
+    if (!item.author.isEmpty()) meta += QStringLiteral(" · ") + item.author;
+    if (item.remote) meta += QStringLiteral(" · 可安装");
+    if (item.updateAvailable && !item.updateVersion.isEmpty())
+        meta += QStringLiteral(" · 可更新至 v") + item.updateVersion;
     const qreal metaY = row.featured ? row.rect.top() + 27 : row.rect.top() + 33;
     p.setFont(metaFont);
-    p.setPen(c.faint);
+    p.setPen(item.updateAvailable ? c.accent : c.faint);
     p.drawText(QRectF(textX, metaY, textRight - textX, 16),
                Qt::AlignLeft | Qt::AlignVCenter, ElideText(meta, metaFont, int(textRight - textX)));
 
     if (!row.featured) {
-        QString desc = item.error.isEmpty() ? item.desc : item.error;
+        QString desc = item.error.isEmpty() ? item.desc : FriendlyPluginError(item.error);
         if (desc.isEmpty()) desc = QStringLiteral("暂无简介");
         if (!item.error.isEmpty()) desc = QStringLiteral("!  ") + desc;
         const QColor descColor = item.error.isEmpty() ? c.dim : c.err;
@@ -2546,7 +3355,7 @@ void XjsMarketWindow::DrawRow(QPainter& p, const RowHit& row, const Item& item) 
                    InstallButtonText(item.installing, item.installPhase, item.installPercent,
                                      isUpdateAction));
     }
-    if (!item.remote) DrawChevron(p, row.chevron, hot ? c.text : c.faint);
+    DrawRightChevron(p, row.chevron, hot ? c.text : c.faint);
 }
 
 void XjsMarketWindow::DrawSwitch(QPainter& p, const QRectF& track, bool on, bool hot) {
@@ -2573,10 +3382,15 @@ void XjsMarketWindow::DrawDetailContent(QPainter& p) {
     const UiPalette c = Palette();
     const QFont base = font();
     if (m_detailItem < 0) {
+        const QString st = PluginMarketService::Instance().Status();
+        const bool loading = !m_detailId.isEmpty() &&
+                             (st.isEmpty() || st == QLatin1String("idle") ||
+                              st == QLatin1String("loading"));
         p.setFont(FontOf(base, 13));
         p.setPen(c.faint);
         p.drawText(QRectF(0, 20, ContentW(), 80), Qt::AlignCenter,
-                   QStringLiteral("插件不存在或已被移除"));
+                   loading ? QStringLiteral("正在从插件商城获取插件信息…")
+                           : QStringLiteral("插件不存在或已被移除"));
         return;
     }
     const Item& it = m_all.at(m_detailItem);
@@ -2600,9 +3414,21 @@ void XjsMarketWindow::DrawDetailContent(QPainter& p) {
     p.drawText(iconRect, Qt::AlignCenter, GlyphOf(it.name, it.id));
 
     const qreal tx = iconRect.right() + 20;
-    DrawElided(p, QRectF(tx, m_detailCard.top() + 18, m_detailCard.width() - tx - 130, 28),
-               it.name, FontOf(base, 18, QFont::DemiBold), c.text);
-    QString meta = TypeLabel(it.type);
+    const QFont detailTitleFont = FontOf(base, 18, QFont::DemiBold);
+    const QSizeF detailBadgeSz = SourceBadgeSize(it.official, 10);
+    const qreal detailTitleW = qMax<qreal>(80.0, m_detailCard.width() - tx - 130 -
+                                                     detailBadgeSz.width() - 8);
+    const QString detailTitle = ElideText(it.name, detailTitleFont, int(detailTitleW));
+    p.setFont(detailTitleFont);
+    p.setPen(c.text);
+    p.drawText(QRectF(tx, m_detailCard.top() + 18, detailTitleW, 28),
+               Qt::AlignLeft | Qt::AlignVCenter, detailTitle);
+    const qreal detailTitleUsed = qMin<qreal>(
+        detailTitleW, QFontMetrics(detailTitleFont).horizontalAdvance(detailTitle));
+    DrawSourceBadge(p, QPointF(tx + detailTitleUsed + 8,
+                               m_detailCard.top() + 18 + (28 - detailBadgeSz.height()) / 2.0),
+                    it.official, 10);
+    QString meta = CategoryLabel(it);
     if (!it.version.isEmpty()) meta += QStringLiteral(" · v") + it.version;
     if (!it.author.isEmpty()) meta += QStringLiteral(" · ") + it.author;
     p.setFont(FontOf(base, 11));
@@ -2610,20 +3436,21 @@ void XjsMarketWindow::DrawDetailContent(QPainter& p) {
     p.drawText(QRectF(tx, m_detailCard.top() + 45, m_detailCard.width() - tx - 130, 18),
                Qt::AlignLeft | Qt::AlignVCenter,
                ElideText(meta, FontOf(base, 11), int(m_detailCard.width() - tx - 130)));
-    const QString oneLine = it.error.isEmpty() ? it.desc : it.error;
+    const QString oneLine = it.error.isEmpty() ? it.desc : FriendlyPluginError(it.error);
     p.setFont(FontOf(base, 12));
     p.setPen(it.error.isEmpty() ? c.dim : c.err);
     p.drawText(QRectF(tx, m_detailCard.top() + 68, m_detailCard.width() - tx - 130, 18),
                Qt::AlignLeft | Qt::AlignVCenter,
                ElideText(oneLine, FontOf(base, 12), int(m_detailCard.width() - tx - 130)));
 
-    p.setFont(FontOf(base, 10));
-    p.setPen(c.dim);
-    p.drawText(QRectF(m_detailSwitchRect.left() - 34, m_detailSwitchRect.top(), 24, 22),
-               Qt::AlignRight | Qt::AlignVCenter,
-               it.enabled ? QStringLiteral("开") : QStringLiteral("关"));
-
-    DrawSwitch(p, m_detailSwitchRect, it.enabled, m_hoverDetailSwitch);
+    if (!m_detailSwitchRect.isEmpty()) {
+        p.setFont(FontOf(base, 10));
+        p.setPen(c.dim);
+        p.drawText(QRectF(m_detailSwitchRect.left() - 34, m_detailSwitchRect.top(), 24, 22),
+                   Qt::AlignRight | Qt::AlignVCenter,
+                   it.enabled ? QStringLiteral("开") : QStringLiteral("关"));
+        DrawSwitch(p, m_detailSwitchRect, it.enabled, m_hoverDetailSwitch);
+    }
 
     // 概述
     p.setPen(QPen(c.stroke, 1));
@@ -2634,22 +3461,37 @@ void XjsMarketWindow::DrawDetailContent(QPainter& p) {
     p.drawText(QRectF(m_overviewCard.left() + 24, m_overviewCard.top() + 12, 200, 28),
                Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("概述"));
 
-    qreal ty = m_overviewCard.top() + 46;
-    if (!it.error.isEmpty() && it.type != QStringLiteral("app")) {
-        const QFont ef = FontOf(base, 12);
-        const int eh = TextHeight(it.error, ef, int(m_overviewCard.width()) - 48);
-        p.setFont(ef);
-        p.setPen(c.err);
-        p.drawText(QRectF(m_overviewCard.left() + 24, ty, m_overviewCard.width() - 48, eh),
-                   Qt::TextWordWrap | Qt::TextWrapAnywhere, it.error);
-        ty += eh + 8;
+    /* 标题行右侧是整行的折叠入口：已安装默认收起，用户想读介绍时点这一行展开。 */
+    const QString foldHint = m_overviewOpen
+                                 ? QStringLiteral("收起")
+                                 : (it.remote ? QStringLiteral("点击展开查看介绍")
+                                              : QStringLiteral("已安装 · 点击展开查看介绍"));
+    const QFont hintFont = FontOf(base, 11);
+    const qreal arrowX = m_overviewCard.right() - 28;
+    const qreal hintW = QFontMetrics(hintFont).horizontalAdvance(foldHint);
+    p.setFont(hintFont);
+    p.setPen(m_hoverOverviewToggle ? c.dim : c.faint);
+    p.drawText(QRectF(arrowX - 14 - hintW, m_overviewCard.top() + 12, hintW, 28),
+               Qt::AlignRight | Qt::AlignVCenter, foldHint);
+    DrawFoldMark(p, QPointF(arrowX, m_overviewCard.top() + 26), !m_overviewOpen,
+                 m_hoverOverviewToggle ? c.text : c.faint, 10);
+
+    if (m_overviewOpen) {
+        qreal ty = m_overviewCard.top() + 46;
+        if (!it.error.isEmpty() && it.type != QStringLiteral("app")) {
+            const QFont ef = FontOf(base, 12);
+            const QString friendly = FriendlyPluginError(it.error);
+            const int eh = TextHeight(friendly, ef, int(m_overviewCard.width()) - 48);
+            p.setFont(ef);
+            p.setPen(c.err);
+            p.drawText(QRectF(m_overviewCard.left() + 24, ty, m_overviewCard.width() - 48, eh),
+                       Qt::TextWordWrap | Qt::TextWrapAnywhere, friendly);
+            ty += eh + 8;
+        }
+        DrawIntroBlocks(p);
     }
-    p.setFont(FontOf(base, 13));
-    p.setPen(c.dim);
-    p.drawText(QRectF(m_overviewCard.left() + 24, ty, m_overviewCard.width() - 48,
-                      m_overviewCard.bottom() - ty - 16),
-               Qt::TextWordWrap | Qt::TextWrapAnywhere,
-               it.desc.isEmpty() ? QStringLiteral("暂无简介") : it.desc);
+
+    if (!m_previewCard.isEmpty()) DrawPreviewSection(p, it);
 
     // 插件信息
     p.setPen(QPen(c.stroke, 1));
@@ -2660,15 +3502,45 @@ void XjsMarketWindow::DrawDetailContent(QPainter& p) {
     p.drawText(QRectF(m_infoCard.left() + 24, m_infoCard.top() + 12, 220, 28),
                Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("插件信息"));
 
-    QString status = it.enabled ? QStringLiteral("已启用") : QStringLiteral("已停用");
-    if (it.enabled && it.loaded) status += QStringLiteral(" · 已加载");
-    if (it.enabled && !it.loaded && it.error.isEmpty()) status += QStringLiteral(" · 待加载");
-    if (!it.error.isEmpty()) status += QStringLiteral(" · 加载异常");
-    const QStringList keys = {QStringLiteral("标识"), QStringLiteral("类型"), QStringLiteral("版本"),
-                              QStringLiteral("作者"), QStringLiteral("状态"), QStringLiteral("能力")};
-    const QStringList vals = {it.id, TypeLabel(it.type), it.version.isEmpty() ? QStringLiteral("—") : it.version,
-                              it.author.isEmpty() ? QStringLiteral("—") : it.author, status,
-                              it.caps.isEmpty() ? QStringLiteral("—") : it.caps};
+    QStringList keys;
+    QStringList vals;
+    if (it.remote) {
+        QString status = QStringLiteral("未安装");
+        if (it.installing) {
+            status = QStringLiteral("安装中 · ") +
+                     InstallButtonText(true, it.installPhase, it.installPercent, false);
+        }
+        QString platform = it.platform.trimmed();
+        if (platform.compare(QStringLiteral("windows"), Qt::CaseInsensitive) == 0)
+            platform = QStringLiteral("Windows");
+        else if (platform.compare(QStringLiteral("macos"), Qt::CaseInsensitive) == 0)
+            platform = QStringLiteral("macOS");
+        else if (platform.compare(QStringLiteral("linux"), Qt::CaseInsensitive) == 0)
+            platform = QStringLiteral("Linux");
+        else if (platform.compare(QStringLiteral("harmonyos"), Qt::CaseInsensitive) == 0)
+            platform = QStringLiteral("HarmonyOS");
+        if (platform.isEmpty()) platform = QStringLiteral("—");
+        keys = {QStringLiteral("版本"), QStringLiteral("作者"), QStringLiteral("来源"),
+                QStringLiteral("分类"), QStringLiteral("大小"), QStringLiteral("平台"),
+                QStringLiteral("状态")};
+        vals = {it.version.isEmpty() ? QStringLiteral("—") : it.version,
+                it.author.isEmpty() ? QStringLiteral("—") : it.author,
+                it.official ? QStringLiteral("官方插件") : QStringLiteral("第三方插件"),
+                CategoryLabel(it),
+                it.sizeText.isEmpty() ? QStringLiteral("—") : it.sizeText,
+                platform, status};
+    } else {
+        QString status = it.enabled ? QStringLiteral("已启用") : QStringLiteral("已停用");
+        if (it.enabled && it.loaded) status += QStringLiteral(" · 已加载");
+        if (it.enabled && !it.loaded && it.error.isEmpty()) status += QStringLiteral(" · 待加载");
+        if (!it.error.isEmpty()) status += QStringLiteral(" · 加载异常");
+        keys = {QStringLiteral("版本"), QStringLiteral("作者"), QStringLiteral("来源"),
+                QStringLiteral("分类"), QStringLiteral("状态")};
+        vals = {it.version.isEmpty() ? QStringLiteral("—") : it.version,
+                it.author.isEmpty() ? QStringLiteral("—") : it.author,
+                it.official ? QStringLiteral("官方插件") : QStringLiteral("第三方插件"),
+                CategoryLabel(it), status};
+    }
     for (int i = 0; i < keys.size(); ++i) {
         const QRectF row(m_infoCard.left(), m_infoCard.top() + kCardHeader + i * 40,
                          m_infoCard.width(), 40);
@@ -2681,13 +3553,115 @@ void XjsMarketWindow::DrawDetailContent(QPainter& p) {
         p.drawText(QRectF(row.left() + 24, row.top(), 92, row.height()),
                    Qt::AlignLeft | Qt::AlignVCenter, keys.at(i));
         p.setFont(FontOf(base, 13));
-        p.setPen(i == 4 && !it.error.isEmpty() ? c.err : c.text);
+        const bool errStatus = !it.remote && keys.at(i) == QStringLiteral("状态") && !it.error.isEmpty();
+        p.setPen(errStatus ? c.err : c.text);
         p.drawText(QRectF(row.left() + 116, row.top(), row.width() - 140, row.height()),
                    Qt::AlignLeft | Qt::AlignVCenter,
                    ElideText(vals.at(i), FontOf(base, 13), int(row.width()) - 140));
     }
 
     DrawConfigSection(p);
+}
+
+void XjsMarketWindow::DrawPreviewSection(QPainter& p, const Item& it) {
+    if (m_previewCard.isEmpty()) return;
+    const UiPalette c = Palette();
+    const QFont base = font();
+    p.setPen(QPen(c.stroke, 1));
+    p.setBrush(c.card);
+    p.drawRoundedRect(m_previewCard, kCardRadius, kCardRadius);
+    p.setFont(FontOf(base, 15, QFont::DemiBold));
+    p.setPen(c.text);
+    p.drawText(QRectF(m_previewCard.left() + 24, m_previewCard.top() + 12, 240, 28),
+               Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("预览展示"));
+    p.setFont(FontOf(base, 11));
+    p.setPen(c.faint);
+    p.drawText(QRectF(m_previewCard.left() + 120, m_previewCard.top() + 14, 320, 24),
+               Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("看看插件界面与实际效果"));
+
+    for (int i = 0; i < m_previewRects.size() && i < m_previewKeys.size(); ++i) {
+        const QString key = m_previewKeys.at(i);
+        const QRectF r = m_previewRects.at(i);
+        const bool isVideo = key.startsWith(QStringLiteral("vid:"));
+        const QString url = key.mid(4);
+        p.save();
+        p.setClipPath(Rounded(r, 7), Qt::IntersectClip);
+        if (isVideo) {
+            const QPixmap cover = !it.videoCover.isEmpty()
+                                      ? m_imgCache.value(it.videoCover)
+                                      : QPixmap();
+            if (!cover.isNull()) {
+                const qreal rAspect = r.width() / qMax<qreal>(1.0, r.height());
+                QRectF src(0, 0, cover.width(), cover.height());
+                const qreal pAspect = qreal(cover.width()) / qMax(1, cover.height());
+                if (pAspect > rAspect) {
+                    src.setWidth(cover.height() * rAspect);
+                    src.moveLeft((cover.width() - src.width()) / 2.0);
+                } else {
+                    src.setHeight(cover.width() / rAspect);
+                    src.moveTop((cover.height() - src.height()) / 2.0);
+                }
+                p.drawPixmap(r, cover, src);
+            } else {
+                QLinearGradient vg(r.topLeft(), r.bottomRight());
+                vg.setColorAt(0, c.bgTop);
+                vg.setColorAt(1, c.stroke);
+                p.fillRect(r, vg);
+            }
+            const QPointF center = r.center();
+            p.setPen(Qt::NoPen);
+            p.setBrush(WithAlpha(c.accent, 225));
+            p.drawEllipse(center, 23, 23);
+            QPainterPath tri;
+            tri.moveTo(center.x() - 6, center.y() - 10);
+            tri.lineTo(center.x() + 11, center.y());
+            tri.lineTo(center.x() - 6, center.y() + 10);
+            tri.closeSubpath();
+            p.setBrush(c.onAccent);
+            p.drawPath(tri);
+            const QFont vf = FontOf(base, 11, QFont::DemiBold);
+            const QString vt = QStringLiteral("在外部播放演示视频");
+            const QFontMetrics vfm(vf);
+            const qreal pillW = qMin<qreal>(r.width() - 20, vfm.horizontalAdvance(vt) + 22);
+            const QRectF pill(r.left() + 10, r.bottom() - 34, pillW, 24);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(0, 0, 0, 150));
+            p.drawRoundedRect(pill, 12, 12);
+            p.setFont(vf);
+            p.setPen(Qt::white);
+            p.drawText(pill, Qt::AlignCenter, ElideText(vt, vf, int(pill.width()) - 8));
+        } else {
+            if (m_imgCache.contains(url)) {
+                const QPixmap pm = m_imgCache.value(url);
+                if (!pm.isNull()) {
+                    const qreal rAspect = r.width() / qMax<qreal>(1.0, r.height());
+                    QRectF src(0, 0, pm.width(), pm.height());
+                    const qreal pAspect = qreal(pm.width()) / qMax(1, pm.height());
+                    if (pAspect > rAspect) {
+                        src.setWidth(pm.height() * rAspect);
+                        src.moveLeft((pm.width() - src.width()) / 2.0);
+                    } else {
+                        src.setHeight(pm.width() / rAspect);
+                        src.moveTop((pm.height() - src.height()) / 2.0);
+                    }
+                    p.drawPixmap(r, pm, src);
+                } else {
+                    p.fillRect(r, c.bgTop);
+                }
+            } else if (m_imgFailed.contains(url)) {
+                p.fillRect(r, c.bgTop);
+                p.setFont(FontOf(base, 12));
+                p.setPen(c.faint);
+                p.drawText(r, Qt::AlignCenter, QStringLiteral("图片加载失败 · 点击重试"));
+            } else {
+                DrawImageLoading(p, r, QStringLiteral("图片加载中"));
+            }
+        }
+        p.restore();
+        p.setPen(QPen(c.stroke, 1));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(r, 7, 7);
+    }
 }
 
 void XjsMarketWindow::DrawScrollbar(QPainter& p) {
@@ -2733,6 +3707,23 @@ void XjsMarketWindow::DrawNotice(QPainter& p) {
 }
 
 void XjsMarketWindow::mousePressEvent(QMouseEvent* ev) {
+    if (m_lightbox.Active()) {
+        if (ev->button() == Qt::LeftButton) {
+            bool closeRequested = false;
+            m_lightbox.Press(ev->position(), &closeRequested);
+            if (closeRequested) {
+                m_lightbox.Close();
+                unsetCursor();
+            }
+        } else if (ev->button() == Qt::RightButton ||
+                   ev->button() == Qt::BackButton || ev->button() == Qt::ForwardButton) {
+            m_lightbox.Close();
+            unsetCursor();
+        }
+        update();
+        ev->accept();
+        return;
+    }
     /* 鼠标侧键：后退/前进按页面历史走；只在商城内部翻页，不碰主窗搜索历史。 */
     if (ev->button() == Qt::BackButton) {
         NavigateBack();
@@ -2791,6 +3782,12 @@ void XjsMarketWindow::mousePressEvent(QMouseEvent* ev) {
     }
 
     if (IsDetail()) {
+        const QPointF cp = ContentPoint(pt);
+        if (!m_overviewToggleRect.isEmpty() && m_overviewToggleRect.contains(cp)) {
+            m_pressKind = PressOverviewToggle;
+            m_pressRect = m_overviewToggleRect;
+            return;
+        }
         if (m_crumbRect.contains(pt)) {
             m_pressKind = PressCrumb;
             m_pressRect = m_crumbRect;
@@ -2799,6 +3796,12 @@ void XjsMarketWindow::mousePressEvent(QMouseEvent* ev) {
         if (m_backRect.contains(pt)) {
             m_pressKind = PressBack;
             m_pressRect = m_backRect;
+            return;
+        }
+        if (!m_detailInstallRect.isEmpty() && m_detailInstallRect.contains(pt) &&
+            m_detailItem >= 0) {
+            m_pressKind = PressDetailInstall;
+            m_pressRect = m_detailInstallRect;
             return;
         }
         if (!m_detailUninstallRect.isEmpty() && m_detailUninstallRect.contains(pt) &&
@@ -2820,8 +3823,23 @@ void XjsMarketWindow::mousePressEvent(QMouseEvent* ev) {
             m_pressRect = m_openDirRect;
             return;
         }
-        const QPointF cp = ContentPoint(pt);
-        if (m_detailSwitchRect.contains(cp) && m_detailItem >= 0) {
+        for (int i = 0; i < m_previewRects.size(); ++i) {
+            if (m_previewRects.at(i).contains(cp)) {
+                m_pressKind = PressPreview;
+                m_pressIndex = i;
+                m_pressRect = m_previewRects.at(i);
+                return;
+            }
+        }
+        for (int i = 0; i < m_introImageRects.size(); ++i) {
+            if (m_introImageRects.at(i).contains(cp)) {
+                m_pressKind = PressIntroImage;
+                m_pressIndex = i;
+                m_pressRect = m_introImageRects.at(i);
+                return;
+            }
+        }
+        if (!m_detailSwitchRect.isEmpty() && m_detailSwitchRect.contains(cp) && m_detailItem >= 0) {
             m_pressKind = PressDetailToggle;
             m_pressRect = m_detailSwitchRect;
             return;
@@ -2855,6 +3873,12 @@ void XjsMarketWindow::mousePressEvent(QMouseEvent* ev) {
                              : (m_pressCfgBrowse ? cfgRow.browse : cfgRow.ctl));
             return;
         }
+        return;
+    }
+
+    if (!m_retryRect.isEmpty() && m_retryRect.contains(ContentPoint(pt))) {
+        m_pressKind = PressRetry;
+        m_pressRect = m_retryRect;
         return;
     }
 
@@ -2898,6 +3922,22 @@ void XjsMarketWindow::mousePressEvent(QMouseEvent* ev) {
 
 void XjsMarketWindow::mouseMoveEvent(QMouseEvent* ev) {
     const QPointF pt = ev->position();
+    if (m_lightbox.Active()) {
+        if (m_lightbox.Dragging()) {
+            m_lightbox.Drag(pt);
+            setCursor(Qt::ClosedHandCursor);
+        } else {
+            bool changed = false;
+            const int cmd = m_lightbox.HoverAt(pt, &changed);
+            if (cmd != 0) setCursor(Qt::PointingHandCursor);
+            else if (m_lightbox.Pannable()) setCursor(Qt::OpenHandCursor);
+            else unsetCursor();
+            if (changed) update();
+        }
+        if (m_lightbox.Dragging()) update();
+        ev->accept();
+        return;
+    }
     if (m_sliderDrag >= 0 && m_sliderDrag < m_cfgRows.size()) {
         const CfgRow& row = m_cfgRows.at(m_sliderDrag);
         const QPointF cp = ContentPoint(pt);
@@ -2923,6 +3963,26 @@ void XjsMarketWindow::mouseMoveEvent(QMouseEvent* ev) {
 }
 
 void XjsMarketWindow::mouseReleaseEvent(QMouseEvent* ev) {
+    if (m_lightbox.Active()) {
+        if (ev->button() == Qt::LeftButton) {
+            int cmd = 0;
+            bool closeRequested = false;
+            m_lightbox.Release(ev->position(), &cmd, &closeRequested);
+            if (closeRequested) {
+                m_lightbox.Close();
+                unsetCursor();
+            } else if (cmd != 0) {
+                const int delta = m_lightbox.Run(cmd);
+                if (delta == 1 || delta == -1) {
+                    m_zoomRot = (m_zoomRot + delta * 90 + 360) % 360;
+                    m_lightbox.SetRotation(m_zoomRot);
+                }
+            }
+            update();
+        }
+        ev->accept();
+        return;
+    }
     if (ev->button() != Qt::LeftButton) {
         QWidget::mouseReleaseEvent(ev);
         return;
@@ -2940,7 +4000,9 @@ void XjsMarketWindow::mouseReleaseEvent(QMouseEvent* ev) {
     const bool cfgLink = m_pressCfgLink;
     const bool contentHit = kind == PressRow || kind == PressToggle || kind == PressInstall ||
                             kind == PressSummaryLink || kind == PressDetailToggle ||
-                            kind == PressCfg;
+                            kind == PressPreview || kind == PressIntroImage ||
+                            kind == PressOverviewToggle || kind == PressCfg ||
+                            kind == PressRetry;
     const bool hit = !m_pressRect.isNull() && m_pressRect.contains(contentHit ? cp : pt);
     m_pressKind = PressNone;
     m_pressIndex = -1;
@@ -2968,40 +4030,58 @@ void XjsMarketWindow::mouseReleaseEvent(QMouseEvent* ev) {
         SetCategory(index);
         break;
     case PressRow:
-        if (index >= 0 && index < m_rows.size()) {
-            const Item it = m_all.at(m_rows.at(index).item);
-            if (it.remote)
-                Notice(QStringLiteral("点击右侧「安装」从插件商城下载并安装“%1”").arg(it.name), false);
-            else
-                GoDetail(it.id);
-        }
+        if (index >= 0 && index < m_rows.size()) GoDetail(m_all.at(m_rows.at(index).item).id);
         break;
     case PressInstall:
-        if (index >= 0 && index < m_rows.size()) {
-            const Item it = m_all.at(m_rows.at(index).item);
-            const bool isUpdate = !it.remote && it.updateAvailable;
-            if (!it.remote && !isUpdate) break;
-            if (it.installing) {
-                Notice(isUpdate ? QStringLiteral("正在更新“%1”…").arg(it.name)
-                                : QStringLiteral("正在安装“%1”…").arg(it.name),
-                       false);
-                break;
+        if (index >= 0 && index < m_rows.size())
+            StartItemInstall(m_all.at(m_rows.at(index).item));
+        break;
+    case PressDetailInstall:
+        if (m_detailItem >= 0 && m_detailItem < m_all.size())
+            StartItemInstall(m_all.at(m_detailItem));
+        break;
+    case PressPreview:
+        if (index >= 0 && index < m_previewKeys.size()) {
+            const QString key = m_previewKeys.at(index);
+            const QString url = key.mid(4);
+            if (key.startsWith(QStringLiteral("img:"))) {
+                if (m_imgFailed.contains(url)) {
+                    m_imgFailed.remove(url);
+                    if (m_detailItem >= 0 && m_detailItem < m_all.size())
+                        EnsurePreviewImages(m_all.at(m_detailItem));
+                    Notice(QStringLiteral("正在重新加载图片…"), false);
+                } else {
+                    OpenImageZoom(url);
+                }
+            } else if (!url.isEmpty() && !QDesktopServices::openUrl(QUrl(url))) {
+                Notice(QStringLiteral("无法打开预览内容"), true);
             }
-            QString err;
-            PluginMarketService& market = PluginMarketService::Instance();
-            const bool started = isUpdate ? market.Update(it.id, &err) : market.Install(it.id, &err);
-            if (!started) {
-                Notice(err.isEmpty() ? (isUpdate ? QStringLiteral("无法开始更新")
-                                                 : QStringLiteral("无法开始安装"))
-                                     : err,
-                       true);
-            } else if (isUpdate) {
-                Notice(QStringLiteral("正在下载并热更新“%1”至 v%2…")
-                           .arg(it.name, it.updateVersion),
-                       false);
+        }
+        break;
+    case PressIntroImage:
+        if (index >= 0 && index < m_introImageUrls.size()) {
+            const QString url = m_introImageUrls.at(index);
+            if (m_imgFailed.contains(url)) {
+                m_imgFailed.remove(url);
+                if (m_detailItem >= 0 && m_detailItem < m_all.size())
+                    EnsurePreviewImages(m_all.at(m_detailItem));
+                Notice(QStringLiteral("正在重新加载图片…"), false);
             } else {
-                Notice(QStringLiteral("正在下载安装“%1”…").arg(it.name), false);
+                OpenImageZoom(url);
             }
+        }
+        break;
+    case PressRetry:
+        PluginMarketService::Instance().RefreshCatalog();
+        Notice(QStringLiteral("正在重新加载插件列表…"), false);
+        break;
+    case PressOverviewToggle:
+        if (m_detailItem >= 0) {
+            m_overviewOpen = !m_overviewOpen;
+            const int keep = m_scroll;
+            Layout();
+            m_scroll = qBound(0, keep, MaxScroll());
+            update();
         }
         break;
     case PressToggle:
@@ -3067,11 +4147,26 @@ void XjsMarketWindow::mouseReleaseEvent(QMouseEvent* ev) {
 }
 
 void XjsMarketWindow::leaveEvent(QEvent* ev) {
+    if (m_lightbox.Active()) {
+        m_lightbox.CancelGesture();
+        update();
+        QWidget::leaveEvent(ev);
+        return;
+    }
     ClearHover();
     QWidget::leaveEvent(ev);
 }
 
 void XjsMarketWindow::wheelEvent(QWheelEvent* ev) {
+    if (m_lightbox.Active()) {
+        const int d = ev->angleDelta().y();
+        if (d != 0) {
+            m_lightbox.Zoom(d > 0);
+            update();
+        }
+        ev->accept();
+        return;
+    }
     if (m_cfgEditRow >= 0) EndCfgEdit(true);
     if (ev->position().y() >= ContentTop() && MaxScroll() > 0) {
         m_scroll -= ev->angleDelta().y() / 3;
@@ -3091,6 +4186,21 @@ void XjsMarketWindow::resizeEvent(QResizeEvent* ev) {
 }
 
 void XjsMarketWindow::keyPressEvent(QKeyEvent* ev) {
+    if (m_lightbox.Active()) {
+        if (ev->key() == Qt::Key_Escape) {
+            m_lightbox.Close();
+            unsetCursor();
+            update();
+        } else if (ev->key() == Qt::Key_0) {
+            m_lightbox.Run(12);
+            update();
+        } else if (ev->key() == Qt::Key_1) {
+            m_lightbox.Run(13);
+            update();
+        }
+        ev->accept();
+        return;
+    }
     const bool alt = ev->modifiers().testFlag(Qt::AltModifier);
     if (ev->key() == Qt::Key_Back || (alt && ev->key() == Qt::Key_Left)) {
         NavigateBack();

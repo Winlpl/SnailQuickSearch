@@ -51,6 +51,7 @@ struct PluginEntry {
     bool retained = false;       /* 禁用后 DLL 仍驻留（带原生子窗的插件，退出时统一 Shutdown） */
     bool panelSeen = false;      /* 本进程曾打开过接管面板：环境/子窗可能仍留有异步回调 */
     bool manifestOk = false;
+    bool official = false;       /* 插件目录通过内置公钥的 Ed25519 官方签名校验 */
     bool staticPlugin = false;   /* 清单未写“动态库”：纯声明式插件，不加载 DLL */
     QJsonObject manifest;
     QJsonArray configSchema;

@@ -24,20 +24,30 @@
 #ifndef AI_ASSISTANT_H
 #define AI_ASSISTANT_H
 
-#define NOMINMAX
-#include <windows.h>
-#include <gdiplus.h>   /* 仅用 Color 值类型 (皮肤色), 不做 GDI+ 初始化/绘制 */
-#include <winhttp.h>
+#include "ai_platform.h"
 #include <string>
 #include <vector>
 #include <set>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <cwctype>
 #include <cstring>
 #include <atomic>
 #include <thread>
+
+/* 轻量颜色值类型 (替代 GDI+ Color；仅保存 ARGB，不依赖任何绘图后端) */
+struct AiColor {
+    unsigned char a = 255, r = 0, g = 0, b = 0;
+    AiColor() {}
+    AiColor(unsigned char aa, unsigned char rr, unsigned char gg, unsigned char bb)
+        : a(aa), r(rr), g(gg), b(bb) {}
+    unsigned char GetA() const { return a; }
+    unsigned char GetR() const { return r; }
+    unsigned char GetG() const { return g; }
+    unsigned char GetB() const { return b; }
+};
 
 #include "picojson.h"   /* JSON 唯一入口 (插件侧 include 收口本头): 解析/序列化都是模块的活 */
 #ifdef AI_QT_PANEL
@@ -155,9 +165,9 @@ std::string AiTextToUtf8(const std::string& raw, std::wstring* encName);
                                                           /* BOM/UTF-16/UTF-8 严格校验/ANSI(GBK)
                                                              识别 → UTF-8 (实现 ai_core.cpp;
                                                              read_file 与 ai.read 共用) */
-Gdiplus::Color HexCol(const std::wstring& hex, int alpha = 255);
-Gdiplus::Color MixCol(Gdiplus::Color a, Gdiplus::Color b, float t);
-Gdiplus::Color WithA(Gdiplus::Color c, BYTE a);
+AiColor HexCol(const std::wstring& hex, int alpha = 255);
+AiColor MixCol(AiColor a, AiColor b, float t);
+AiColor WithA(AiColor c, BYTE a);
 
 /* ---- JSON (统一收口根目录 picojson, 插件不手写解析器/不手拼文档) ----
  * 读侧: JsonParseW = picojson::parse 之后机械转换成本树的 Jv (宽字符视图),
@@ -539,9 +549,9 @@ struct AiJob {            /* 一次 agent 请求 (堆分配; 工作线程只摸�
                                       时 UI 清空, 重开会话从聊天记录恢复) */
     std::wstring err;
     bool truncated = false;
-    std::string hostA, pathA, keyA;   /* 请求要素 (UTF-8; worker 自取; 请求体每轮在 worker 构建) */
+    std::string urlA, keyA;   /* 请求要素 (UTF-8; 完整 responses URL 与 API Key; worker 自取) */
     /* Agent 行为/能力快照 (SendCurrent 在 UI 线程取 g_cfg — g_cfg 全库无锁, worker 严禁
-     * 裸读 std::wstring 否则与设置保存撕裂/UAF; keyA/hostA/pathA 同款口径)。
+     * 裸读 std::wstring 否则与设置保存撕裂/UAF; keyA/urlA 同款口径)。
      * 作业中改设置不影响在跑的作业, 下一次发送起生效。 */
     std::wstring cfgModel;
     long long cfgCtx = 0;      /* 档案上下文窗口 (压缩压力估算用; AiCtxWindowGuess 作业快照入参) */
@@ -551,8 +561,6 @@ struct AiJob {            /* 一次 agent 请求 (堆分配; 工作线程只摸�
     int cfgSearchSample = 20, cfgMaxTurns = AI_AGENT_TURNS_DEF;
     int cfgCmdTimeoutSec = 120, cfgHttpTimeoutSec = 120;
     int cfgReadCapKB = 30;     /* read_file/fetch_url 内容封顶快照 (worker 禁裸读 g_cfg) */
-    INTERNET_PORT port = 443;
-    bool secure = true;
     XjsWindowToken tok = 0;        /* 发起窗口 (open_file 走宿主 OpenFile 用) */
     volatile LONG policy = 2;      /* 文件操作权限快照 (发送时定格; 确认卡"允许"后由 UI 更新,
                                       之后的工具调用即时放行; g_cfg.filePolicy 为持久事实源) */
@@ -588,7 +596,6 @@ struct AiJob {            /* 一次 agent 请求 (堆分配; 工作线程只摸�
     bool autoCompact = true;       /* 发送时快照 (g_cfg.autoCompact): 开 = 压力过阈值时新建检查点 */
     bool ckptTaken = false;        /* 泵已把最终检查点抄回会话份 (每作业一次) */
     volatile LONG abort = 0;
-    HANDLE hReq = NULL;            /* UI 线程"停止"用它打断阻塞读 (并发关句柄=中断语义) */
     std::thread* th = NULL;
     bool thJoined = false;
     AiJob() { InitializeCriticalSectionAndSpinCount(&cs, 100); }
@@ -605,7 +612,7 @@ struct AiSess {
     int w = 0, h = 0;
     float scale = 1.0f;
     /* 皮肤 (GetSkinJson; 打开会话时取一次, 皮肤事件后重取) */
-    Gdiplus::Color cBg, cPanel, cText, cDim, cAccent, cLine;
+    AiColor cBg, cPanel, cText, cDim, cAccent, cLine;
     bool skinOk = false;
     /* 数据 */
     bool loaded = false;
@@ -655,6 +662,7 @@ void SessClose(AiSess* s);
 void SendCurrent(AiSess* s, const std::wstring& text, const std::vector<AiAttach>* atts = NULL);
                                   /* atts = 本条消息附带的多模态输入 (NULL=无); 越闸项剔除并提示 */
 bool AiMsgWndCreate();
+void AiMsgWndDestroy();
 void WorkerMain(AiJob* j);     /* agent 工作线程入口 (SendCurrent 起线程; 实现ai_agent.cpp) */
 
 /* ==================== 面板命令桥 (实现 ai_bridge.cpp; 全部 UI 线程) ====================

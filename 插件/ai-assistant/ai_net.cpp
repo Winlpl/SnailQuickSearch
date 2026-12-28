@@ -20,9 +20,13 @@
  *   - 工具结果遵守"省略数恒给精确值"口径; 查询词会发给第三方搜索引擎,
  *     提示词与工具 description 都已声明 (涉及隐私先问过用户)。
  */
-#include <winsock2.h>   /* 必须先于 windows.h (ai_assistant.h 内包含): SSRF 的域名解析/地址换算 */
-#include <ws2tcpip.h>
 #include "ai_assistant.h"
+#include "ai_http.h"
+#include <QAbstractSocket>
+#include <QHostAddress>
+#include <QHostInfo>
+#include <QString>
+#include <QUrl>
 #include <string.h>
 #include <ctype.h>
 
@@ -631,136 +635,76 @@ void WebHtmlToText(const std::string& html8, std::string* out8) {
     *out8 = r.substr(b, e - b + 1);
 }
 
-/* ==================== HTTP GET (WinHTTP) ==================== */
+/* ==================== HTTP GET (Qt Network) ==================== */
 
 static const wchar_t* WEB_UA =
     L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
     L"Chrome/124.0.0.0 Safari/537.36";   /* 默认 UA 会被搜索引擎降级到无 JS 兜底页 */
 
 /* GET 一跳: *out8 = 原始字节 (2MB 封顶), *status = HTTP 状态码; false = 传输失败/被停止
- * (*err, 此时不看 status)。noRedirect = 关 WinHTTP 自动跟随 (fetch_url 逐跳手动校验用),
+ * (*err, 此时不看 status)。noRedirect = 关自动跟随 (fetch_url 逐跳手动校验用),
  * *locOut 收 3xx 的 Location 头 (无 = 空)。
- * 代理档位链 = 用户静态代理(WinInet) → WPAD → 直连 (2026-09-26 实测: 曾用 AUTOMATIC_PROXY
- * 单档 — 它只走 WPAD 不吃 per-user 静态代理, 用户开了系统代理时 bing 被分流的出口节点
- * 风控: RSS/HTML 返回 200 空壳、ddg 反爬 202; 换 DEFAULT_PROXY (读 WinInet 静态代理)
- * 三端点全绿)。档位只在传输失败时降级 — 200 空壳是服务端应答, 不换代理重试, 由上层换端点。 */
+ * 代理档位链 = 系统代理 → 直连 (只在传输失败时降级；HTTP 应答即使空壳也不换代理，
+ * 由上层换端点)。 */
 static bool HttpGetInner(AiJob* j, const std::wstring& url, bool noRedirect, std::string* out8,
                          unsigned long* status, std::wstring* locOut, std::wstring* err) {
     *status = 0;
     out8->clear();
-    URL_COMPONENTSW uc = { sizeof(uc) };
-    /* 缓冲按 URL 编码后长度给足: web_search 查询经 UrlEncodeU8 逐字节展开 (每 UTF-8 字节
-     * 3 字符), extra 只有 512 时约 55 个汉字的搜索词即 ERROR_INSUFFICIENT_BUFFER 全端点失败 */
-    wchar_t host[256] = {}, path[3072] = {}, extra[2560] = {};
-    uc.lpszHostName = host;      uc.dwHostNameLength = 255;
-    uc.lpszUrlPath = path;       uc.dwUrlPathLength = 3071;
-    uc.lpszExtraInfo = extra;    uc.dwExtraInfoLength = 2559;
-    if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) {
+    const QUrl qu(QString::fromStdWString(url));
+    const QString scheme = qu.scheme().toLower();
+    if (!qu.isValid() || qu.host().isEmpty() ||
+        (scheme != QLatin1String("http") && scheme != QLatin1String("https"))) {
         *err = L"URL 无法解析 (只支持标准的 http/https 地址)";
         return false;
     }
-    bool secure = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-    std::wstring wpath = std::wstring(path) + extra;
-    for (int mode = 0; mode < 3; mode++) {
-        const DWORD access = mode == 0 ? WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
-                           : mode == 1 ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-                                       : WINHTTP_ACCESS_TYPE_NO_PROXY;
-        HINTERNET hs = WinHttpOpen(L"snail-quicksearch-ai-assistant", access, NULL, NULL, 0);
-        if (!hs) continue;
-        WinHttpSetTimeouts(hs, 10000, 10000, 15000, 20000);   /* 解析/连接/发送/收包 (毫秒) */
-        HINTERNET hc = WinHttpConnect(hs, host, uc.nPort ? uc.nPort : (secure ? 443 : 80), 0);
-        HINTERNET hr = NULL;
-        if (hc)
-            hr = WinHttpOpenRequest(hc, L"GET", wpath.c_str(), NULL, WINHTTP_NO_REFERER,
-                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                    secure ? WINHTTP_FLAG_SECURE : 0);
-        bool ok = false;
-        bool stopped = false;
-        if (hr) {
-            if (noRedirect) {   /* fetch_url: 关自动跟随 — 每一跳都先过 SSRF 校验再放行 */
-                DWORD df = WINHTTP_DISABLE_REDIRECTS;
-                WinHttpSetOption(hr, WINHTTP_OPTION_DISABLE_FEATURE, &df, sizeof(df));
-            }
-            if (j) {
-                EnterCriticalSection(&j->cs);
-                j->hReq = hr;   /* UI「停止」并发关句柄打断阻塞读 (与 SSE 主请求同口径) */
-                LeaveCriticalSection(&j->cs);
-            }
-            std::wstring hdr = std::wstring(L"User-Agent: ") + WEB_UA +
-                L"\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
-                L"Accept-Language: zh-CN,zh;q=0.9,en;q=0.8\r\n";
-            BOOL sent = WinHttpAddRequestHeaders(hr, hdr.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD) &&
-                        WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                           WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                        WinHttpReceiveResponse(hr, NULL);
-            if (sent) {
-                DWORD st = 0, sz = sizeof(st);
-                WinHttpQueryHeaders(hr, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    NULL, &st, &sz, NULL);
-                *status = st;
-                if (locOut) {
-                    wchar_t loc[2048] = {};
-                    DWORD ls = sizeof(loc);
-                    if (WinHttpQueryHeaders(hr, WINHTTP_QUERY_LOCATION, NULL, loc, &ls, NULL))
-                        *locOut = loc;
-                }
-                const size_t MAXD = 2u * 1024 * 1024;
-                for (;;) {
-                    DWORD avail = 0;
-                    if (!WinHttpQueryDataAvailable(hr, &avail) || !avail) break;
-                    if (out8->size() >= MAXD) break;   /* 极大页: 到封顶为止 (尾部按截断点计) */
-                    char buf[16384];
-                    DWORD rd = 0, want = avail < sizeof(buf) ? avail : sizeof(buf);
-                    if (!WinHttpReadData(hr, buf, want, &rd) || !rd) break;
-                    out8->append(buf, rd);
-                }
-                /* 到封顶时把尾部回退到最后一个 UTF-8 序列起点: 截断落在多字节中间会让
-                   AiTextToUtf8 的严格校验对整份缓冲失败 → 全页按 ANSI 误转 = 全文乱码
-                   (外溢文件同乱, 续读无法挽回)。只影响 >2MB 的 UTF-8 页 (中文页约 2/3 概率) */
-                if (out8->size() > MAXD) {
-                    size_t n = out8->size();
-                    size_t cut = n;
-                    for (size_t back = 1; back <= 3 && back < n; back++) {
-                        unsigned char c = (unsigned char)(*out8)[n - back];
-                        if ((c & 0xC0) == 0x80) continue;   /* 续字节: 继续回退 */
-                        const size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 :
-                                           (c & 0xF8) == 0xF0 ? 4 : 1;
-                        /* 序列起点 = n-back。len > back = 这个序列被封顶拦腰截断 → 丢掉整半截
-                           (原写法把 cut 算成 起点+len, 截断情形恒 cut>n、完整情形恒 cut==n,
-                           `cut < n` 永不成立 = 这个回退是死代码, 注释要防的"全页 ANSI 误转"照旧发生);
-                           len < back = 序列本身完整、后面挂着杂散续字节 → 只砍杂散那段 */
-                        cut = len > back ? n - back : n - back + len;
-                        break;
-                    }
-                    if (cut < n && cut >= MAXD - 8) out8->resize(cut);   /* 起点异常(跨块>3)时保留原文不动 */
-                }
-                ok = true;   /* 拿到应答 (任何状态码) = 事实, 判断交调用方 */
-            } else {
-                stopped = j && InterlockedCompareExchange(&j->abort, 0, 0) != 0;
-            }
-            /* 句柄恰关一次: j->hReq 已不是 hr (「停止」并发关过并置空) = 本句柄已关,
-             * 再关是双重关闭 (句柄值复用时最坏错关他人句柄) */
-            bool owned = true;
-            if (j) {
-                EnterCriticalSection(&j->cs);
-                owned = (j->hReq == hr);
-                if (owned) j->hReq = NULL;
-                LeaveCriticalSection(&j->cs);
-            }
-            if (owned) WinHttpCloseHandle(hr);
-        }
-        if (hc) WinHttpCloseHandle(hc);
-        WinHttpCloseHandle(hs);
-        if (ok) return true;
-        if (stopped) { *err = L"已停止"; return false; }
-        /* 传输失败 → 换下一档代理重试 */
+    AiHttpRequestSpec spec;
+    spec.url = U8(url);
+    spec.method = "GET";
+    spec.headers = {
+        {"User-Agent", U8(WEB_UA)},
+        {"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+        {"Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8"},
+    };
+    spec.connectTimeoutMs = 10000;
+    spec.timeoutMs = 20000;
+    spec.maxBodyBytes = 2u * 1024 * 1024;
+    spec.allowRedirect = !noRedirect;
+    spec.trySystemProxy = true;
+    std::function<bool()> cancelled;
+    if (j) cancelled = [j]() { return InterlockedCompareExchange(&j->abort, 0, 0) != 0; };
+    AiHttpResponse resp;
+    AiHttpPerform(spec, &resp, cancelled);
+    if (resp.cancelled || (j && InterlockedCompareExchange(&j->abort, 0, 0) != 0)) {
+        *err = L"已停止";
+        return false;
     }
-    if (j && InterlockedCompareExchange(&j->abort, 0, 0)) *err = L"已停止";
-    else *err = L"连接失败 (网络不可达、超时或被安全软件拦截)";
-    return false;
+    if (!resp.gotResponse) {
+        *err = L"连接失败 (网络不可达、超时或被安全软件拦截)";
+        return false;
+    }
+    *status = resp.status;
+    if (locOut) *locOut = W8(resp.location.c_str());
+    *out8 = resp.body;
+    const size_t MAXD = 2u * 1024 * 1024;
+    /* 到封顶时把尾部回退到最后一个 UTF-8 序列起点: 截断落在多字节中间会让
+       AiTextToUtf8 的严格校验对整份缓冲失败 → 全页按 ANSI 误转 = 全文乱码 */
+    if (resp.truncated || out8->size() >= MAXD) {
+        size_t n = out8->size();
+        size_t cut = n;
+        for (size_t back = 1; back <= 3 && back < n; back++) {
+            unsigned char c = (unsigned char)(*out8)[n - back];
+            if ((c & 0xC0) == 0x80) continue;
+            const size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 :
+                               (c & 0xF8) == 0xF0 ? 4 : 1;
+            cut = len > back ? n - back : n - back + len;
+            break;
+        }
+        if (cut < n && cut >= MAXD - 8) out8->resize(cut);
+    }
+    return true;
 }
 
-/* 搜索端点等固定可信地址用 (WinHTTP 自动跟随 302 — bing.com → 区域站必需) */
+/* 搜索端点等固定可信地址用 (自动跟随 302 — bing.com → 区域站必需) */
 static bool HttpGet(AiJob* j, const std::wstring& url, std::string* out8,
                     unsigned long* status, std::wstring* err) {
     return HttpGetInner(j, url, false, out8, status, NULL, err);
@@ -803,106 +747,61 @@ static std::wstring WebConnErrText(const std::string& body8) {
  * 返回 true = 接口可用 (*msg = 模型+耗时); false = 失败 (*msg = 服务端错误文本或传输失败原因)。 */
 bool WebTestApiConn(const std::wstring& baseUrl, const std::wstring& key,
                     const std::wstring& model, std::wstring* msg) {
-    std::wstring base = TrimW(baseUrl);
-    while (!base.empty() && base.back() == L'/') base.pop_back();
-    bool secure = true;
-    if (base.rfind(L"https://", 0) == 0) { secure = true; base = base.substr(8); }
-    else if (base.rfind(L"http://", 0) == 0) { secure = false; base = base.substr(7); }
-    size_t slash = base.find(L'/');
-    std::wstring path = slash == std::wstring::npos ? L"/responses" : base.substr(slash) + L"/responses";
-    std::wstring hostpart = slash == std::wstring::npos ? base : base.substr(0, slash);
-    INTERNET_PORT port = secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
-    {
-        std::wstring host = hostpart;
-        size_t colon = host.rfind(L':');
-        if (colon != std::wstring::npos && host.find(L']') == std::wstring::npos) {
-            int p = _wtoi(host.substr(colon + 1).c_str());
-            if (p > 0) port = (INTERNET_PORT)p;
-            host = host.substr(0, colon);
-        }
-        /* 极小请求体 (picojson 拼装防注入; 16 token 把费用压到可忽略) */
-        picojson::object body;
-        body["model"] = JS(model);
-        body["input"] = picojson::value("hi");
-        body["max_output_tokens"] = JN(16);
-        body["stream"] = JB(false);
-        std::string body8 = picojson::value(body).serialize();
-        std::wstring hdr = L"Content-Type: application/json\r\nAuthorization: Bearer " + key;
-        ULONGLONG t0 = GetTickCount64();
-        bool answered = false;
-        unsigned long status = 0;
-        std::string resp8;
-        for (int mode = 0; mode < 2 && !answered; mode++) {
-            const DWORD access = mode == 0 ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
-                                           : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
-            HINTERNET hs = WinHttpOpen(L"snail-quicksearch-ai-assistant", access, NULL, NULL, 0);
-            if (!hs) continue;
-            WinHttpSetTimeouts(hs, 5000, 5000, 5000, 15000);   /* 解析/连接/发送/收包 (毫秒) */
-            HINTERNET hc = WinHttpConnect(hs, host.c_str(), port, 0);
-            HINTERNET hr = NULL;
-            if (hc)
-                hr = WinHttpOpenRequest(hc, L"POST", path.c_str(), NULL, WINHTTP_NO_REFERER,
-                                        WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        secure ? WINHTTP_FLAG_SECURE : 0);
-            if (hr) {
-                BOOL sent = WinHttpAddRequestHeaders(hr, hdr.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD) &&
-                            WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                               (LPVOID)body8.data(), (DWORD)body8.size(),
-                                               (DWORD)body8.size(), 0) &&
-                            WinHttpReceiveResponse(hr, NULL);
-                if (sent) {
-                    DWORD st = 0, sz = sizeof(st);
-                    WinHttpQueryHeaders(hr, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                        NULL, &st, &sz, NULL);
-                    status = st;
-                    for (;;) {   /* 错误体也读全 (16KB 封顶) */
-                        DWORD avail = 0;
-                        if (!WinHttpQueryDataAvailable(hr, &avail) || !avail) break;
-                        if (resp8.size() >= 16384) break;
-                        char buf[4096];
-                        DWORD rd = 0, want = avail < sizeof(buf) ? avail : sizeof(buf);
-                        if (!WinHttpReadData(hr, buf, want, &rd) || !rd) break;
-                        resp8.append(buf, rd);
-                    }
-                    answered = true;   /* 拿到应答 = 事实; 可用与否由 status 表达, 不再换档 */
-                }
-                WinHttpCloseHandle(hr);
-            }
-            if (hc) WinHttpCloseHandle(hc);
-            WinHttpCloseHandle(hs);
-            /* 传输失败 → 换下一档代理重试 (与 HttpGetInner 同口径) */
-        }
-        if (!answered) {
-            *msg = L"连接失败 (地址不可达、超时或被安全软件拦截)";
-            return false;
-        }
-        if (status == 200) {
-            wchar_t nb[160];
-            swprintf(nb, 160, L"接口可用 · %s · %.1f 秒", TrimW(model).c_str(),
-                     (GetTickCount64() - t0) / 1000.0);
-            *msg = nb;
-            return true;
-        }
-        std::wstring et = WebConnErrText(resp8);
-        if (et.empty()) et = L"服务端未返回错误详情";
-        wchar_t nb[560];
-        swprintf(nb, 560, L"HTTP %lu: %s", status, et.c_str());
-        std::wstring m = nb;
-        if (status == 401 || status == 403) m += L" (检查 API 密钥)";
-        else if (status == 404) m += L" (检查接口地址)";
-        *msg = m;
+    const std::string url8 = AiBuildResponsesUrl(baseUrl);
+    if (url8.empty()) {
+        *msg = L"接口地址无法解析 (只支持 http/https 地址)";
         return false;
     }
+    /* 极小请求体 (picojson 拼装防注入; 16 token 把费用压到可忽略) */
+    picojson::object body;
+    body["model"] = JS(model);
+    body["input"] = picojson::value("hi");
+    body["max_output_tokens"] = JN(16);
+    body["stream"] = JB(false);
+    AiHttpRequestSpec spec;
+    spec.url = url8;
+    spec.method = "POST";
+    spec.headers = {
+        {"Content-Type", "application/json"},
+        {"Authorization", "Bearer " + U8(key)},
+    };
+    spec.body = picojson::value(body).serialize();
+    spec.connectTimeoutMs = 5000;
+    spec.timeoutMs = 15000;
+    spec.maxBodyBytes = 16384;
+    spec.allowRedirect = true;
+    spec.trySystemProxy = true;
+    const ULONGLONG t0 = GetTickCount64();
+    AiHttpResponse resp;
+    AiHttpPerform(spec, &resp);
+    if (!resp.gotResponse || resp.cancelled) {
+        *msg = L"连接失败 (地址不可达、超时或被安全软件拦截)";
+        return false;
+    }
+    if (resp.status == 200) {
+        wchar_t nb[160];
+        swprintf(nb, 160, L"接口可用 · %s · %.1f 秒", TrimW(model).c_str(),
+                 (GetTickCount64() - t0) / 1000.0);
+        *msg = nb;
+        return true;
+    }
+    std::wstring et = WebConnErrText(resp.body);
+    if (et.empty()) et = L"服务端未返回错误详情";
+    wchar_t nb[560];
+    swprintf(nb, 560, L"HTTP %lu: %s", resp.status, et.c_str());
+    std::wstring m = nb;
+    if (resp.status == 401 || resp.status == 403) m += L" (检查 API 密钥)";
+    else if (resp.status == 404) m += L" (检查接口地址)";
+    *msg = m;
+    return false;
 }
 
 /* ---- fetch_url 的 SSRF 闸门 (dsh web-fetch-http 口径) ---- */
 
-/* 主机校验: IP 字面量直判; 域名 GetAddrInfoW 解析后逐地址校验, 全部公网才放行
+/* 主机校验: IP 字面量直判; 域名通过系统解析后逐地址校验, 全部公网才放行
  * (混有私网地址同样拒绝); URL 携带账号密码 (user:pass@host) 拒绝。 */
 static bool WebHostResolvesPublic(const std::wstring& url, std::wstring* why) {
-    /* 凭据拒绝 (user:pass@host): WinHttpCrackUrl 在未给 username 缓冲时会把 userinfo
-     * 静默吞掉 (dwUserNameLength 恒 0, 实测 2026-09-27), 不能依赖组件长度 — 直接扫
-     * authority 段 (scheme 之后到首个 /?# 之前) 的 '@' */
+    /* 凭据拒绝 (user:pass@host): 直接扫 authority 段的 '@'，不依赖解析器是否保留 userinfo */
     {
         size_t sp = url.find(L"://");
         if (sp != std::wstring::npos) {
@@ -915,82 +814,77 @@ static bool WebHostResolvesPublic(const std::wstring& url, std::wstring* why) {
             }
         }
     }
-    wchar_t host[256] = {};
-    URL_COMPONENTSW uc = { sizeof(uc) };
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = 255;
-    if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) {
+    const QUrl qu(QString::fromStdWString(url));
+    const QString scheme = qu.scheme().toLower();
+    if (!qu.isValid() || qu.host().isEmpty() ||
+        (scheme != QLatin1String("http") && scheme != QLatin1String("https"))) {
         *why = L"URL 无法解析 (只支持标准的 http/https 地址)";
         return false;
     }
-    if (uc.dwUserNameLength > 0 || uc.dwPasswordLength > 0) {
+    if (!qu.userName().isEmpty() || !qu.password().isEmpty()) {
         *why = L"URL 不允许携带账号密码 (user:pass@host 形式)";
         return false;
     }
-    std::wstring h = host;
-    for (auto& c : h) c = (wchar_t)towlower(c);
-    /* WSAStartup 按引用计数, 每次进函数都调一次最简且正确: 曾用 CAS 只让首个线程初始化,
-       并发首抓的另一线程在对方 WSAStartup 返回前落到 GetAddrInfoW = WSANOTINITIALISED
-       (多窗同时首次联网才命中, 报错误导为"域名解析失败")。进程终身不 WSACleanup 口径不变 */
+    const QString hostQ = qu.host().toLower();
+    const std::wstring h = hostQ.toStdWString();
+    auto checkOne = [&](const QHostAddress& a, std::wstring* badIp) -> bool {
+        if (a.protocol() == QAbstractSocket::IPv4Protocol) {
+            const quint32 v = a.toIPv4Address();
+            unsigned char b[4] = {(unsigned char)(v >> 24), (unsigned char)(v >> 16),
+                                  (unsigned char)(v >> 8), (unsigned char)v};
+            if (!WebAddrIsPublic(2, b)) {
+                if (badIp) *badIp = a.toString().toStdWString();
+                return false;
+            }
+            return true;
+        }
+        if (a.protocol() == QAbstractSocket::IPv6Protocol) {
+            const Q_IPV6ADDR v6 = a.toIPv6Address();
+            if (!WebAddrIsPublic(23, v6.c)) {
+                if (badIp) *badIp = a.toString().toStdWString();
+                return false;
+            }
+            return true;
+        }
+        return true;
+    };
+    /* IP 字面量直接校验 */
     {
-        WSADATA wd = {};
-        if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) {
-            *why = L"网络子系统初始化失败";
+        QHostAddress lit;
+        if (lit.setAddress(hostQ)) {
+            std::wstring bad;
+            if (!checkOne(lit, &bad)) {
+                *why = L"地址解析到内网/保留地址 (" + bad + L"), 已拦截 (安全防护: "
+                       L"本工具只能访问公网地址)";
+                return false;
+            }
+            return true;
+        }
+    }
+    const QHostInfo info = QHostInfo::fromName(hostQ);
+    if (info.error() != QHostInfo::NoError || info.addresses().isEmpty()) {
+        *why = L"域名解析失败: " + h + (info.errorString().isEmpty()
+                                             ? std::wstring()
+                                             : (L" (" + info.errorString().toStdWString() + L")"));
+        return false;
+    }
+    bool any = false;
+    for (const QHostAddress& a : info.addresses()) {
+        if (a.protocol() != QAbstractSocket::IPv4Protocol &&
+            a.protocol() != QAbstractSocket::IPv6Protocol)
+            continue;
+        any = true;
+        std::wstring bad;
+        if (!checkOne(a, &bad)) {
+            *why = L"地址解析到内网/保留地址 (" + bad + L"), 已拦截 (安全防护: "
+                   L"本工具只能访问公网地址)";
             return false;
         }
     }
-    auto ipText = [](int fam, const void* ad) -> std::wstring {
-        wchar_t ip[64] = {};
-        InetNtopW(fam, ad, ip, 64);
-        return ip;
-    };
-    auto reject = [why, &ipText](int fam, const void* ad) {
-        *why = L"地址解析到内网/保留地址 (" + ipText(fam, ad) + L"), 已拦截 (安全防护: "
-               L"本工具只能访问公网地址)";
-    };
-    IN_ADDR a4;
-    IN6_ADDR a6;
-    if (InetPtonW(AF_INET6, h.c_str(), &a6) == 1) {
-        if (!WebAddrIsPublic(AF_INET6, &a6)) { reject(AF_INET6, &a6); return false; }
-        return true;
-    }
-    if (InetPtonW(AF_INET, h.c_str(), &a4) == 1) {
-        if (!WebAddrIsPublic(AF_INET, &a4)) { reject(AF_INET, &a4); return false; }
-        return true;
-    }
-    addrinfoW hints = {};
-    hints.ai_family = AF_UNSPEC;
-    addrinfoW* res = NULL;
-    if (GetAddrInfoW(h.c_str(), NULL, &hints, &res) != 0 || !res) {
-        *why = L"域名解析失败: " + h;
+    if (!any) {
+        *why = L"域名没有可用地址: " + h;
         return false;
     }
-    bool any = false, allPub = true;
-    std::wstring badIp;
-    int badFam = 0;
-    unsigned char badBuf[16] = {};
-    for (addrinfoW* p = res; p; p = p->ai_next) {
-        if (p->ai_family == AF_INET && p->ai_addrlen >= sizeof(sockaddr_in)) {
-            any = true;
-            sockaddr_in* sa = (sockaddr_in*)p->ai_addr;
-            if (!WebAddrIsPublic(AF_INET, &sa->sin_addr)) {
-                allPub = false;
-                badFam = AF_INET;
-                memcpy(badBuf, &sa->sin_addr, 4);
-            }
-        } else if (p->ai_family == AF_INET6 && p->ai_addrlen >= sizeof(sockaddr_in6)) {
-            any = true;
-            sockaddr_in6* sa = (sockaddr_in6*)p->ai_addr;
-            if (!WebAddrIsPublic(AF_INET6, &sa->sin6_addr)) {
-                allPub = false;
-                badFam = AF_INET6;
-                memcpy(badBuf, &sa->sin6_addr, 16);
-            }
-        }
-    }
-    FreeAddrInfoW(res);
-    if (!any) { *why = L"域名没有可用地址: " + h; return false; }
-    if (!allPub) { reject(badFam, badBuf); return false; }
     return true;
 }
 

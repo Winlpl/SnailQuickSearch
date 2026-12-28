@@ -13509,6 +13509,16 @@ bool XjsHostWindow::UiProbe(const QJsonObject& p, QString* err)
             return;
         }
     };
+    /* 真鼠标点击时 Qt 由平台事件分发路径按 focusPolicy 把焦点给控件；MCP 的合成
+       press/release 走 QApplication::sendEvent，不经过那条路径，所以点进面板输入框后
+       焦点还留在宿主，后续 type/key 全落进搜索框。这里按同一口径补一次：从命中的最深
+       子控件往上找第一个可点击聚焦的控件（视口 NoFocus → 落到 QPlainTextEdit）。 */
+    auto focusOnClick = [this](QWidget* target) {
+        if (!target || target == this) return;
+        QWidget* fw = target;
+        while (fw && fw != this && fw->focusPolicy() == Qt::NoFocus) fw = fw->parentWidget();
+        if (fw && fw != this && fw->isEnabled()) fw->setFocus(Qt::MouseFocusReason);
+    };
     auto clickAt = [&](qreal x, qreal y) {
         QWidget* target = nullptr;
         QPointF pt, gp;
@@ -13516,6 +13526,7 @@ bool XjsHostWindow::UiProbe(const QJsonObject& p, QString* err)
         const bool right = p.value(QStringLiteral("button")).toString().trimmed().toLower() == QLatin1String("right");
         const Qt::MouseButton btn = right ? Qt::RightButton : Qt::LeftButton;
         const bool dbl = p.value(QStringLiteral("double")).toBool(false);
+        if (!right) focusOnClick(target);
         QMouseEvent press(QEvent::MouseButtonPress, pt, gp, btn, btn, Qt::NoModifier);
         QApplication::sendEvent(target, &press);
         QMouseEvent rel(QEvent::MouseButtonRelease, pt, gp, btn, Qt::NoButton, Qt::NoModifier);
@@ -13549,6 +13560,7 @@ bool XjsHostWindow::UiProbe(const QJsonObject& p, QString* err)
         QWidget* target = nullptr;
         QPointF pt, gp;
         resolvePointer(x, y, &target, &pt, &gp);
+        if (!right && down) focusOnClick(target);
         QMouseEvent ev(down ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease, pt, gp, btn,
                        down ? btn : Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(target, &ev);

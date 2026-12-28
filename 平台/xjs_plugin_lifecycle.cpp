@@ -7,6 +7,7 @@
 #include "xjs_plugin_runtime.h"
 #include "xjs_data_change.h"
 #include "xjs_path.h"
+#include "xjs_plugin_signature.h"
 #include "xjs_plugin_window_port.h"
 #include "xjs_virtual_mouse.h"
 
@@ -130,6 +131,9 @@ QSharedPointer<PluginEntry> ScanPluginDirectory(const QFileInfo& di, const QJson
         e->error = QStringLiteral("动态库不存在: %1").arg(e->dllPath);
     } else {
         e->manifestOk = true;
+        /* 只有目录、标识、版本与全部非运行期文件都能通过内置公钥验签才算官方插件；
+           无签名、签名被改或文件被替换一律按第三方插件显示。 */
+        e->official = VerifyOfficialPluginDir(e->dir, e->id, e->version);
     }
     /* 启用表：mcp-service / 空间地图 / SQL 生成器 / 批量重命名 / 磁盘活动 + 默认侧栏的四个分组来源
        （常用位置 / 磁盘卷 / 文件类型 / 快捷条件）默认开，其余默认关；侧栏没展开时这些分组
