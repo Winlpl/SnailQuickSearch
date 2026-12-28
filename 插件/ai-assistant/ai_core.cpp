@@ -3,25 +3,40 @@
  * 结构与接口见 ai_assistant.h。
  */
 #include "ai_assistant.h"
-
-extern "C" IMAGE_DOS_HEADER __ImageBase;   /* 链接器提供: 取本 DLL 模块路径用 (临时诊断) */
+#include <QByteArray>
+#include <QString>
+#ifndef _WIN32
+#include <QDir>
+#include <QFile>
+#include <QStandardPaths>
+#include <QUuid>
+#endif
 
 /* ==================== 基础工具 ==================== */
 
 std::wstring W8(const char* s) {
     if (!s || !*s) return std::wstring();
+#ifdef _WIN32
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);   /* n 含终止 NUL */
     std::wstring w(n > 0 ? n : 1, 0);
     if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
     while (!w.empty() && w.back() == 0) w.pop_back();
     return w;
+#else
+    return QString::fromUtf8(s).toStdWString();
+#endif
 }
 std::string U8(const std::wstring& w) {
     if (w.empty()) return std::string();
+#ifdef _WIN32
     int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
     std::string s(n > 0 ? n : 0, 0);
     if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, NULL, NULL);
     return s;
+#else
+    const QByteArray q = QString::fromStdWString(w).toUtf8();
+    return std::string(q.constData(), (size_t)q.size());
+#endif
 }
 std::wstring TrimW(const std::wstring& s) {
     size_t a = s.find_first_not_of(L" \t\r\n");
@@ -91,19 +106,47 @@ std::string AiB64Enc(const unsigned char* d, size_t n) {
 }
 
 /* UTF-16 字节流 → UTF-8 (AiTextToUtf8 的 BOM 分支用)。
- * 不能走 MultiByteToWideChar(1200/1201) — 实测直接拒 (ERROR_INVALID_PARAMETER, CP1200
- * 不作源码页), 显式按字节拼 wide: LE 原生拷, BE 逐单元换序。 */
+ * 用 QString 按 UTF-16 码元解码再转 UTF-8，三端对代理对处理一致，不依赖 wchar_t 宽度。 */
 static std::string U16BytesToU8(const char* d, size_t n, UINT codePage) {
     if (n % 2) n -= 1;   /* 截齐偶数 (截断文件尾部半单元) */
-    std::wstring w(n / 2, 0);
-    if (n) {
-        if (codePage == 1200)
-            memcpy(&w[0], d, n);
-        else
-            for (size_t i = 0; i < n / 2; i++)   /* BE: 高字节在前 (曾写成 LE 拼法 = BE 文件全文乱码) */
-                w[i] = (wchar_t)(((unsigned char)d[2 * i] << 8) | (unsigned char)d[2 * i + 1]);
+    if (n == 0) return std::string();
+    QString q((int)(n / 2), Qt::Uninitialized);
+    QChar* w = q.data();
+    for (size_t i = 0; i < n / 2; i++) {
+        const unsigned char b0 = (unsigned char)d[2 * i];
+        const unsigned char b1 = (unsigned char)d[2 * i + 1];
+        const unsigned short u = codePage == 1200
+                                     ? (unsigned short)(b0 | ((unsigned short)b1 << 8))
+                                     : (unsigned short)(((unsigned short)b0 << 8) | b1);
+        w[i] = QChar((char16_t)u);
     }
-    return U8(w);
+    const QByteArray u8 = q.toUtf8();
+    return std::string(u8.constData(), (size_t)u8.size());
+}
+
+/* 严格 UTF-8 校验 (拒绝超长编码/代理区/越界码点)，替代 Win32 MB_ERR_INVALID_CHARS */
+static bool Utf8StrictValid(const std::string& s) {
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { i++; continue; }
+        int len = 0;
+        unsigned cp = 0;
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; if (cp < 2) return false; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; if (cp > 4) return false; }
+        else return false;
+        if (i + (size_t)len > n) return false;
+        for (int k = 1; k < len; k++) {
+            const unsigned char cc = (unsigned char)s[i + (size_t)k];
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return false;
+        if (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
+        i += (size_t)len;
+    }
+    return true;
 }
 
 /* ---- 文本 → UTF-8 (read_file / ai.read 共用): BOM 识别 → UTF-8 严格校验 → ANSI 回落 ----
@@ -122,17 +165,22 @@ std::string AiTextToUtf8(const std::string& raw, std::wstring* encName) {
         if (encName) *encName = L"UTF-16BE";
         return U16BytesToU8(raw.data() + 2, raw.size() - 2, 1201);
     }
-    int strict = raw.empty() ? 0 : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                                       raw.data(), (int)raw.size(), NULL, 0);
+    int strict = (raw.empty() || Utf8StrictValid(raw)) ? 1 : 0;
     if (strict > 0) {   /* 合法 UTF-8: 原样 (recode 等价, 直取原文免一次转换) */
         if (encName) *encName = L"UTF-8";
         return raw;
     }
     if (encName) *encName = L"ANSI (本地编码, 已转 UTF-8)";
+#ifdef _WIN32
     int wl = raw.empty() ? 0 : MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), NULL, 0);
     std::wstring w(wl > 0 ? (size_t)wl : 0, 0);
     if (wl > 0) MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), &w[0], wl);
     return U8(w);
+#else
+    const QString q = QString::fromLocal8Bit(raw.data(), (int)raw.size());
+    const QByteArray u8 = q.toUtf8();
+    return std::string(u8.constData(), (size_t)u8.size());
+#endif
 }
 
 /* JSON 收口 (实现见 ai_assistant.h 声明处注释): 解析/序列化全走 picojson */
@@ -197,6 +245,7 @@ AiCfg g_cfg;
    ③ GUID 生成也失败 (几乎不可能) → 常量兜底, 当次可加解自洽, 换机=视为未配置重输 */
 static std::wstring MachineKeyStr() {
     const wchar_t* SALT = L"|snail-ai-key";   /* 派生盐: 与注册表路径口径一致, 防密码串被原样照搬 */
+#ifdef _WIN32
     wchar_t buf[128] = {};
     DWORD sz = sizeof(buf);
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid",
@@ -228,6 +277,26 @@ static std::wstring MachineKeyStr() {
         return std::wstring(wgs) + SALT;   /* 文件写失败 (只读盘等) = 当次内存 GUID, 下次解不开按未配置 */
     }
     return std::wstring(L"snail-ai-key-fallback");
+#else
+    /* Linux / macOS: 用户配置目录持久化一份 GUID；不依赖平台专有机器码 */
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) +
+                        QStringLiteral("/SnailQuickSearch");
+    const QString file = dir + QStringLiteral("/ai-key-guid.txt");
+    QFile f(file);
+    if (f.open(QIODevice::ReadOnly)) {
+        QString guid = QString::fromUtf8(f.readAll()).trimmed();
+        f.close();
+        if (guid.size() >= 36) return guid.toStdWString() + SALT;
+    }
+    QDir().mkpath(dir);
+    const QString guid = QUuid::createUuid().toString();
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(guid.toUtf8());
+        f.close();
+        return guid.toStdWString() + SALT;
+    }
+    return std::wstring(L"snail-ai-key-fallback");
+#endif
 }
 static std::string XorSecret(const std::string& plain, const std::string& key) {
     std::string out = plain;
@@ -236,8 +305,7 @@ static std::string XorSecret(const std::string& plain, const std::string& key) {
 }
 static bool ValidUtf8(const std::string& s) {
     if (s.empty()) return false;
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), NULL, 0);
-    return n > 0;
+    return Utf8StrictValid(s);
 }
 /* Agent 数值设置的统一夹取 (CfgLoad 与 WebCommand "agentCfg" 两处同口径; 前端同值):
  * turn=工具轮数, msgs=历史条数, sample=样本条数, kb=read_file 上限, sec=两种超时秒 */
@@ -484,7 +552,7 @@ void CfgLoad() {
  * 旧全量键 "历史" 在索引缺失时一次性搬入分文件+索引后删除) ==================== */
 
 std::vector<AiConvRef> g_hist;
-static unsigned long long g_nextConvId = 1;
+unsigned long long g_nextConvId = 1;
 
 static std::wstring HistConvFile(unsigned long long id) {   /* 会话正文文件名 (索引."文件名" 同源) */
     return L"会话-" + std::to_wstring(id) + L".json";
@@ -912,18 +980,21 @@ void HistClearAll() {
 }
 
 /* ---- 颜色 ---- */
-Gdiplus::Color HexCol(const std::wstring& hex, int alpha) {   /* "#RRGGBB" */
+AiColor HexCol(const std::wstring& hex, int alpha) {   /* "#RRGGBB" */
     unsigned v = 0;
     for (size_t i = (hex.size() > 6 ? hex.size() - 6 : 0); i < hex.size(); i++) {
         wchar_t c = hex[i];
         v = v * 16 + (unsigned)((c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10
                                   : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : 0);
     }
-    return Gdiplus::Color((BYTE)alpha, (BYTE)((v >> 16) & 255), (BYTE)((v >> 8) & 255), (BYTE)(v & 255));
+    return AiColor((unsigned char)alpha, (unsigned char)((v >> 16) & 255),
+                   (unsigned char)((v >> 8) & 255), (unsigned char)(v & 255));
 }
-Gdiplus::Color MixCol(Gdiplus::Color a, Gdiplus::Color b, float t) {   /* t=0 → a */
-    auto ch = [&](BYTE x, BYTE y) { return (BYTE)(x * (1 - t) + y * t + 0.5f); };
-    return Gdiplus::Color((BYTE)(a.GetA() * (1 - t) + b.GetA() * t + 0.5f),
-                          ch(a.GetR(), b.GetR()), ch(a.GetG(), b.GetG()), ch(a.GetB(), b.GetB()));
+AiColor MixCol(AiColor a, AiColor b, float t) {   /* t=0 → a */
+    auto ch = [&](unsigned char x, unsigned char y) {
+        return (unsigned char)(x * (1 - t) + y * t + 0.5f);
+    };
+    return AiColor((unsigned char)(a.GetA() * (1 - t) + b.GetA() * t + 0.5f),
+                   ch(a.GetR(), b.GetR()), ch(a.GetG(), b.GetG()), ch(a.GetB(), b.GetB()));
 }
-Gdiplus::Color WithA(Gdiplus::Color c, BYTE a) { return Gdiplus::Color(a, c.GetR(), c.GetG(), c.GetB()); }
+AiColor WithA(AiColor c, BYTE a) { return AiColor(a, c.GetR(), c.GetG(), c.GetB()); }

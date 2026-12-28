@@ -8,11 +8,21 @@
  * (多窗排队等锁同样可被停止打断)。
  */
 #include "ai_assistant.h"
+#include "ai_http.h"
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QStandardPaths>
+#include <QStorageInfo>
+#ifdef _WIN32
 #include "wintoastlib.h"   /* 系统通知直发 WinRT (2026-09-26 起, 取代借 PowerShell 发 toast) */
 #include <wrl/client.h>
 #include <wrl/wrappers/corewrappers.h>
 #include <windows.data.xml.dom.h>
 #include <windows.foundation.h>
+#endif
 
 /* ==================== 引擎直连 (agent 工具执行层) ====================
  * 插件进程 = 宿主进程, 加载器按模块名绑到宿主已加载的 xunjieso.dll 同一实例;
@@ -443,23 +453,14 @@ static int AgentLuaRead(void* L) {
     if (!p || !*p) return LuaWriteRet(L, false, L"路径为空");
     std::wstring path = W8(p);
     if (!FilePathOk(path)) return LuaWriteRet(L, false, L"路径必须是合法绝对路径");
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        std::wstring e = GetLastError() == ERROR_FILE_NOT_FOUND ? L"文件不存在" : L"无法打开文件 (被占用或无权限)";
-        return LuaWriteRet(L, false, e.c_str());
-    }
-    LARGE_INTEGER sz;
     std::string data;
-    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart <= 8 * 1024 * 1024;
-    if (ok) {
-        data.resize((size_t)sz.QuadPart);
-        DWORD rd = 0;
-        ok = sz.QuadPart == 0 || (ReadFile(h, &data[0], (DWORD)data.size(), &rd, NULL) && rd == (DWORD)sz.QuadPart);
-        if (ok) data.resize(rd);
+    std::wstring rerr;
+    bool ok = AiReadWholeFile(path, &data, 8 * 1024 * 1024, &rerr);
+    if (!ok) {
+        if (!rerr.empty() && rerr.find(L"超过") != std::wstring::npos)
+            return LuaWriteRet(L, false, L"文件超过 8MB 上限 (ai.read 仅适合文本)");
+        return LuaWriteRet(L, false, (rerr.empty() ? L"无法打开文件 (被占用或无权限)" : rerr).c_str());
     }
-    CloseHandle(h);
-    if (!ok) return LuaWriteRet(L, false, L"文件超过 8MB 上限 (ai.read 仅适合文本)");
     /* UTF-16 文本天然含 NUL 高位字节 — 先按 BOM 转换再判二进制, 顺序不能反 */
     std::string u8t = AiTextToUtf8(data, NULL);
     if (u8t.find('\0') != std::string::npos)
@@ -768,8 +769,7 @@ static void UiDispatchRun(AiUiJob* jb) {
             return;
         }
         case UIW_ASK_WRITE: {   /* 覆盖/新文件写出确认 (原生消息框; 顶层置顶保证可见) */
-            int go = MessageBoxW(NULL, jb->s1.c_str(), L"AI 助手 - 文件写出确认",
-                                 MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND) == IDYES;
+            int go = AiConfirmYesNo(jb->s1, L"AI 助手 - 文件写出确认") ? 1 : 0;
             picojson::object o;
             o[U8(L"确认")] = JB(go != 0);
             jb->out8 = picojson::value(o).serialize();
@@ -1679,14 +1679,9 @@ const char* cfg = scope.empty() ? NULL : scope.c_str();
  * AgentUiCall 编组到 UI 线程 (15s 无响应/停止 = 放弃该项), 成功路径进 st->wrote
  * (卡片常显块 + 随历史落库)。返回给模型的附注 (UTF-8, 空=无)。 */
 static std::wstring LuaWriteFileSync(const std::wstring& path, const std::string& data) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE)
-        return L"创建文件失败 (错误码 " + std::to_wstring(GetLastError()) +
-               L"; 目录不存在或无写入权限?)";
-    DWORD wr = 0;
-    BOOL ok = data.empty() || (WriteFile(h, data.data(), (DWORD)data.size(), &wr, NULL) && wr == (DWORD)data.size());
-    CloseHandle(h);
-    return ok ? L"" : L"写入失败 (磁盘满或被占用)";
+    std::wstring err;
+    if (AiWriteWholeFile(path, data, &err)) return L"";
+    return err.empty() ? L"写入失败 (磁盘满或被占用)" : err;
 }
 /* 经 UI 编组问用户 (返回 true=允许; abort/超时=拒绝并带原因) */
 static bool LuaWriteAsk(AiJob* j, const std::wstring& text, bool* stopped) {
@@ -1725,7 +1720,7 @@ static std::string ExecuteLuaWrites(AiJob* j, AiToolStep* st) {
             if (sel.empty()) { note += L"用户取消了保存: " + it.path + L"\n"; continue; }
             path = sel;
         } else {
-            bool exists = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+            bool exists = AiPathExists(path);
             int pol = InterlockedCompareExchange(&g_luaIoPolicy, 0, 0);
             if (exists || pol == 2) {   /* 覆盖恒确认; 询问档写新文件也确认 */
                 bool stopped = false;
@@ -1770,14 +1765,13 @@ void AgentManualWriteDrain(long long tok, long runSeq) {
             note += L"另存为需要保存对话框, 手动重放不支持, 已跳过: " + it.path + L"\n";
             continue;
         }
-        bool exists = GetFileAttributesW(it.path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        bool exists = AiPathExists(it.path);
         if (exists || pol == 2) {   /* 与 worker 同口径: 覆盖恒确认; 询问档写新文件也确认 */
             std::wstring what = exists ? (L"AI 想要覆盖已存在的文件:\n\n" + it.path +
                                          L"\n\n覆盖后原内容无法恢复。覆盖它吗?\n(选「否」= 跳过这个文件, 其它文件继续)")
                                        : (L"AI 请求写出新文件:\n\n" + it.path +
                                          L"\n\n允许吗?\n(选「否」= 跳过这个文件)");
-            if (MessageBoxW(NULL, what.c_str(), L"AI 助手 - 文件写出确认",
-                            MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND) != IDYES) {
+            if (!AiConfirmYesNo(what, L"AI 助手 - 文件写出确认")) {
                 note += L"用户未确认, 已跳过: " + it.path + L"\n";
                 continue;
             }
@@ -1864,6 +1858,7 @@ struct ExecStream {
     }
     static std::wstring Decode(const std::string& raw) {
         if (raw.empty()) return L"";
+#ifdef _WIN32
         int wl = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), (int)raw.size(), NULL, 0);
         if (wl > 0) {
             std::wstring w((size_t)wl, 0);
@@ -1875,6 +1870,13 @@ struct ExecStream {
         std::wstring w(wl > 0 ? (size_t)wl : 0, 0);
         if (wl > 0) MultiByteToWideChar(oem, 0, raw.data(), (int)raw.size(), &w[0], wl);
         return w;
+#else
+        /* POSIX: 先按严格 UTF-8，失败回落本机 locale 编码 */
+        QString s = QString::fromUtf8(raw.data(), (int)raw.size());
+        if (s.contains(QChar(0xFFFD)))
+            s = QString::fromLocal8Bit(raw.data(), (int)raw.size());
+        return s.toStdWString();
+#endif
     }
     /* 尾窗解码返回; fullRaw = 全量原文 (外溢用), winDrop = 总量-32KB, over = 超 8MB 未存量 */
     std::wstring Take(size_t* winDropOut, size_t* overOut, std::string* fullRaw) {
@@ -1893,6 +1895,7 @@ struct ExecStream {
 
 /* 子进程环境块: 继承父环境但剔除疑似密钥变量, 补 NO_COLOR=1; 按 key 小写排序去重
  * (CreateProcessW 的 Unicode 环境块要求排序), 双 \0 结尾 */
+#ifdef _WIN32
 static std::wstring BuildChildEnv() {
     auto lowStr = [](const std::wstring& s) {
         std::wstring r = s;
@@ -1933,6 +1936,7 @@ static std::wstring BuildChildEnv() {
     out += L'\0';
     return out;
 }
+#endif /* _WIN32 */
 
 /* 高危命令特征扫描 (dsh 没有这层 — 它靠沙箱强隔离; 本插件与主程序同权限运行, 必须自建):
  * 命中即把特征挂上确认卡帮用户快速定位危险点, 只警示不替代用户判断 (小写子串匹配,
@@ -2001,21 +2005,25 @@ static std::wstring AgentToolRunCommand(AiJob* j, const std::wstring& shell,
      * 命令里的相对路径操作都发生在那里, description 已告知模型) */
     std::wstring cwd = workdir;
     if (!cwd.empty()) {
-        DWORD at = GetFileAttributesW(cwd.c_str());
-        if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY))
-            return L"workdir 不存在或不是目录: " + cwd;
+        if (!AiPathIsDir(cwd)) return L"workdir 不存在或不是目录: " + cwd;
     } else {
-        wchar_t tp[MAX_PATH + 1];
-        DWORD n = GetTempPathW(MAX_PATH, tp);
-        if (n > 0 && n <= MAX_PATH) cwd = tp;
+        cwd = QDir::tempPath().toStdWString();
     }
 
+    ExecStream so, se;
+    so.Init();
+    se.Init();
+    ULONGLONG t0 = GetTickCount64();
+    bool timedOut = false, stopped = false;
+    DWORD exitCode = 1;
+
+#ifdef _WIN32
     /* 可执行文件钉死 System32 绝对路径 (AI 生成的命令行环境必须零劫持面:
      * 裸 "cmd.exe"/"powershell.exe" 走 CreateProcess 搜索序 — 应用目录/当前目录/PATH
      * 都可能被同名 exe 抢先)。命令文本本身另经权限档 + ExecRiskText 扫描 + 确认卡。 */
     wchar_t windir[MAX_PATH + 1];
     UINT wn = GetWindowsDirectoryW(windir, MAX_PATH);
-    if (wn == 0 || wn > MAX_PATH - 40) return L"无法定位系统目录";
+    if (wn == 0 || wn > MAX_PATH - 40) { so.Term(); se.Term(); return L"无法定位系统目录"; }
     std::wstring sysExe = std::wstring(windir) + L"\\System32\\";
     std::wstring cmdline;
     if (shell == L"cmd") {
@@ -2033,6 +2041,7 @@ static std::wstring AgentToolRunCommand(AiJob* j, const std::wstring& shell,
         if (outW) CloseHandle(outW);
         if (errR) CloseHandle(errR);
         if (errW) CloseHandle(errW);
+        so.Term(); se.Term();
         return L"管道创建失败";
     }
     /* 子端写句柄开继承, 父端读句柄关继承 (父侧多线程 + 孙进程都不该攥着读端, 否则 EOF 永不来) */
@@ -2071,6 +2080,7 @@ static std::wstring AgentToolRunCommand(AiJob* j, const std::wstring& shell,
         swprintf(msg, 128, L"进程创建失败 (Win32 错误 %lu; 命令不存在/路径有误?)", (unsigned long)err);
         CloseHandle(outR); CloseHandle(errR);
         if (job) CloseHandle(job);
+        so.Term(); se.Term();
         return msg;
     }
     if (!jobOk || AssignProcessToJobObject(job, pi.hProcess) == FALSE) {
@@ -2079,14 +2089,12 @@ static std::wstring AgentToolRunCommand(AiJob* j, const std::wstring& shell,
         CloseHandle(pi.hProcess);
         CloseHandle(outR); CloseHandle(errR);
         if (job) CloseHandle(job);
+        so.Term(); se.Term();
         return L"进程约束 (Job Object) 建立失败, 已终止该进程";
     }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
 
-    ExecStream so, se;
-    so.Init();
-    se.Init();
     struct Rw { HANDLE h; ExecStream* s; };
     auto reader = [](void* pv) -> DWORD {
         Rw* r = (Rw*)pv;
@@ -2107,9 +2115,7 @@ static std::wstring AgentToolRunCommand(AiJob* j, const std::wstring& shell,
 
     /* 等待: 停止/超时 → TerminateJobObject 杀整棵树; 正常退出后给残余孙进程 2 秒排水窗
      * (它们可能还攥着管道写端), 超窗同样杀树让读线程拿到 EOF */
-    ULONGLONG t0 = GetTickCount64();
     ULONGLONG deadline = t0 + (ULONGLONG)timeoutMs;
-    bool timedOut = false, stopped = false;
     for (;;) {
         if (InterlockedCompareExchange(&j->abort, 0, 0)) { stopped = true; break; }
         if (WaitForSingleObject(pi.hProcess, 40) == WAIT_OBJECT_0) break;
@@ -2129,10 +2135,75 @@ static std::wstring AgentToolRunCommand(AiJob* j, const std::wstring& shell,
     if (tOut) { WaitForSingleObject(tOut, 4000); CloseHandle(tOut); }
     if (tErr) { WaitForSingleObject(tErr, 4000); CloseHandle(tErr); }
 
-    DWORD exitCode = 1;
+    exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hProcess);
     CloseHandle(job);
+#else
+    /* POSIX (Linux / macOS): Qt QProcess 执行；cmd 映射系统 sh，powershell 映射 pwsh
+     * (找不到 pwsh 时回落 sh)，环境同样剔除疑似密钥变量。 */
+    QProcess proc;
+    proc.setWorkingDirectory(QString::fromStdWString(cwd));
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    const QStringList keys = env.keys();
+    for (const QString& k : keys) {
+        const QString low = k.toLower();
+        if (low.contains(QLatin1String("key")) || low.contains(QLatin1String("password")) ||
+            low.contains(QLatin1String("secret")) || low.contains(QLatin1String("token")) ||
+            k.contains(QString::fromUtf8("密钥")) || k.contains(QString::fromUtf8("密码")))
+            env.remove(k);
+    }
+    env.insert(QStringLiteral("NO_COLOR"), QStringLiteral("1"));
+    proc.setProcessEnvironment(env);
+    proc.setProcessChannelMode(QProcess::SeparateChannels);
+    QString program;
+    QStringList args;
+    if (shell == L"powershell") {
+        QString pwsh = QStandardPaths::findExecutable(QStringLiteral("pwsh"));
+        if (pwsh.isEmpty()) pwsh = QStandardPaths::findExecutable(QStringLiteral("powershell"));
+        if (!pwsh.isEmpty()) {
+            program = pwsh;
+            args << QStringLiteral("-NoLogo") << QStringLiteral("-NoProfile")
+                 << QStringLiteral("-NonInteractive") << QStringLiteral("-Command")
+                 << QString::fromStdWString(command);
+        }
+    }
+    if (program.isEmpty()) {
+        program = QStringLiteral("/bin/sh");
+        args << QStringLiteral("-c") << QString::fromStdWString(command);
+    }
+    proc.start(program, args);
+    if (!proc.waitForStarted(5000)) {
+        const std::wstring err = L"进程创建失败 (" + proc.errorString().toStdWString() +
+                                 L"; 命令不存在/路径有误?)";
+        so.Term();
+        se.Term();
+        return err;
+    }
+    auto drainProc = [&]() {
+        QByteArray o = proc.readAllStandardOutput();
+        if (!o.isEmpty()) so.Push(o.constData(), (size_t)o.size());
+        QByteArray e = proc.readAllStandardError();
+        if (!e.isEmpty()) se.Push(e.constData(), (size_t)e.size());
+    };
+    const ULONGLONG deadline = t0 + (ULONGLONG)timeoutMs;
+    for (;;) {
+        drainProc();
+        if (InterlockedCompareExchange(&j->abort, 0, 0)) { stopped = true; break; }
+        if (proc.state() == QProcess::NotRunning) break;
+        if (GetTickCount64() >= deadline) { timedOut = true; break; }
+        proc.waitForFinished(40);
+    }
+    if (stopped || timedOut) {
+        proc.kill();
+        proc.waitForFinished(2000);
+    } else {
+        proc.waitForFinished(2000);
+    }
+    drainProc();
+    if (proc.exitStatus() == QProcess::NormalExit) exitCode = (DWORD)proc.exitCode();
+    else exitCode = (DWORD)(proc.exitCode() != 0 ? proc.exitCode() : 1);
+#endif
 
     size_t dropO = 0, dropE = 0, overO = 0, overE = 0;
     std::string rawO8, rawE8;
@@ -2972,13 +3043,11 @@ static std::string InstrSnapshot() {
  * 持锁维护它), 其余为引擎只读查询。 */
 static std::wstring BuildEnvSnapshot(const std::wstring& filterCur) {
     std::wstring s = L"\n## 运行环境快照 (每次请求实时采集, 时间与字段口径以此为准)\n";
-    SYSTEMTIME st;
-    GetLocalTime(&st);
+    const QDateTime nowDt = QDateTime::currentDateTime();
     static const wchar_t* WK[7] = { L"日", L"一", L"二", L"三", L"四", L"五", L"六" };
-    wchar_t tb[80];
-    swprintf(tb, 80, L"- 当前时间: %04u-%02u-%02u %02u:%02u:%02u 星期%s (本地时间)\n",
-             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, WK[st.wDayOfWeek % 7]);
-    s += tb;
+    const int dow = nowDt.date().dayOfWeek() % 7;   /* Qt: 1=周一..7=周日 → 0=周日 */
+    s += L"- 当前时间: " + nowDt.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")).toStdWString() +
+         L" 星期" + WK[dow] + L" (本地时间)\n";
     xjs_engine* eng = xjs_GetDefaultEngine();
     if (!eng) return s;
     const wchar_t* stTxt;
@@ -3051,13 +3120,33 @@ static std::wstring BuildEnvSnapshot(const std::wstring& filterCur) {
        否则只能靠猜。规则在工具描述, 这里只给可用根 — 目录多半是用户上下文里已出现的。 */
     {
         std::wstring roots;
+#ifdef _WIN32
         wchar_t buf[8];
         for (int i = 0; i < 26; i++) {
             swprintf(buf, 8, L"%c:\\", L'A' + i);
             if (GetDriveTypeW(buf) == DRIVE_FIXED) { if (!roots.empty()) roots += L"、"; roots += buf; }
         }
-        if (roots.empty()) roots = L"(未检测到固定磁盘)";
-        s += L"- 可用于「搜索范围」的盘符 (固定盘): " + roots + L"\n";
+#else
+        /* Linux / macOS 没有盘符：列出已挂载且可读的本地卷根目录，跳过伪文件系统 */
+        static const char* const kPseudoFs[] = {
+            "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "squashfs", "overlay",
+            "cgroup", "cgroup2", "debugfs", "tracefs", "securityfs", "pstore", "bpf",
+            "autofs", "mqueue", "hugetlbfs", "fusectl", "configfs", "ramfs", "nsfs", "rpc_pipefs" };
+        const QList<QStorageInfo> vols = QStorageInfo::mountedVolumes();
+        for (const QStorageInfo& vi : vols) {
+            if (!vi.isValid() || !vi.isReady()) continue;
+            const QByteArray fs = vi.fileSystemType();
+            bool pseudo = false;
+            for (const char* p : kPseudoFs) if (fs == p) { pseudo = true; break; }
+            if (pseudo) continue;
+            const std::wstring root = vi.rootPath().toStdWString();
+            if (root.empty()) continue;
+            if (!roots.empty()) roots += L"、";
+            roots += root;
+        }
+#endif
+        if (roots.empty()) roots = L"(未检测到可用磁盘)";
+        s += L"- 可用于「搜索范围」的根路径/盘符 (本地卷): " + roots + L"\n";
     }
     return s;
 }
@@ -3418,7 +3507,7 @@ static void HttpRetryWait(AiJob* j, int attempt, DWORD forceMs = 0) {
 /* 一轮对话: 发请求 → SSE 读流 → 文本增量进 j->out/reason, function_call 攒进 turnCalls。
    返回 false = 网络/HTTP 失败 (errMsg 已设); *failed = 流内协议失败;
    *transient = 传输级瞬态失败 (流中途断掉), 调用方可整轮重试 */
-static bool AgentRunTurn(AiJob* j, HINTERNET hc, const std::vector<AiCall>& accCalls,
+static bool AgentRunTurn(AiJob* j, const std::vector<AiCall>& accCalls,
                          const std::vector<std::string>& accOuts, size_t liveFrom,
                          bool pruneHist, const std::wstring& repNote, bool withTools,
                          std::vector<AiCall>* turnCalls, bool* aborted, bool* truncated,
@@ -3426,143 +3515,36 @@ static bool AgentRunTurn(AiJob* j, HINTERNET hc, const std::vector<AiCall>& accC
     turnCalls->clear();
     *truncated = false;   /* 每轮独立判定: 上一轮残留的 incomplete 标志不得把重试成功的轮误判截断 */
     std::string body = AgentBuildBody(j, accCalls, accOuts, liveFrom, pruneHist, repNote, withTools);
-    /* 临时诊断 (2026-09-25 空答复排查) 已拆除: 调试请求/调试响应/调试解析不再落盘 */
-    wchar_t wpath[1024] = {};
-    MultiByteToWideChar(CP_UTF8, 0, j->pathA.c_str(), -1, wpath, 1024);
+    int recvTo = j->cfgHttpTimeoutSec > 0 ? j->cfgHttpTimeoutSec * 1000 : 120000;
     bool ok = true;
-    std::wstring hdr = L"Content-Type: application/json\r\nAuthorization: Bearer ";
-    hdr += W8(j->keyA.c_str());
-    HINTERNET hr = NULL;
     /* 瞬态失败重试 (dsh retry-policy 口径): 429/5xx/传输失败 = 500ms·2^n (封顶 4s) 退避重发,
      * 最多 3 次; 4xx (鉴权/参数/配额) 是语义性失败, 立即放行不改写。退避期响应"停止"。 */
+    AiHttpStreamResult rs;
+    bool streamStarted = false;
     for (int attempt = 0;; attempt++) {
         if (InterlockedCompareExchange(&j->abort, 0, 0)) { *aborted = true; ok = false; break; }
-        hr = WinHttpOpenRequest(hc, L"POST", wpath, NULL, WINHTTP_NO_REFERER,
-                                WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                j->secure ? WINHTTP_FLAG_SECURE : 0);
-        if (!hr) { *errMsg = "open request failed"; ok = false; break; }
-        EnterCriticalSection(&j->cs);
-        j->hReq = hr;   /* UI"停止"并发关句柄打断阻塞读 */
-        LeaveCriticalSection(&j->cs);
-        BOOL sent = WinHttpAddRequestHeaders(hr, hdr.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD) &&
-                    WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                       (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0) &&
-                    WinHttpReceiveResponse(hr, NULL);
-        if (!sent) {
-            bool stopHit = InterlockedCompareExchange(&j->abort, 0, 0) != 0;
-            /* 句柄恰关一次 (同 ai_net.cpp owned 范式): 「停止」已在 UI 线程并发关过并置空时,
-               j->hReq != hr —— 再关同一句柄是双重关闭 (句柄值复用时最坏错关他人请求) */
-            EnterCriticalSection(&j->cs);
-            const bool owned = (j->hReq == hr);
-            if (owned) j->hReq = NULL;
-            LeaveCriticalSection(&j->cs);
-            if (owned) WinHttpCloseHandle(hr);
-            hr = NULL;
-            if (stopHit) { *aborted = true; ok = false; break; }
-            if (attempt >= 3) { *errMsg = "send/receive failed"; ok = false; break; }
-            wchar_t nb[96];
-            swprintf(nb, 96, L"连接异常, 正在重试 (第 %d/3 次)…", attempt + 1);
-            JobNote(j, nb);
-            HttpRetryWait(j, attempt);
-            JobNote(j, L"");
-            continue;
-        }
-        DWORD status = 0, sz = sizeof(status);
-        WinHttpQueryHeaders(hr, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &sz, NULL);
-        if (status == 429 || (status >= 500 && status <= 599)) {
-            /* Retry-After 只在 ≤4s 时尊重 (更长的照常退避, dsh retry-policy 口径:
-             * 不早于服务端要求, 也不按它无限等); 等待对前端可见 */
-            DWORD raMs = 0;
-            wchar_t ra[32] = {};
-            DWORD ras = sizeof(ra);
-            if (status == 429 &&
-                WinHttpQueryHeaders(hr, WINHTTP_QUERY_RETRY_AFTER, NULL, ra, &ras, NULL) && ra[0]) {
-                int sec = _wtoi(ra);
-                if (sec > 0 && sec <= 4) raMs = (DWORD)sec * 1000;
-            }
-            EnterCriticalSection(&j->cs);
-            const bool owned = (j->hReq == hr);   /* 「停止」并发关过并置空 = 已关, 不再关 */
-            if (owned) j->hReq = NULL;
-            LeaveCriticalSection(&j->cs);
-            if (owned) WinHttpCloseHandle(hr);
-            hr = NULL;
-            if (attempt >= 3) {
-                char mb[64];
-                _snprintf_s(mb, sizeof(mb), _TRUNCATE,
-                            "HTTP %lu (server/rate limit, retried 3 times)", (unsigned long)status);
-                *errMsg = mb;
-                ok = false;
-                break;
-            }
-            wchar_t nb[128];
-            if (raMs > 0) swprintf(nb, 128, L"请求过于频繁, 等待 %u 秒后重试 (第 %d/3 次)…",
-                                   raMs / 1000, attempt + 1);
-            else swprintf(nb, 128, L"服务繁忙 (HTTP %lu), 稍候自动重试 (第 %d/3 次)…",
-                          (unsigned long)status, attempt + 1);
-            JobNote(j, nb);
-            HttpRetryWait(j, attempt, raMs);
-            JobNote(j, L"");
-            continue;
-        }
-        if (status != 200) {
-            char eb[8192] = {};
-            DWORD erd = 0, eofc = 0;
-            while (erd < sizeof(eb) - 1 && WinHttpReadData(hr, eb + erd, sizeof(eb) - 1 - erd, &eofc) && eofc)
-                erd += eofc;
-            eb[erd] = 0;
-            Jv v = JsonParseW(W8(eb));
-            std::wstring msg;
-            const Jv* em = v.Get(L"message");
-            if (em && em->t == 3) msg = em->str;
-            if (msg.empty()) {
-                const Jv* eo = v.Get(L"error");
-                if (eo && eo->t == 5) msg = eo->S(L"message");
-            }
-            std::string detail;
-            if (!msg.empty()) detail = U8(msg);
-            else {
-                std::string ebStr = eb;
-                detail = ebStr.size() > 200 ? ebStr.substr(0, 200) : ebStr;
-            }
-            char mb[512];
-            _snprintf_s(mb, sizeof(mb), _TRUNCATE, "HTTP %lu: %s", (unsigned long)status, detail.c_str());
-            *errMsg = mb;
-            ok = false;
-            break;
-        }
-        break;   /* 2xx: 锁定本次请求, 退出重试环进入读流 */
-    }
-    if (ok) {
-        /* SSE 流式: 文本增量照旧; function_call 按 output_index 分组攒参 */
+        AiHttpRequestSpec spec;
+        spec.url = j->urlA;
+        spec.method = "POST";
+        spec.headers = {
+            {"Content-Type", "application/json"},
+            {"Authorization", "Bearer " + j->keyA},
+        };
+        spec.body = body;
+        spec.connectTimeoutMs = 15000;
+        spec.timeoutMs = recvTo;
+        spec.maxBodyBytes = 8192;
+        spec.allowRedirect = false;
+        spec.trySystemProxy = true;
+
         std::string buf;
         ULONGLONG lastPost = 0;
-        for (;;) {
-            if (InterlockedCompareExchange(&j->abort, 0, 0)) { *aborted = true; break; }
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(hr, &avail)) {
-                /* "停止"会并发关句柄把读打断 — 先查 abort 归类, 真断流才算瞬态
-                 * (dsh TIMEOUT/TRANSPORT 口径: 传输失败可整轮重试; 流卡死由既有
-                 * WinHttpSetTimeouts 收超时 120s 兜底, 这里只做失败归类不做计时) */
-                if (InterlockedCompareExchange(&j->abort, 0, 0)) { *aborted = true; }
-                else { *failed = true; *transient = true; *errMsg = "connection lost during stream"; }
-                break;
-            }
-            if (!avail) break;
-            std::string chunk((size_t)avail, 0);
-            DWORD rd = 0;
-            if (!WinHttpReadData(hr, &chunk[0], avail, &rd)) {
-                if (InterlockedCompareExchange(&j->abort, 0, 0)) { *aborted = true; }
-                else { *failed = true; *transient = true; *errMsg = "connection lost during stream"; }
-                break;
-            }
-            if (InterlockedCompareExchange(&j->abort, 0, 0)) { *aborted = true; break; }
-            chunk.resize(rd);
-            buf += chunk;
-            if (buf.size() > (size_t)64 * 1024 * 1024) {   /* 行缓冲封顶: 单条 SSE 行 64MB = 畸形流
-                                            (服务端长时间不发换行防无界灌内存), 按失败收场 */
+        auto onData = [&](const char* data, size_t n) -> int {
+            buf.append(data, n);
+            if (buf.size() > (size_t)64 * 1024 * 1024) {
                 *failed = true;
                 *errMsg = "sse line buffer overflow";
-                break;
+                return 2;
             }
             size_t nl;
             while ((nl = buf.find('\n')) != std::string::npos) {
@@ -3653,18 +3635,86 @@ static bool AgentRunTurn(AiJob* j, HINTERNET hc, const std::vector<AiCall>& accC
                 }
                 LeaveCriticalSection(&j->cs);
             }
-            ULONGLONG now = GetTickCount64();
+            const ULONGLONG now = GetTickCount64();
             if (now - lastPost > 40 && g_msgwnd) {   /* 节流回泵 (UI 抽增量渲染) */
                 lastPost = now;
                 PostMessageW(g_msgwnd, XJS_AI_STREAM, 0, (LPARAM)j);
             }
+            return *failed ? 2 : 0;
+        };
+        auto cancelled = [&]() -> bool {
+            return InterlockedCompareExchange(&j->abort, 0, 0) != 0;
+        };
+        rs = AiHttpPostStream(spec, cancelled, onData);
+        if (InterlockedCompareExchange(&j->abort, 0, 0)) { *aborted = true; ok = false; break; }
+        if (!rs.gotResponse) {
+            if (attempt >= 3) { *errMsg = "send/receive failed"; ok = false; break; }
+            wchar_t nb[96];
+            swprintf(nb, 96, L"连接异常, 正在重试 (第 %d/3 次)…", attempt + 1);
+            JobNote(j, nb);
+            HttpRetryWait(j, attempt);
+            JobNote(j, L"");
+            continue;
         }
+        const unsigned long status = rs.status;
+        if (status == 429 || (status >= 500 && status <= 599)) {
+            /* Retry-After 只在 ≤4s 时尊重 (更长的照常退避, dsh retry-policy 口径:
+             * 不早于服务端要求, 也不按它无限等); 等待对前端可见 */
+            DWORD raMs = 0;
+            if (status == 429 && !rs.retryAfter.empty()) {
+                int sec = atoi(rs.retryAfter.c_str());
+                if (sec > 0 && sec <= 4) raMs = (DWORD)sec * 1000;
+            }
+            if (attempt >= 3) {
+                char mb[96];
+                snprintf(mb, sizeof(mb),
+                         "HTTP %lu (server/rate limit, retried 3 times)", status);
+                *errMsg = mb;
+                ok = false;
+                break;
+            }
+            wchar_t nb[128];
+            if (raMs > 0) swprintf(nb, 128, L"请求过于频繁, 等待 %u 秒后重试 (第 %d/3 次)…",
+                                   raMs / 1000, attempt + 1);
+            else swprintf(nb, 128, L"服务繁忙 (HTTP %lu), 稍候自动重试 (第 %d/3 次)…",
+                          status, attempt + 1);
+            JobNote(j, nb);
+            HttpRetryWait(j, attempt, raMs);
+            JobNote(j, L"");
+            continue;
+        }
+        if (status != 200) {
+            std::string ebBody = rs.body;
+            Jv v = JsonParseW(W8(ebBody.c_str()));
+            std::wstring msg;
+            const Jv* em = v.Get(L"message");
+            if (em && em->t == 3) msg = em->str;
+            if (msg.empty()) {
+                const Jv* eo = v.Get(L"error");
+                if (eo && eo->t == 5) msg = eo->S(L"message");
+            }
+            std::string detail;
+            if (!msg.empty()) detail = U8(msg);
+            else detail = ebBody.size() > 200 ? ebBody.substr(0, 200) : ebBody;
+            char mb[512];
+            snprintf(mb, sizeof(mb), "HTTP %lu: %s", status, detail.c_str());
+            *errMsg = mb;
+            ok = false;
+            break;
+        }
+        streamStarted = true;
+        if (*failed) break;   /* 流内协议失败 (callback 已置) */
+        if (!rs.finishedOk || rs.callbackStop != 0) {
+            /* 传输级瞬态失败: 流中途断开/超时 (由 WorkerMain 丢半截整轮重试) */
+            if (!*aborted) {
+                *failed = true;
+                *transient = true;
+                *errMsg = "connection lost during stream";
+            }
+        }
+        break;
     }
-    /* 句柄恰关一次: j->hReq 仍是本请求 (==hr) = 归本函数关; 已被改写 (「停止」并发关过并
-     * 置空, 或 send 失败路径已清) = 本句柄已关, 再关同一句柄是 API 契约上的双重关闭 */
-    EnterCriticalSection(&j->cs);
-    if (hr && j->hReq == hr) { WinHttpCloseHandle(hr); j->hReq = NULL; }
-    LeaveCriticalSection(&j->cs);
+    (void)streamStarted;
     return ok;
 }
 
@@ -3692,6 +3742,7 @@ static bool AiToastWanted() {
     return true;
 }
 
+#ifdef _WIN32
 /* 系统通知 (2026-09-26, 根目录 WinToast\ 随包收录): 不再借 PowerShell 子进程 — 拉起
  * powershell.exe 会被安全防护软件当"隐藏执行 PowerShell"敏感行为拦截报警 (用户实测),
  * 一条通知起一个进程也本就太重。
@@ -3837,6 +3888,13 @@ static void AiAskSystemNotify(const std::wstring& what) {
     AiSystemToast(L"等待你的确认: " + body + L" (回到窗口后可在输入框上方处理)");
 }
 
+#else
+/* 非 Windows: 系统级提醒非关键路径, 保留节流提示判定, 发送与身份预建为空操作;
+ * 面板内提示/卡片状态仍正常展示。 */
+void AiToastEnsureIdentity() {}
+static void AiSystemToast(const std::wstring&) {}
+static void AiAskSystemNotify(const std::wstring&) {}
+#endif
 /* ==================== 上下文自动压缩 (dsh compaction 口径, 2026-09-27) ====================
  * 触发 = 作业起点压力估算 (历史+instructions+tools 的 token 粗估 ≥ 80% 上下文窗口;
  * 窗口 = 档案 ctx 优先, 缺省按模型名推断, 与前端用量条同表)。策略 = 一次额外模型调用
@@ -3881,7 +3939,7 @@ static size_t AiTokEstHist(const std::vector<AiMsg>& hist) {
  * output_text.delta (端点口径与主请求一致); 瞬态重试 ≤2 (退避/停止复用 HttpRetryWait)。
  * false = 失败, 调用方放弃本次压缩照常发送。摘要调用的 usage 不计入会话累计
  * (一次性开销, 与主请求分账)。 */
-static bool AgentCompactCall(AiJob* j, HINTERNET hc, const std::string& material8, std::wstring* out) {
+static bool AgentCompactCall(AiJob* j, const std::string& material8, std::wstring* out) {
     *out = L"";
     static const wchar_t* DIRECTIVE =
         L"(系统自动注入, 非用户发言) 请把下面的对话历史压缩成给后续 AI 会话用的背景要点, "
@@ -3916,74 +3974,28 @@ static bool AgentCompactCall(AiJob* j, HINTERNET hc, const std::string& material
     reasoning["effort"] = picojson::value("none");
     body["reasoning"] = picojson::value(reasoning);
     std::string body8 = picojson::value(body).serialize();
-    wchar_t wpath[1024] = {};
-    MultiByteToWideChar(CP_UTF8, 0, j->pathA.c_str(), -1, wpath, 1024);
-    std::wstring hdr = L"Content-Type: application/json\r\nAuthorization: Bearer ";
-    hdr += W8(j->keyA.c_str());
+    const int recvTo = j->cfgHttpTimeoutSec > 0 ? j->cfgHttpTimeoutSec * 1000 : 120000;
     for (int attempt = 0;; attempt++) {
         if (InterlockedCompareExchange(&j->abort, 0, 0)) return false;
-        HINTERNET hr = WinHttpOpenRequest(hc, L"POST", wpath, NULL, WINHTTP_NO_REFERER,
-                                          WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                          j->secure ? WINHTTP_FLAG_SECURE : 0);
-        if (!hr) return false;
-        EnterCriticalSection(&j->cs);
-        j->hReq = hr;
-        LeaveCriticalSection(&j->cs);
-        BOOL sent = WinHttpAddRequestHeaders(hr, hdr.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD) &&
-                    WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                       (LPVOID)body8.data(), (DWORD)body8.size(), (DWORD)body8.size(), 0) &&
-                    WinHttpReceiveResponse(hr, NULL);
-        if (!sent) {
-            bool stopHit = InterlockedCompareExchange(&j->abort, 0, 0) != 0;
-            EnterCriticalSection(&j->cs);
-            const bool owned = (j->hReq == hr);   /* 「停止」并发关过并置空 = 已关, 不再关 */
-            if (owned) j->hReq = NULL;
-            LeaveCriticalSection(&j->cs);
-            if (owned) WinHttpCloseHandle(hr);
-            if (stopHit || attempt >= 2) return false;
-            wchar_t nb[96];
-            swprintf(nb, 96, L"压缩请求连接异常, 正在重试 (第 %d/2 次)…", attempt + 1);
-            JobNote(j, nb);
-            HttpRetryWait(j, attempt);
-            JobNote(j, L"上下文较长, 正在压缩历史摘要…");
-            continue;
-        }
-        DWORD status = 0, sz = sizeof(status);
-        WinHttpQueryHeaders(hr, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &sz, NULL);
-        if (status != 200) {
-            char eb[512] = {};
-            DWORD erd = 0, eofc = 0;
-            while (erd < sizeof(eb) - 1 && WinHttpReadData(hr, eb + erd, sizeof(eb) - 1 - erd, &eofc) && eofc)
-                erd += eofc;
-            bool retry = (status == 429 || (status >= 500 && status <= 599)) && attempt < 2;
-            EnterCriticalSection(&j->cs);
-            const bool owned = (j->hReq == hr);   /* 「停止」并发关过并置空 = 已关, 不再关 */
-            if (owned) j->hReq = NULL;
-            LeaveCriticalSection(&j->cs);
-            if (owned) WinHttpCloseHandle(hr);
-            if (!retry) return false;
-            wchar_t nb[96];
-            swprintf(nb, 96, L"压缩请求繁忙 (HTTP %lu), 稍候重试 (第 %d/2 次)…", status, attempt + 1);
-            JobNote(j, nb);
-            HttpRetryWait(j, attempt);
-            JobNote(j, L"上下文较长, 正在压缩历史摘要…");
-            continue;
-        }
-        /* SSE 只收 output_text.delta; 其余事件忽略, failed/error = 放弃 */
+        AiHttpRequestSpec spec;
+        spec.url = j->urlA;
+        spec.method = "POST";
+        spec.headers = {
+            {"Content-Type", "application/json"},
+            {"Authorization", "Bearer " + j->keyA},
+        };
+        spec.body = body8;
+        spec.connectTimeoutMs = 15000;
+        spec.timeoutMs = recvTo;
+        spec.maxBodyBytes = 512;
+        spec.allowRedirect = false;
+        spec.trySystemProxy = true;
         std::string buf;
         std::wstring acc;
-        bool okStream = true;
-        for (;;) {
-            if (InterlockedCompareExchange(&j->abort, 0, 0)) { okStream = false; break; }
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(hr, &avail)) { okStream = false; break; }
-            if (!avail) break;
-            std::string chunk((size_t)avail, 0);
-            DWORD rd = 0;
-            if (!WinHttpReadData(hr, &chunk[0], avail, &rd)) { okStream = false; break; }
-            chunk.resize(rd);
-            buf += chunk;
-            if (buf.size() > (size_t)64 * 1024 * 1024) { okStream = false; break; }   /* 行缓冲封顶 (同主请求) */
+        bool cbEnd = false;
+        auto onData = [&](const char* data, size_t n) -> int {
+            buf.append(data, n);
+            if (buf.size() > (size_t)64 * 1024 * 1024) return 2;   /* 行缓冲封顶 (同主请求) */
             size_t nl;
             while ((nl = buf.find('\n')) != std::string::npos) {
                 std::string ln = buf.substr(0, nl);
@@ -4000,35 +4012,48 @@ static bool AgentCompactCall(AiJob* j, HINTERNET hc, const std::string& material
                     const Jv* d = ev.Get(L"delta");
                     if (d) acc += (d->t == 3 ? d->str : (d->t == 5 ? d->S(L"text") : L""));
                 } else if (type == L"response.completed" || type == L"response.incomplete") {
-                    EnterCriticalSection(&j->cs);
-                    const bool owned = (j->hReq == hr);   /* 「停止」并发关过并置空 = 已关, 不再关 */
-                    if (owned) j->hReq = NULL;
-                    LeaveCriticalSection(&j->cs);
-                    if (owned) WinHttpCloseHandle(hr);
-                    if (TrimW(acc).empty()) return false;
-                    *out = acc;
-                    return true;
+                    cbEnd = true;
+                    return 1;
                 } else if (type == L"response.failed" || type == L"error") {
-                    EnterCriticalSection(&j->cs);
-                    const bool owned = (j->hReq == hr);
-                    if (owned) j->hReq = NULL;
-                    LeaveCriticalSection(&j->cs);
-                    if (owned) WinHttpCloseHandle(hr);
-                    return false;
+                    return 2;
                 }
             }
+            return 0;
+        };
+        auto cancelled = [&]() -> bool {
+            return InterlockedCompareExchange(&j->abort, 0, 0) != 0;
+        };
+        AiHttpStreamResult rs = AiHttpPostStream(spec, cancelled, onData);
+        if (InterlockedCompareExchange(&j->abort, 0, 0)) return false;
+        if (!rs.gotResponse) {
+            if (attempt >= 2) return false;
+            wchar_t nb[96];
+            swprintf(nb, 96, L"压缩请求连接异常, 正在重试 (第 %d/2 次)…", attempt + 1);
+            JobNote(j, nb);
+            HttpRetryWait(j, attempt);
+            JobNote(j, L"上下文较长, 正在压缩历史摘要…");
+            continue;
         }
-        EnterCriticalSection(&j->cs);
-        const bool owned = (j->hReq == hr);   /* 「停止」并发关过并置空 = 已关, 不再关 */
-        if (owned) j->hReq = NULL;
-        LeaveCriticalSection(&j->cs);
-        if (owned) WinHttpCloseHandle(hr);
+        if (rs.status != 200) {
+            bool retry = (rs.status == 429 || (rs.status >= 500 && rs.status <= 599)) && attempt < 2;
+            if (!retry) return false;
+            wchar_t nb[96];
+            swprintf(nb, 96, L"压缩请求繁忙 (HTTP %lu), 稍候重试 (第 %d/2 次)…", rs.status, attempt + 1);
+            JobNote(j, nb);
+            HttpRetryWait(j, attempt);
+            JobNote(j, L"上下文较长, 正在压缩历史摘要…");
+            continue;
+        }
+        if (cbEnd && rs.callbackStop == 1) {
+            if (TrimW(acc).empty()) return false;
+            *out = acc;
+            return true;
+        }
         return false;   /* 半截流不回填 (与主请求"丢半截重发"不同档: 摘要可弃) */
     }
 }
-
 /* 作业起点压缩 (WorkerMain 首轮前调用一次) */
-static void AgentCompactHistory(AiJob* j, HINTERNET hc, bool* aborted) {
+static void AgentCompactHistory(AiJob* j, bool* aborted) {
     if (j->ckptCovered > j->hist.size()) { j->ckpt.clear(); j->ckptCovered = 0; }
     const std::vector<AiMsg> orig = std::move(j->hist);
     j->hist.clear();
@@ -4105,7 +4130,7 @@ static void AgentCompactHistory(AiJob* j, HINTERNET hc, bool* aborted) {
     }
     JobNote(j, L"上下文较长, 正在压缩历史摘要…");
     std::wstring sum;
-    bool okC = AgentCompactCall(j, hc, material8, &sum);
+    bool okC = AgentCompactCall(j, material8, &sum);
     JobNote(j, L"");
     if (InterlockedCompareExchange(&j->abort, 0, 0)) { *aborted = true; return; }
     if (!okC || TrimW(sum).empty()) return;   /* 放弃: 保持已应用的旧检查点视图照发 */
@@ -4117,21 +4142,9 @@ static void AgentCompactHistory(AiJob* j, HINTERNET hc, bool* aborted) {
  void WorkerMain(AiJob* j) {   /* agent 循环: SSE → 工具执行 → 结果回填 → 下一轮, 直到最终答复 */
     JobLuaDumpCleaner dumpCleaner;   /* data\待运行.lua 作业级守卫: 期间每次 lua 调用覆盖写入, 本函数任何出口删除 */
     j->injImgs.clear();   /* read_image 注入图随作业存活 (历史不落, 新作业不带上一次的图) */
-    wchar_t whost[512] = {};
-    MultiByteToWideChar(CP_UTF8, 0, j->hostA.c_str(), -1, whost, 512);
-    HINTERNET hs = WinHttpOpen(L"snail-quicksearch-ai-assistant", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
-    if (!hs) hs = WinHttpOpen(L"snail-quicksearch-ai-assistant", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
-    HINTERNET hc = NULL;
-    if (hs) {
-        int recvTo = j->cfgHttpTimeoutSec * 1000;   /* 单轮请求超时 (Agent 设置快照, 30..600s);
-                                                       多轮总时长由轮数×超时构成 */
-        WinHttpSetTimeouts(hs, 15000, 30000, 30000, recvTo);
-        hc = WinHttpConnect(hs, whost, j->port, 0);
-    }
     bool aborted = false, truncated = false, failed = false;
     std::string errMsg;
-    if (!hs || !hc) { failed = true; errMsg = hs ? "connect failed" : "network init failed"; }
-    else {
+    {
         std::vector<AiCall> accCalls;       /* 已执行的工具往返 (input 回填; 与 accOuts 一一对应) */
         std::vector<std::string> accOuts;
         size_t liveFrom = 0;                /* 此下标**起 (含)**的 accOuts 进入中段裁剪范围 — 常态推进到
@@ -4150,14 +4163,14 @@ static void AgentCompactHistory(AiJob* j, HINTERNET hc, bool* aborted) {
                                                末轮省略 tools 强制收尾口径不变) */
         /* 上下文自动压缩 (dsh compaction 口径): 作业起点执行一次 — 已有检查点恒应用,
          * 压力过阈才新建/合并摘要; 被停止 = aborted 置位, 首轮循环顶部自然走中止收尾 */
-        AgentCompactHistory(j, hc, &aborted);
+        AgentCompactHistory(j, &aborted);
         for (int turn = 0; turn < maxTurns; turn++) {
             if (InterlockedCompareExchange(&j->abort, 0, 0)) { aborted = true; break; }
             bool lastTurn = turn == maxTurns - 1;
             std::vector<AiCall> turnCalls;
             ULONGLONG turnT0 = GetTickCount64();
             bool transient = false;
-            bool okTurn = AgentRunTurn(j, hc, accCalls, accOuts, liveFrom, histPruned, repNote,
+            bool okTurn = AgentRunTurn(j, accCalls, accOuts, liveFrom, histPruned, repNote,
                                        !lastTurn, &turnCalls, &aborted, &truncated, &failed,
                                        &transient, &errMsg);
             JobNote(j, L"");   /* 请求已返回, 状态条清掉 */
@@ -4546,10 +4559,7 @@ static void AgentCompactHistory(AiJob* j, HINTERNET hc, bool* aborted) {
             LeaveCriticalSection(&j->cs);
         }
     }
-    if (hc) WinHttpCloseHandle(hc);
-    if (hs) WinHttpCloseHandle(hs);
     EnterCriticalSection(&j->cs);
-    if (j->hReq) { WinHttpCloseHandle(j->hReq); j->hReq = NULL; }
     j->truncated = truncated;
     j->err = W8(errMsg.c_str());
     j->state = aborted ? 3 : (failed ? 2 : 1);

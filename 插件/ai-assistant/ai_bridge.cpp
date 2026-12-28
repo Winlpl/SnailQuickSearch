@@ -12,7 +12,13 @@
  */
 #include "ai_assistant.h"
 #include "ai_panel_qt.h"
+#ifdef _WIN32
 #include <shellapi.h>
+#endif
+#include <QDir>
+#include <QFileInfoList>
+#include <QGuiApplication>
+#include <QStringList>
 #include <map>
 #include <thread>
 #include <vector>
@@ -60,12 +66,16 @@ void AiBridgeShutdown() {
 /* 面板宿主前台判定（系统通知闸）：本进程任意窗口在前台即视为「人在场」，
    不弹完成/失败通知；旧 WebView2 版只认 s_panelHosts（Qt 面板不登记 → 恒 false）。 */
 bool AiPanelHostForeground() {
+#ifdef _WIN32
     HWND fg = GetForegroundWindow();
     if (!fg) return false;
     DWORD fgPid = 0;
     GetWindowThreadProcessId(fg, &fgPid);
     if (fgPid == GetCurrentProcessId()) return true;
     return false;
+#else
+    return QGuiApplication::applicationState() == Qt::ApplicationActive;
+#endif
 }
 
 /* ---- Qt 面板同步薄包装 ---- */
@@ -114,25 +124,31 @@ static int LcsLen(const std::wstring& a, const std::wstring& b) {
  * (≥72%) 找最接近的真名 — 命中即取磁盘权威拼写, 显示与点击随之校正; 全不中 = false。
  * 缩写过的名字 (模型用 ... 省略中间) 与真名长度差太远, 相似度不够, 天然落不进来 (保持纯文本)。 */
 static bool FuzzyChildResolve(const std::wstring& cand, std::wstring* out) {
-    size_t pos = cand.find_last_of(L'\\');
-    if (pos == std::wstring::npos || pos == 0 || pos + 1 >= cand.size()) return false;
+#ifdef _WIN32
+    size_t pos = cand.find_last_of(L"\\/");
+#else
+    size_t pos = cand.find_last_of(L'/');
+#endif
+    if (pos == std::wstring::npos || pos + 1 >= cand.size()) return false;
     std::wstring parent = cand.substr(0, pos);
+#ifdef _WIN32
     if (parent.size() == 2 && parent[1] == L':') parent += L"\\";
-    DWORD a = GetFileAttributesW(parent.c_str());
-    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return false;
+#else
+    if (parent.empty()) parent = L"/";
+#endif
+    if (!AiPathIsDir(parent)) return false;
     std::wstring want = NormFoldName(cand.substr(pos + 1));
     if (want.size() < 3 || want.size() > 256) return false;   /* 超长候选跳过模糊校正层:
         LCS 是 O(名长×want长) 全量 DP 且在本函数逐子项调用 — 粘连进来的超长 token 会把
         UI 线程卡在枚举×DP 上 (候选来自模型输出, 长度不可信); 存在性梯子照常兜底 */
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((parent + (parent.back() == L'\\' ? L"*" : L"\\*")).c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    const QFileInfoList list = QDir(QString::fromStdWString(parent)).entryInfoList(
+        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
     std::wstring best;
     int bestScore = 0;
     size_t bestDiff = 0;
-    do {
-        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-        std::wstring have = NormFoldName(fd.cFileName);
+    for (const QFileInfo& fi : list) {
+        const std::wstring name = fi.fileName().toStdWString();
+        std::wstring have = NormFoldName(name);
         if (have.empty()) continue;
         int score = 0;
         if (have == want) {
@@ -145,13 +161,12 @@ static bool FuzzyChildResolve(const std::wstring& cand, std::wstring* out) {
         size_t diff = have.size() > want.size() ? have.size() - want.size() : want.size() - have.size();
         if (score > bestScore || (score > 0 && score == bestScore && diff < bestDiff)) {
             bestScore = score;
-            best = fd.cFileName;
+            best = name;
             bestDiff = diff;
         }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    }
     if (bestScore <= 0) return false;
-    *out = parent + (parent.back() == L'\\' ? L"" : L"\\") + best;
+    *out = AiPathJoin(parent, best);
     return true;
 }
 
@@ -168,10 +183,14 @@ static int ResolveClickablePath(xjs_engine* eng, const std::wstring& raw,
         L")", L"）", L"]", L"】", L"」", L"』", L"》", L"'", L"\"", L"!", L"。"
     };
     auto hit = [&](const std::wstring& p, int* fid)->bool {
+#ifdef _WIN32
         bool drive = p.size() >= 4 && p[1] == L':';           /* "C:\a" 起 */
         bool unc   = p.size() >= 5 && p[0] == L'\\' && p[1] == L'\\';
         if (!drive && !unc) return false;                     /* 拒绝 "C:" 一类退化候选 */
-        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+#else
+        if (p.size() < 2 || p[0] != L'/') return false;       /* 只认绝对路径 */
+#endif
+        if (!AiPathExists(p)) return false;
         *fid = -1;
         if (eng) {
             int f = xjs_db_GetFileIdByPath(eng, U8(p).c_str());
@@ -301,14 +320,20 @@ static int ResolveClickablePath(xjs_engine* eng, const std::wstring& raw,
 static std::map<std::wstring, std::wstring> g_icoCache;
 static SRWLOCK g_icoCs = SRWLOCK_INIT;
 static bool IcoDataUrlOf(int fid, const std::wstring& path, int* fresh, std::wstring* out) {
+#ifdef _WIN32
     if (fid < 0 || path.size() < 3) return false;
-    bool isDir = false;
-    DWORD a = GetFileAttributesW(path.c_str());
-    if (a != INVALID_FILE_ATTRIBUTES) isDir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    if (fid < 0 || path.size() < 2) return false;
+#endif
+    bool isDir = AiPathIsDir(path);
     std::wstring key = isDir ? L"<dir>" : L"<noext>";
     if (!isDir) {
         size_t dot = path.find_last_of(L'.');
-        size_t seg = path.find_last_of(L'\\');
+#ifdef _WIN32
+        size_t seg = path.find_last_of(L"\\/");
+#else
+        size_t seg = path.find_last_of(L'/');
+#endif
         if (dot != std::wstring::npos && (seg == std::wstring::npos || dot > seg + 1)) {
             std::wstring e = path.substr(dot + 1);
             if (e.size() <= 8) {
@@ -831,7 +856,7 @@ void WebCommand(AiSess* s, const Jv& msg) {
         const Jv* u = msg.Get(L"href");
         if (u && u->t == 3 &&
             (u->str.rfind(L"http://", 0) == 0 || u->str.rfind(L"https://", 0) == 0))
-            ShellExecuteW(NULL, L"open", u->str.c_str(), NULL, NULL, SW_SHOWNORMAL);
+            AiOpenUrl(u->str);
         return;
     }
     /* ---- 可点击交互 (用户点回答里的搜索卡片/文件路径) ----
@@ -888,11 +913,8 @@ void WebCommand(AiSess* s, const Jv& msg) {
                 return;
             }
             /* 未索引/窗口失效: 插件自开 (SDK 契约: 非索引路径自理) */
-            HINSTANCE r = isReveal
-                ? ShellExecuteW(NULL, L"open", L"explorer.exe",
-                                (L"/select,\"" + path + L"\"").c_str(), NULL, SW_SHOWNORMAL)
-                : ShellExecuteW(NULL, L"open", path.c_str(), NULL, NULL, SW_SHOWNORMAL);
-            if ((INT_PTR)r <= 32)
+            bool opened = isReveal ? AiRevealInFolder(path) : AiOpenPath(path);
+            if (!opened)
                 WebToast(s, "打开失败: 路径不存在或无法访问", XJS_PLUGIN_TOAST_WARN);
         }
         return;

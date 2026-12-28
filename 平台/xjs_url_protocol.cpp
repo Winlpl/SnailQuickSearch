@@ -40,6 +40,7 @@
 #include "xjs_hotkey_service.h"
 #include "xjs_i18n.h"
 #include "xjs_menu.h"
+#include "xjs_market_window.h"
 #include "xjs_plugin_host.h"
 #include "xjs_search_window.h"
 #include "xjs_shell.h"
@@ -372,6 +373,9 @@ struct UrlReq {
     bool hasSettings = false;
     QString settingsCat;
 
+    bool hasMarket = false;   /* snailsearch://market?id=<插件标识>：打开插件商城 */
+    QString marketId;
+
     QString runPath, revealPath, propsPath;
 
     int mPf = -1, mPi = -1, mPe = -1, mWs = -1, mWq = -1, mFw = -1, mCs = -1;
@@ -543,9 +547,11 @@ bool Parse(const QString& url, UrlReq* req, QString* err) {
     if (action == QLatin1String("open")) action = QStringLiteral("new");
     else if (action == QLatin1String("find")) action = QStringLiteral("search");
     else if (action == QLatin1String("dismiss")) action = QStringLiteral("close");
+    else if (action == QLatin1String("plugin") || action == QLatin1String("plugins"))
+        action = QStringLiteral("market");
     else if (action != QLatin1String("new") && action != QLatin1String("focus") &&
              action != QLatin1String("search") && action != QLatin1String("close") &&
-             action != QLatin1String("run"))
+             action != QLatin1String("run") && action != QLatin1String("market"))
         action = QStringLiteral("new");
     req->action = action;
 
@@ -699,6 +705,29 @@ bool Parse(const QString& url, UrlReq* req, QString* err) {
     req->settingsCat = Clean(get("settings", &hasSettings), 24);
     if (!hasSettings) req->settingsCat = Clean(get("set", &hasSettings), 24);
     req->hasSettings = hasSettings && !req->settingsCat.isEmpty();
+
+    if (req->action == QLatin1String("market")) {
+        req->hasMarket = true;
+        QString rawId = Clean(get("id"), 64);
+        if (rawId.isEmpty()) rawId = Clean(get("plugin"), 64);
+        rawId = rawId.trimmed();
+        bool idOk = !rawId.isEmpty() && rawId.size() <= 64 && !rawId.startsWith(QLatin1Char('.')) &&
+                    !rawId.contains(QLatin1String(".."));
+        for (int i = 0; idOk && i < rawId.size(); ++i) {
+            const QChar c = rawId.at(i);
+            const bool ok = (c >= QLatin1Char('a') && c <= QLatin1Char('z')) ||
+                            (c >= QLatin1Char('A') && c <= QLatin1Char('Z')) ||
+                            (c >= QLatin1Char('0') && c <= QLatin1Char('9')) ||
+                            c == QLatin1Char('.') || c == QLatin1Char('_') ||
+                            c == QLatin1Char('-');
+            if (!ok) idOk = false;
+        }
+        if (!rawId.isEmpty() && !idOk) {
+            req->notes << QStringLiteral("插件标识非法，已打开插件商城全部插件");
+        } else if (idOk) {
+            req->marketId = rawId;
+        }
+    }
 
     req->runPath = xjs::url::AbsoluteFilePath(get("run"));
     req->revealPath = xjs::url::AbsoluteFilePath(get("reveal"));
@@ -1480,6 +1509,16 @@ void UrlProtocol::ApplyExternal(const QString& url, XjsHostWindow* origin,
         return;
     }
 
+    /* market：打开插件商城（可带 id= 直达远程或已安装插件详情），不要求先建搜索窗。 */
+    if (req.action == QLatin1String("market")) {
+        QString marketErr;
+        if (!XjsMarketWindow::Open(fallback, fallback->Cfg().topmost, req.marketId, &marketErr)) {
+            fallback->ActivateFromExternal();
+            if (!marketErr.isEmpty()) fallback->ShowToast(marketErr, true);
+        }
+        return;
+    }
+
     /* close/dismiss：无 win= 关最近一个 URL 临时窗；没有则关主窗。绝不按档案重建目标。 */
     if (req.action == QLatin1String("close") || req.action == QLatin1String("dismiss")) {
         XjsHostWindow* target = nullptr;
@@ -1626,6 +1665,15 @@ bool UrlProtocol::ApplyFromTextTo(XjsHostWindow* target, const QString& url, QSt
     if (req.addMode || req.delMode) {
         if (err) *err = QStringLiteral("插件 url.run 不允许 addmode/delmode 参数");
         return false;
+    }
+    if (req.action == QLatin1String("market")) {
+        QString marketErr;
+        if (!XjsMarketWindow::Open(target, target->Cfg().topmost, req.marketId, &marketErr)) {
+            if (err) *err = marketErr.isEmpty() ? QStringLiteral("打开插件商城失败") : marketErr;
+            return false;
+        }
+        if (err && !req.notes.isEmpty()) *err = req.notes.join(QStringLiteral("；"));
+        return true;
     }
     if (!req.runPath.isEmpty() || req.action == QLatin1String("run")) {
         if (err) *err = QStringLiteral("插件调用不支持 run (要打开文件请走 open_item 或自己 ShellExecute)");

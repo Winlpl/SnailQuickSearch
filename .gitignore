@@ -44,3 +44,8 @@ Thumbs.db
 .screenshots/
 *.tmp
 *.bak
+# 官方插件签名私钥（只能存仓库外，禁止提交）
+*.private.hex
+plugin-signing-key*
+签名密钥/
+/签名密钥/

@@ -6,23 +6,22 @@
  */
 #include "ai_assistant.h"
 #include "ai_panel_qt.h"
+#include "ai_http.h"
 
 const XjsPluginHost* g_host = NULL;
 XjsPluginCtx*        g_ctx  = NULL;
 unsigned             g_uiThread = 0;
 
-#pragma comment(lib, "winhttp.lib")
-
 /* ==================== 插件导出面 ==================== */
 
-static const XjsPluginInfo* XJS_PLUGIN_CALL XjsPlugin_GetInfo(void) {
+extern "C" XJS_PLUGIN_EXPORT const XjsPluginInfo* XJS_PLUGIN_CALL XjsPlugin_GetInfo(void) {
     /* 版本与 manifest "版本" 同步维护: 宿主当前只消费 abiVersion/id, 但任何未来按
        GetInfo 版本显示/比对的改动拿到陈旧假版本都是维护陷阱 */
-    static const XjsPluginInfo info = { XJS_PLUGIN_ABI_VERSION, sizeof(XjsPluginInfo), "ai-assistant", "2.16.1" };
+    static const XjsPluginInfo info = { XJS_PLUGIN_ABI_VERSION, sizeof(XjsPluginInfo), "ai-assistant", "2.17.0" };
     return &info;
 }
 
-static int XJS_PLUGIN_CALL XjsPlugin_Init(XjsPluginCtx* ctx, const XjsPluginHost* host) {
+extern "C" XJS_PLUGIN_EXPORT int XJS_PLUGIN_CALL XjsPlugin_Init(XjsPluginCtx* ctx, const XjsPluginHost* host) {
     g_ctx = ctx;
     g_host = host;
     g_uiThread = GetCurrentThreadId();
@@ -43,12 +42,7 @@ static void AbortAndJoinAll(ULONGLONG graceMs) {
     for (auto& s : g_sess)
         if (s.inUse && s.job) { all.push_back(s.job); s.job = NULL; }
     ULONGLONG deadline = GetTickCount64() + graceMs;
-    for (AiJob* j : all) {
-        InterlockedExchange(&j->abort, 1);
-        EnterCriticalSection(&j->cs);
-        if (j->hReq) { WinHttpCloseHandle(j->hReq); j->hReq = NULL; }
-        LeaveCriticalSection(&j->cs);
-    }
+    for (AiJob* j : all) InterlockedExchange(&j->abort, 1);
     for (AiJob* j : all) {
         bool detached = false;
         if (j->th) {
@@ -69,7 +63,7 @@ static void AbortAndJoinAll(ULONGLONG graceMs) {
     }
 }
 
-static void XJS_PLUGIN_CALL XjsPlugin_Shutdown(XjsPluginCtx* ctx) {
+extern "C" XJS_PLUGIN_EXPORT void XJS_PLUGIN_CALL XjsPlugin_Shutdown(XjsPluginCtx* ctx) {
     (void)ctx;
     static bool s_fini = false;
     if (s_fini) return;
@@ -79,14 +73,11 @@ static void XJS_PLUGIN_CALL XjsPlugin_Shutdown(XjsPluginCtx* ctx) {
     AgentToolShutdown();     /* 在途工具线程已 join, 结果对象安全销毁 */
     for (auto& s : g_sess)
         if (s.inUse) SessClose(&s);   /* 保存会话 + 销毁 Qt 面板 */
-    AiBridgeShutdown();      /* 收尾在途接口测试线程 (DestroyWindow(g_msgwnd) 前) */
-    if (g_msgwnd) { DestroyWindow(g_msgwnd); g_msgwnd = NULL; }
-    /* 消息窗类必须注销: DLL 卸载后类仍登记旧 WndProc, 下次加载新建消息窗
-       会回调已卸载模块 (c000041d)。类当初用宿主 HINSTANCE 注册, 这里同源注销。 */
-    UnregisterClassW(L"XjsAiAssistantMsg", GetModuleHandleW(NULL));
+    AiBridgeShutdown();      /* 收尾在途接口测试线程 (销毁消息窗口前) */
+    AiMsgWndDestroy();
 }
 
-static void XJS_PLUGIN_CALL XjsPlugin_OnCommand(XjsPluginCtx* ctx, const char* cmdIdUtf8,
+extern "C" XJS_PLUGIN_EXPORT void XJS_PLUGIN_CALL XjsPlugin_OnCommand(XjsPluginCtx* ctx, const char* cmdIdUtf8,
                                                 XjsWindowToken window, const int* fileIds, int count, int kind) {
     (void)ctx; (void)fileIds; (void)count; (void)kind;
     if (!g_host || !cmdIdUtf8) return;
@@ -103,7 +94,7 @@ static void XJS_PLUGIN_CALL XjsPlugin_OnCommand(XjsPluginCtx* ctx, const char* c
 #endif
 }
 
-static void XJS_PLUGIN_CALL XjsPlugin_OnPanelEvent(XjsPluginCtx* ctx, XjsWindowToken window,
+extern "C" XJS_PLUGIN_EXPORT void XJS_PLUGIN_CALL XjsPlugin_OnPanelEvent(XjsPluginCtx* ctx, XjsWindowToken window,
                                                    const XjsPanelEvent* ev) {
     (void)ctx;
     if (!ev || ev->structSize < sizeof(XjsPanelEvent)) return;
@@ -137,7 +128,7 @@ static void XJS_PLUGIN_CALL XjsPlugin_OnPanelEvent(XjsPluginCtx* ctx, XjsWindowT
 }
 
 /* 事件订阅: 皮肤变化 → 会话重取皮肤并重推调色 (前端 CSS 变量即时跟随) */
-static void XJS_PLUGIN_CALL XjsPlugin_OnEvent(XjsPluginCtx* ctx, int eventType,
+extern "C" XJS_PLUGIN_EXPORT void XJS_PLUGIN_CALL XjsPlugin_OnEvent(XjsPluginCtx* ctx, int eventType,
                                               XjsWindowToken window, void* result) {
     (void)ctx; (void)result;
     if (eventType != XJS_PLUGIN_EVT_SKIN) return;
@@ -154,7 +145,7 @@ static void XJS_PLUGIN_CALL XjsPlugin_OnEvent(XjsPluginCtx* ctx, int eventType,
 }
 
 /* 固定导出: OnHostGone (引擎尚未销毁的最后通知; 只收线程, 窗口/环境留给随后的 Shutdown) */
-extern "C" __declspec(dllexport) void XJS_PLUGIN_CALL XjsPlugin_OnHostGone(XjsPluginCtx* ctx) {
+extern "C" XJS_PLUGIN_EXPORT void XJS_PLUGIN_CALL XjsPlugin_OnHostGone(XjsPluginCtx* ctx) {
     (void)ctx;
     AbortAndJoinAll(2000);
     RenameJoin(2000);
@@ -244,27 +235,23 @@ struct RenameDone {
 
 struct RenameJob {
     std::thread* th = NULL;
-    HINTERNET hReq = NULL;
     volatile LONG abort = 0;
     volatile LONG done = 0;
     int task = 0;
     ULONGLONG t0 = 0;
-    std::string hostA, pathA, keyA, body8;
-    INTERNET_PORT port = 443;
-    bool secure = true;
+    std::string url, keyA, body8;
 };
 
 static RenameJob* g_rj = NULL;                 /* 同一时刻只跑一条解析 (§5.3 并发槽) */
 static int g_rjTask = 0;
 static volatile LONG g_rjBusy = 0;
-static SRWLOCK g_rjLock = SRWLOCK_INIT;
 
 /* UTF-8 + JSON 转义 */
 static std::string RenameEsc(const std::wstring& s) {
     std::string u = U8(s), o;
     for (char c : u) {
         if (c == '"' || c == '\\') { o += '\\'; o += c; }
-        else if ((unsigned char)c < 0x20) { char b[8]; sprintf_s(b, "\\u%04x", (unsigned int)(unsigned char)c); o += b; }
+        else if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", (unsigned int)(unsigned char)c); o += b; }
         else o += c;
     }
     return o;
@@ -289,141 +276,132 @@ static std::wstring RenameStripFence(std::wstring t) {
 }
 
 /* worker: 一次式 Responses 调用 + SSE, 45s 墙钟预算 (重试只花剩余额度) */
+/* worker: 一次式 Responses 调用 + SSE, 45s 墙钟预算 (重试只花剩余额度；Qt Network 实现) */
 static void RenameWorker(RenameJob* rj) {
     std::wstring text, err, detail;
     long long uin = 0, uout = 0;
-    wchar_t whost[512] = {};
-    MultiByteToWideChar(CP_UTF8, 0, rj->hostA.c_str(), -1, whost, 512);
-    wchar_t wpath[1024] = {};
-    MultiByteToWideChar(CP_UTF8, 0, rj->pathA.c_str(), -1, wpath, 1024);
-    HINTERNET hs = WinHttpOpen(L"snail-quicksearch-ai-assistant", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
-    if (!hs) hs = WinHttpOpen(L"snail-quicksearch-ai-assistant", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
-    HINTERNET hc = NULL;
-    if (hs) hc = WinHttpConnect(hs, whost, rj->port, 0);
-    if (!hc) {
-        err = L"模型错误"; detail = L"网络初始化失败";
-    } else {
-        for (int attempt = 0; attempt <= 2 && err.empty(); attempt++) {
-            ULONGLONG now = GetTickCount64();
-            ULONGLONG spent = now - rj->t0;
-            if (spent + 5000 >= 45000) { err = L"超时"; detail = L"等待模型超时（45 秒）"; break; }
-            DWORD remain = (DWORD)(45000 - spent);
-            WinHttpSetTimeouts(hs, 8000, 8000, 8000, (int)std::min<DWORD>(remain, 45000));
-            HINTERNET hr = WinHttpOpenRequest(hc, L"POST", wpath, NULL, WINHTTP_NO_REFERER,
-                                              WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                              rj->secure ? WINHTTP_FLAG_SECURE : 0);
-            if (!hr) { err = L"模型错误"; detail = L"请求创建失败"; break; }
-            AcquireSRWLockExclusive(&g_rjLock);
-            rj->hReq = hr;
-            ReleaseSRWLockExclusive(&g_rjLock);
-            std::wstring hdr = L"Content-Type: application/json\r\nAuthorization: Bearer " + W8(rj->keyA.c_str());
-            BOOL sent = WinHttpAddRequestHeaders(hr, hdr.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD) &&
-                        WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                           (LPVOID)rj->body8.data(), (DWORD)rj->body8.size(),
-                                           (DWORD)rj->body8.size(), 0) &&
-                        WinHttpReceiveResponse(hr, NULL);
-            if (InterlockedCompareExchange(&rj->abort, 0, 0)) {
-                AcquireSRWLockExclusive(&g_rjLock);
-                if (rj->hReq == hr) rj->hReq = NULL;
-                ReleaseSRWLockExclusive(&g_rjLock);
-                WinHttpCloseHandle(hr);
-                break;
+    for (int attempt = 0; attempt <= 2 && err.empty(); attempt++) {
+        if (InterlockedCompareExchange(&rj->abort, 0, 0)) break;
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG spent = now - rj->t0;
+        if (spent + 5000 >= 45000) { err = L"超时"; detail = L"等待模型超时（45 秒）"; break; }
+        const DWORD remain = (DWORD)(45000 - spent);
+
+        AiHttpRequestSpec spec;
+        spec.url = rj->url;
+        spec.method = "POST";
+        spec.headers = {
+            {"Content-Type", "application/json"},
+            {"Authorization", "Bearer " + rj->keyA},
+        };
+        spec.body = rj->body8;
+        spec.connectTimeoutMs = 8000;
+        spec.timeoutMs = (int)std::min<DWORD>(remain, 45000);
+        spec.maxBodyBytes = 512;
+        spec.allowRedirect = true;
+        spec.trySystemProxy = true;
+
+        std::string buf;
+        bool cbErr = false;
+        std::wstring cbErrDetail;
+        int cbResult = 0;
+        AiHttpDataFn onData = [&](const char* data, size_t n) -> int {
+            if (cbResult) return cbResult;
+            buf.append(data, n);
+            if (buf.size() > (size_t)16 * 1024 * 1024) {
+                cbErr = true;
+                cbErrDetail = L"模型返回内容过长";
+                cbResult = 2;
+                return 2;
             }
-            if (!sent) {
-                AcquireSRWLockExclusive(&g_rjLock);
-                if (rj->hReq == hr) rj->hReq = NULL;
-                ReleaseSRWLockExclusive(&g_rjLock);
-                WinHttpCloseHandle(hr);
-                if (attempt >= 2) { err = L"模型错误"; detail = L"连接失败"; break; }
+            size_t nl;
+            while ((nl = buf.find('\n')) != std::string::npos) {
+                std::string ln = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                if (ln.rfind("data:", 0) != 0) continue;
+                std::string payload = ln.substr(5);
+                while (!payload.empty() && payload[0] == ' ') payload.erase(0, 1);
+                if (payload == "[DONE]") continue;
+                Jv ev = JsonParseW(W8(payload.c_str()));
+                if (ev.t != 5) continue;
+                std::wstring type = ev.S(L"type");
+                if (type == L"response.output_text.delta") {
+                    const Jv* d = ev.Get(L"delta");
+                    if (d) text += (d->t == 3 ? d->str : (d->t == 5 ? d->S(L"text") : L""));
+                } else if (type == L"response.completed" || type == L"response.incomplete") {
+                    const Jv* rsp = ev.Get(L"response");
+                    if (rsp && rsp->t == 5) {
+                        const Jv* u = rsp->Get(L"usage");
+                        if (u && u->t == 5) {
+                            const Jv* i = u->Get(L"input_tokens");
+                            const Jv* o = u->Get(L"output_tokens");
+                            if (i && i->t == 2) uin = (long long)i->num;
+                            if (o && o->t == 2) uout = (long long)o->num;
+                        }
+                    }
+                    cbResult = 1;
+                    return 1;
+                } else if (type == L"response.failed" || type == L"error") {
+                    cbErr = true;
+                    cbErrDetail = L"模型返回了错误事件";
+                    cbResult = 2;
+                    return 2;
+                }
+            }
+            return 0;
+        };
+        bool timedOut = false;
+        auto cancelled = [&]() -> bool {
+            if (InterlockedCompareExchange(&rj->abort, 0, 0)) return true;
+            if (GetTickCount64() - rj->t0 > 45000) { timedOut = true; return true; }
+            return false;
+        };
+        AiHttpStreamResult rs = AiHttpPostStream(spec, cancelled, onData);
+        if (InterlockedCompareExchange(&rj->abort, 0, 0)) break;
+        if (timedOut) { err = L"超时"; detail = L"等待模型超时（45 秒）"; break; }
+        if (rs.cancelled) break;
+        if (!rs.gotResponse) {
+            if (attempt >= 2) { err = L"模型错误"; detail = L"连接失败"; break; }
+            Sleep(attempt ? 1200 : 600);
+            continue;
+        }
+        if (rs.status != 200) {
+            if ((rs.status == 429 || (rs.status >= 500 && rs.status <= 599)) && attempt < 2) {
                 Sleep(attempt ? 1200 : 600);
                 continue;
             }
-            DWORD status = 0, sz = sizeof(status);
-            WinHttpQueryHeaders(hr, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &sz, NULL);
-            if (status != 200) {
-                char eb[512] = {};
-                DWORD erd = 0, eofc = 0;
-                while (erd < sizeof(eb) - 1 && WinHttpReadData(hr, eb + erd, sizeof(eb) - 1 - erd, &eofc) && eofc)
-                    erd += eofc;
-                AcquireSRWLockExclusive(&g_rjLock);
-                if (rj->hReq == hr) rj->hReq = NULL;
-                ReleaseSRWLockExclusive(&g_rjLock);
-                WinHttpCloseHandle(hr);
-                if ((status == 429 || (status >= 500 && status <= 599)) && attempt < 2) {
-                    Sleep(attempt ? 1200 : 600);
-                    continue;
-                }
-                err = L"模型错误";
-                std::string body8s(eb, erd);
-                detail = body8s.empty() ? (L"上游 HTTP " + std::to_wstring(status))
-                                        : (L"上游 HTTP " + std::to_wstring(status) + L"：" + W8(body8s.c_str()));
-                break;
-            }
-            /* SSE: 只收 output_text.delta; completed/incomplete 收尾并取 usage */
-            std::string buf;
-            bool okStream = true;
-            for (;;) {
-                if (InterlockedCompareExchange(&rj->abort, 0, 0)) { okStream = false; break; }
-                if (GetTickCount64() - rj->t0 > 45000) { err = L"超时"; detail = L"等待模型超时（45 秒）"; okStream = false; break; }
-                DWORD avail = 0;
-                if (!WinHttpQueryDataAvailable(hr, &avail)) { okStream = false; break; }
-                if (!avail) break;
-                std::string chunk((size_t)avail, 0);
-                DWORD rd = 0;
-                if (!WinHttpReadData(hr, &chunk[0], avail, &rd)) { okStream = false; break; }
-                chunk.resize(rd);
-                buf += chunk;
-                if (buf.size() > (size_t)16 * 1024 * 1024) { okStream = false; break; }
-                size_t nl;
-                while ((nl = buf.find('\n')) != std::string::npos) {
-                    std::string ln = buf.substr(0, nl);
-                    buf.erase(0, nl + 1);
-                    if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-                    if (ln.rfind("data:", 0) != 0) continue;
-                    std::string payload = ln.substr(5);
-                    while (!payload.empty() && payload[0] == ' ') payload.erase(0, 1);
-                    if (payload == "[DONE]") continue;
-                    Jv ev = JsonParseW(W8(payload.c_str()));
-                    if (ev.t != 5) continue;
-                    std::wstring type = ev.S(L"type");
-                    if (type == L"response.output_text.delta") {
-                        const Jv* d = ev.Get(L"delta");
-                        if (d) text += (d->t == 3 ? d->str : (d->t == 5 ? d->S(L"text") : L""));
-                    } else if (type == L"response.completed" || type == L"response.incomplete") {
-                        const Jv* rsp = ev.Get(L"response");
-                        if (rsp && rsp->t == 5) {
-                            const Jv* u = rsp->Get(L"usage");
-                            if (u && u->t == 5) {
-                                const Jv* i = u->Get(L"input_tokens");
-                                const Jv* o = u->Get(L"output_tokens");
-                                if (i && i->t == 2) uin = (long long)i->num;
-                                if (o && o->t == 2) uout = (long long)o->num;
-                            }
-                        }
-                        okStream = false;
-                        goto streamEnd;
-                    } else if (type == L"response.failed" || type == L"error") {
-                        err = L"模型错误"; detail = L"模型返回了错误事件";
-                        okStream = false;
-                        goto streamEnd;
-                    }
-                }
-            }
-        streamEnd:
-            AcquireSRWLockExclusive(&g_rjLock);
-            if (rj->hReq == hr) rj->hReq = NULL;
-            ReleaseSRWLockExclusive(&g_rjLock);
-            WinHttpCloseHandle(hr);
-            if (!err.empty()) break;
-            if (okStream && text.empty()) {
-                if (attempt >= 2) { err = L"模型错误"; detail = L"模型返回空内容"; break; }
-                Sleep(attempt ? 1200 : 600);
-                continue;   /* 重试只花剩余额度 (deadline 检查在循环顶) */
-            }
+            err = L"模型错误";
+            const std::string body8s = rs.body.substr(0, 512);
+            detail = body8s.empty() ? (L"上游 HTTP " + std::to_wstring(rs.status))
+                                    : (L"上游 HTTP " + std::to_wstring(rs.status) + L"：" + W8(body8s.c_str()));
             break;
         }
+        if (cbErr) { err = L"模型错误"; detail = cbErrDetail; break; }
+        if (rs.callbackStop == 1) break;   /* response.completed/incomplete */
+        if (!rs.finishedOk) {
+            if (text.empty() && attempt < 2 && rs.error != "receive timeout" &&
+                rs.error != "connect timeout") {
+                Sleep(attempt ? 1200 : 600);
+                continue;
+            }
+            if (text.empty()) {
+                if (rs.error == "receive timeout" || rs.error == "connect timeout") {
+                    err = L"超时"; detail = L"等待模型超时（45 秒）";
+                } else {
+                    err = L"模型错误"; detail = L"连接失败";
+                }
+                break;
+            }
+            break;   /* 已有半截文本: 与既有行为一致, 按半截文本收尾 */
+        }
+        if (text.empty()) {
+            if (attempt >= 2) { err = L"模型错误"; detail = L"模型返回空内容"; break; }
+            Sleep(attempt ? 1200 : 600);
+            continue;   /* 重试只花剩余额度 (deadline 检查在循环顶) */
+        }
+        break;
     }
-    if (hs) WinHttpCloseHandle(hs);
     if (!err.empty()) text.clear();
     else {
         text = RenameStripFence(text);
@@ -442,9 +420,7 @@ static void RenameWorker(RenameJob* rj) {
     InterlockedExchange(&rj->done, 1);
     InterlockedExchange(&g_rjBusy, 0);
     if (!g_msgwnd || !PostMessageW(g_msgwnd, XJS_AI_RENAMEDONE, 0, (LPARAM)d)) delete d;
-}
-
-/* UI 线程 (g_msgwnd XJS_AI_RENAMEDONE): 反向 msg.send 把结果推回 batch-rename */
+}/* UI 线程 (g_msgwnd XJS_AI_RENAMEDONE): 反向 msg.send 把结果推回 batch-rename */
 void RenameDoneDrain(void* p) {
     RenameDone* d = (RenameDone*)p;
     if (!d) return;
@@ -467,9 +443,6 @@ void RenameJoin(ULONGLONG graceMs) {
     if (!rj) return;
     g_rj = NULL;
     InterlockedExchange(&rj->abort, 1);
-    AcquireSRWLockExclusive(&g_rjLock);
-    if (rj->hReq) { WinHttpCloseHandle(rj->hReq); rj->hReq = NULL; }
-    ReleaseSRWLockExclusive(&g_rjLock);
     ULONGLONG dl = GetTickCount64() + graceMs;
     bool detached = false;
     if (rj->th) {
@@ -485,7 +458,7 @@ void RenameJoin(ULONGLONG graceMs) {
 }
 
 /* 收信口 (§5.2): 只接受 batch-rename; 立刻返回任务号, HTTP 在 worker */
-extern "C" __declspec(dllexport) int XJS_PLUGIN_CALL XjsPlugin_OnPluginMessage(
+extern "C" XJS_PLUGIN_EXPORT int XJS_PLUGIN_CALL XjsPlugin_OnPluginMessage(
     XjsPluginCtx* ctx, const char* fromIdUtf8, const char* jsonUtf8, char* buf, int cap) {
     (void)ctx;
     if (!fromIdUtf8 || strcmp(fromIdUtf8, "batch-rename") != 0)
@@ -577,27 +550,13 @@ extern "C" __declspec(dllexport) int XJS_PLUGIN_CALL XjsPlugin_OnPluginMessage(
     rj->t0 = GetTickCount64();
     rj->keyA = U8(p->apiKey);
     rj->body8 = picojson::value(body).serialize();
-    std::wstring base = TrimW(p->baseUrl);
-    while (!base.empty() && base.back() == L'/') base.pop_back();
-    bool secure = true;
-    if (base.rfind(L"https://", 0) == 0) { secure = true; base = base.substr(8); }
-    else if (base.rfind(L"http://", 0) == 0) { secure = false; base = base.substr(7); }
-    size_t slash = base.find(L'/');
-    std::wstring hostpart = slash == std::wstring::npos ? base : base.substr(0, slash);
-    std::wstring path = slash == std::wstring::npos ? L"" : base.substr(slash);
-    rj->secure = secure;
-    rj->port = secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
-    {
-        std::wstring host = hostpart;
-        size_t colon = host.rfind(L':');
-        if (colon != std::wstring::npos) {
-            int pt = _wtoi(host.substr(colon + 1).c_str());
-            if (pt > 0) rj->port = (INTERNET_PORT)pt;
-            host = host.substr(0, colon);
-        }
-        rj->hostA = U8(host);
+    const std::string url8 = AiBuildResponsesUrl(p->baseUrl);
+    if (url8.empty()) {
+        InterlockedExchange(&g_rjBusy, 0);
+        std::string j = "{\"契约\":1,\"任务\":0,\"错误\":\"参数\",\"说明\":\"接口地址格式无效\"}";
+        return RenameReply(buf, cap, j);
     }
-    rj->pathA = U8(path + L"/responses");
+    rj->url = url8;
     g_rj = rj;
     rj->th = new std::thread(RenameWorker, rj);
     std::string j = "{\"契约\":1,\"任务\":" + std::to_string(rj->task) + "}";

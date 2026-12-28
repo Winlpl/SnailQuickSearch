@@ -1,5 +1,7 @@
 #include "xjs_market_service.h"
 
+#include "xjs_plugin_signature.h"
+
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -13,6 +15,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSharedPointer>
 #include <QStringList>
@@ -71,6 +74,39 @@ QString ParseSha256(const QString& raw) {
     return s.toUpper();
 }
 
+QString SafeMediaUrl(const QString& base, const QString& raw) {
+    const QString s = raw.trimmed();
+    if (s.isEmpty()) return QString();
+    if (s.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive) ||
+        s.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive))
+        return s;
+    if (s.startsWith(QLatin1Char('/')) && !s.startsWith(QStringLiteral("//")))
+        return base + s;
+    return QString();
+}
+
+// 详情里的 Markdown 配图地址与「截图」同一口径：/uploads/... 按当前商城基地址补全，
+// 这样默认线上地址与 XJS_MARKET_BASE 本地联调都能直接加载。
+QString ResolveDetailMedia(const QString& base, const QString& detail) {
+    if (!detail.contains(QStringLiteral("!["))) return detail;
+    static const QRegularExpression re(
+        QStringLiteral("!\\[([^\\]\\r\\n]*)\\]\\(([^\\)\\s]+)\\)"));
+    QString out;
+    int last = 0;
+    auto it = re.globalMatch(detail);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        out += detail.mid(last, m.capturedStart() - last);
+        const QString raw = m.captured(2);
+        const QString resolved = SafeMediaUrl(base, raw);
+        out += QStringLiteral("![") + m.captured(1) + QStringLiteral("](") +
+               (resolved.isEmpty() ? raw : resolved) + QLatin1Char(')');
+        last = m.capturedEnd();
+    }
+    out += detail.mid(last);
+    return out;
+}
+
 struct DownloadState {
     QFile* file = nullptr;
     QCryptographicHash* hash = nullptr;
@@ -124,7 +160,7 @@ void PluginMarketService::RefreshCatalog() {
                   QStringLiteral("SnailQuickSearch/") + ver);
     auto* reply = nam->get(req);
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, base]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, nam, base, platform]() {
         const QNetworkReply::NetworkError ne = reply->error();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray body = reply->readAll();
@@ -173,10 +209,27 @@ void PluginMarketService::RefreshCatalog() {
             p.version = it.value(QStringLiteral("版本")).toString().trimmed();
             p.author = it.value(QStringLiteral("作者")).toString().trimmed();
             p.desc = it.value(QStringLiteral("简介")).toString().trimmed();
+            p.detail = ResolveDetailMedia(base, it.value(QStringLiteral("详情")).toString().trimmed());
+            const QJsonValue shotsValue = it.value(QStringLiteral("截图"));
+            if (shotsValue.isArray()) {
+                for (const QJsonValue& sv : shotsValue.toArray()) {
+                    const QString url = SafeMediaUrl(base, sv.toString());
+                    if (!url.isEmpty() && !p.shots.contains(url)) p.shots.append(url);
+                }
+            } else if (shotsValue.isString()) {
+                const QString url = SafeMediaUrl(base, shotsValue.toString());
+                if (!url.isEmpty()) p.shots.append(url);
+            }
+            p.videoUrl = SafeMediaUrl(base, it.value(QStringLiteral("视频")).toString());
+            p.videoCover = SafeMediaUrl(base, it.value(QStringLiteral("视频封面")).toString());
             p.minHost = it.value(QStringLiteral("最低版本")).toString().trimmed();
             p.platform = it.value(QStringLiteral("平台")).toString().trimmed();
+            if (p.platform.isEmpty()) p.platform = platform;
             p.sizeText = it.value(QStringLiteral("包大小")).toString().trimmed();
             p.sha256 = ParseSha256(it.value(QStringLiteral("校验")).toString());
+            p.official = !p.sha256.isEmpty() &&
+                         VerifyOfficialPackage(p.id, p.version, p.platform, p.sha256,
+                                               it.value(QStringLiteral("签名")).toString());
             const QString relPath = it.value(QStringLiteral("下载路径")).toString().trimmed();
             p.downloadUrl = it.value(QStringLiteral("下载地址")).toString().trimmed();
             const bool localOverride = !qEnvironmentVariable("XJS_MARKET_BASE").trimmed().isEmpty();

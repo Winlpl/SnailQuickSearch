@@ -841,9 +841,9 @@ protected:
         if (m_fullscreen) {
             p.setClipRect(card);
         } else {
-            /* 圆角卡：先铺整块圆角浅色细边（外缘抗锯齿只与面板底色混合），再把黑底与画面
-               裁进内缩 1px 的圆角路径。此前直接把黑底裁成圆角再描边，裁剪抗锯齿会在
-               四角外侧留一圈深灰弧，看起来像多画了四个角。 */
+            /* 圆角卡：先铺整块圆角浅色细边（外缘抗锯齿只与面板底色混合），再把内容
+               裁进内缩 1px 的圆角路径。注意圆角裁剪带覆盖率：浅色音频卡片若先铺一层
+               黑底再画桌面渐变，两层都按覆盖率混一次，四角会叠出深灰锯齿弧。 */
             QPainterPath outer;
             outer.addRoundedRect(card, rad, rad);
             p.fillPath(outer, MixColor(m_skin.line, m_skin.panel, 0.25));
@@ -853,7 +853,11 @@ protected:
             clip.addRoundedRect(inner, innerRad, innerRad);
             p.setClipPath(clip);
         }
-        p.fillRect(card, QColor(7, 9, 13));
+        /* 音频卡片不要先铺这层黑底：圆角是带覆盖率的裁剪路径，黑底和后面的浅色桌面
+           各按覆盖率混一次，会在四角叠出一圈比描边还深的灰弧，看起来像锯齿。
+           只有深底状态（视频/加载/失败）才铺黑底，音频由 DrawTurntable 自己铺渐变。 */
+        const bool audioArt = !m_state.hasVideo && !m_state.failed && !m_state.loading;
+        if (!audioArt) p.fillRect(card, QColor(7, 9, 13));
 
         if (m_state.failed) {
             DrawError(p, card);

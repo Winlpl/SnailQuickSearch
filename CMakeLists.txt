@@ -81,6 +81,9 @@ endif()
 # 后续再拆 应用/界面/平台 时才有可校验的依赖方向。
 # ---------------------------------------------------------------------------
 add_library(xjs_core STATIC ${CORE_SRCS})
+# 官方插件验签：内置公有领域 TweetNaCl（Ed25519），不引入 OpenSSL 运行库依赖。
+target_sources(xjs_core PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tweetnacl/tweetnacl.c")
 target_include_directories(xjs_core PUBLIC
     核心
  "${XJS_ENGINE_DIR}"
@@ -579,55 +582,66 @@ endif()
 # AI 助手（第一方插件）：原生 Qt 面板，无浏览器运行时依赖。
 # 源码位于 插件/ai-assistant/，由 CMake 直接编译；
 # 第三方 md4c / WinToast 头位于 third_party/。
-# 由本目标用宿主同一套 Qt 6.8.3 与同一 CRT 编译，避免跨模块 QWidget/CRT 边界。
-# 仅 Windows：AI 后端仍用 WinHTTP / Win32 文件与消息窗，跨平台后端未迁移。
+# 由本目标用宿主同一套 Qt 与同一 CRT 编译，避免跨模块 QWidget/CRT 边界。
+# 三端统一（Windows / Linux / macOS）：HTTP 走 Qt Network，文件/外壳/消息投递走 ai_platform；
+# Windows 额外启用 WinToast 系统通知。
 # ---------------------------------------------------------------------------
+set(AI_PLUGIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/插件/ai-assistant")
+set(XJS_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+set(AI_PLUGIN_SRCS
+    "${AI_PLUGIN_DIR}/ai_core.cpp"
+    "${AI_PLUGIN_DIR}/ai_agent.cpp"
+    "${AI_PLUGIN_DIR}/ai_session.cpp"
+    "${AI_PLUGIN_DIR}/ai_bridge.cpp"
+    "${AI_PLUGIN_DIR}/ai_plugin.cpp"
+    "${AI_PLUGIN_DIR}/ai_file.cpp"
+    "${AI_PLUGIN_DIR}/ai_net.cpp"
+    "${AI_PLUGIN_DIR}/ai_panel_qt.cpp"
+    "${AI_PLUGIN_DIR}/ai_mermaid.cpp"
+    "${AI_PLUGIN_DIR}/ai_http.cpp"
+    "${AI_PLUGIN_DIR}/ai_platform.cpp"
+    "${XJS_THIRD_PARTY_DIR}/md4c/md4c.c")
 if(WIN32)
-    set(AI_PLUGIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/插件/ai-assistant")
-    set(XJS_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-    add_library(ai-assistant SHARED
-        "${AI_PLUGIN_DIR}/ai_core.cpp"
-        "${AI_PLUGIN_DIR}/ai_agent.cpp"
-        "${AI_PLUGIN_DIR}/ai_session.cpp"
-        "${AI_PLUGIN_DIR}/ai_bridge.cpp"
-        "${AI_PLUGIN_DIR}/ai_plugin.cpp"
-        "${AI_PLUGIN_DIR}/ai_file.cpp"
-        "${AI_PLUGIN_DIR}/ai_net.cpp"
-        "${AI_PLUGIN_DIR}/ai_panel_qt.cpp"
-        "${AI_PLUGIN_DIR}/ai_mermaid.cpp"
-        "${XJS_THIRD_PARTY_DIR}/md4c/md4c.c"
-        "${XJS_THIRD_PARTY_DIR}/WinToast/wintoastlib.cpp")
-    target_include_directories(ai-assistant PRIVATE
-        "${AI_PLUGIN_DIR}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/核心"
-        "${XJS_ENGINE_DIR}"
-        "${XJS_PLUGIN_COMMON}"
-        "${XJS_THIRD_PARTY_DIR}/md4c"
-        "${XJS_THIRD_PARTY_DIR}/WinToast")
-    target_compile_definitions(ai-assistant PRIVATE AI_QT_PANEL=1)
-    target_link_libraries(ai-assistant PRIVATE
-        Qt6::Widgets Qt6::Gui Qt6::Core
-        "${XJS_ENGINE_LIB}"
-        winhttp ws2_32 user32 gdi32 shell32 advapi32 ole32 oleaut32 uuid
-        gdiplus windowscodecs propsys runtimeobject)
-    set_target_properties(ai-assistant PROPERTIES
-        OUTPUT_NAME "ai-assistant"
-        PREFIX ""
-        SUFFIX ".dll"
-        RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant"
-        LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant"
-        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugins/ai-assistant")
-    add_custom_command(TARGET ai-assistant POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory
-            "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${AI_PLUGIN_DIR}/manifest.json"
-            "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant/manifest.json"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${AI_PLUGIN_DIR}/icon.png"
-            "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant/icon.png"
-        COMMENT "部署 AI 助手 Qt 面板插件与清单到插件目录")
+    list(APPEND AI_PLUGIN_SRCS "${XJS_THIRD_PARTY_DIR}/WinToast/wintoastlib.cpp")
 endif()
+add_library(ai-assistant SHARED ${AI_PLUGIN_SRCS})
+target_include_directories(ai-assistant PRIVATE
+    "${AI_PLUGIN_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/核心"
+    "${XJS_ENGINE_DIR}"
+    "${XJS_PLUGIN_COMMON}"
+    "${XJS_THIRD_PARTY_DIR}/md4c")
+if(WIN32)
+    target_include_directories(ai-assistant PRIVATE "${XJS_THIRD_PARTY_DIR}/WinToast")
+endif()
+target_compile_definitions(ai-assistant PRIVATE AI_QT_PANEL=1)
+target_link_libraries(ai-assistant PRIVATE
+    Qt6::Widgets Qt6::Gui Qt6::Core Qt6::Network
+    "${XJS_ENGINE_LIB}")
+if(WIN32)
+    target_link_libraries(ai-assistant PRIVATE
+        user32 gdi32 shell32 advapi32 ole32 oleaut32 uuid
+        windowscodecs propsys runtimeobject)
+endif()
+set_target_properties(ai-assistant PROPERTIES
+    OUTPUT_NAME "ai-assistant"
+    PREFIX ""
+    RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant"
+    LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugins/ai-assistant")
+add_custom_command(TARGET ai-assistant POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:ai-assistant>"
+        "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant/$<TARGET_FILE_NAME:ai-assistant>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${AI_PLUGIN_DIR}/manifest.json"
+        "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant/manifest.json"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${AI_PLUGIN_DIR}/icon.png"
+        "$<TARGET_FILE_DIR:snailqt>/plugins/ai-assistant/icon.png"
+    COMMENT "部署 AI 助手 Qt 面板插件与清单到插件目录")
 
 # ---------------------------------------------------------------------------
 # everything兼容服务插件：Win32 原生 DLL，源码随仓库放在 插件/everything-bridge/，由 CMake 直接编译。
@@ -686,9 +700,10 @@ add_custom_command(TARGET sql-generator POST_BUILD
 # 否则 plugins/ 下的 .so/.dll 会被清掉而宿主仍能启动，表现为“扫描到清单但加载 0 个”。
 add_dependencies(snailqt
     mcp-service mcp-stdio
-    quick-filters saved-searches volumes common-places type-stats space-map sql-generator batch-rename media-preview)
+    quick-filters saved-searches volumes common-places type-stats space-map sql-generator batch-rename media-preview
+    ai-assistant)
 if(WIN32)
-    add_dependencies(snailqt ai-assistant everything-bridge disk-activity)
+    add_dependencies(snailqt everything-bridge disk-activity)
 endif()
 
 # 这两个插件使用 QtCore/QtGui 的跨平台能力（QStorageInfo / QStandardPaths / QDesktopServices），

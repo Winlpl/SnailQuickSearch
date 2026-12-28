@@ -4,6 +4,10 @@
  */
 #include "ai_assistant.h"
 #include "ai_panel_qt.h"
+#ifndef _WIN32
+#include <QCoreApplication>
+#include <QObject>
+#endif
 
 HWND g_msgwnd = NULL;    /* 消息窗口: 工作线程 PostMessage 回 UI 线程泵 (渲染不进工作线程) */
 
@@ -52,11 +56,9 @@ void SessTrimMsgs(std::vector<AiMsg>& msgs) {
 
 void AbortSend(AiSess* s) {
     if (!s->job) return;
-    AiJob* j = s->job;
-    InterlockedExchange(&j->abort, 1);
-    EnterCriticalSection(&j->cs);
-    if (j->hReq) { WinHttpCloseHandle(j->hReq); j->hReq = NULL; }   /* 并发关句柄 = 打断阻塞读 */
-    LeaveCriticalSection(&j->cs);
+    /* Qt Network 请求由工作线程的事件循环每 50ms 轮询 abort 后调用 reply->abort()，
+     * UI 线程只置标志，不再跨线程操作句柄 */
+    InterlockedExchange(&s->job->abort, 1);
 }
 
 /* 发送中换会话 (new/load/del 当前/clearHist) 的作业摘除: 移交孤儿表 (泵清扫 join+delete,
@@ -172,6 +174,11 @@ void SendCurrent(AiSess* s, const std::wstring& textIn, const std::vector<AiAtta
         WebToast(s, "尚未配置接口密钥 — 请点右上角 接口设置 填写", XJS_PLUGIN_TOAST_WARN);
         return;
     }
+    const std::string url8 = AiBuildResponsesUrl(g_cfg.baseUrl);
+    if (url8.empty()) {
+        WebToast(s, "接口地址未配置或格式无效 — 请点右上角 接口设置 填写", XJS_PLUGIN_TOAST_WARN);
+        return;
+    }
     AiMsg um;
     um.role = 0;
     um.text = text;
@@ -182,28 +189,7 @@ void SendCurrent(AiSess* s, const std::wstring& textIn, const std::vector<AiAtta
     /* 请求要素快照 (线程只读这些; 请求体每轮在 worker 构建 — input 随工具往返增长) */
     AiJob* j = new AiJob();
     j->keyA = U8(g_cfg.apiKey);
-    /* baseUrl → host/port/path (https 默认) */
-    std::wstring base = TrimW(g_cfg.baseUrl);
-    while (!base.empty() && base.back() == L'/') base.pop_back();
-    bool secure = true;
-    if (base.rfind(L"https://", 0) == 0) { secure = true; base = base.substr(8); }
-    else if (base.rfind(L"http://", 0) == 0) { secure = false; base = base.substr(7); }
-    size_t slash = base.find(L'/');
-    std::wstring hostpart = slash == std::wstring::npos ? base : base.substr(0, slash);
-    std::wstring path = slash == std::wstring::npos ? L"" : base.substr(slash);
-    j->secure = secure;
-    j->port = secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
-    {
-        std::wstring host = hostpart;
-        size_t colon = host.rfind(L':');
-        if (colon != std::wstring::npos) {
-            int p = _wtoi(host.substr(colon + 1).c_str());
-            if (p > 0) j->port = (INTERNET_PORT)p;
-            host = host.substr(0, colon);
-        }
-        j->hostA = U8(host);
-    }
-    j->pathA = U8(path + L"/responses");
+    j->urlA = url8;
     j->tok = s->tok;   /* open_file 走宿主 OpenFile 的目标窗口 */
     InterlockedExchange(&j->policy, g_cfg.filePolicy);   /* 权限快照 (确认卡"允许"由 UI 更新) */
     InterlockedExchange(&j->execPolicy, g_cfg.execPolicy);
@@ -488,25 +474,40 @@ static void PumpStreams() {
     }
 }
 
-/* ==================== 消息窗口 (流式泵) ==================== */
+/* ==================== 消息窗口 / UI 投递 (流式泵) ==================== */
 
-static LRESULT CALLBACK AiMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+static void AiUiMessageDispatch(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case XJS_AI_STREAM:
             PumpStreams();
-            return 0;
+            break;
         case XJS_AI_UIJOB:
             AgentUiDispatch((AiUiJob*)lParam);   /* 工具编组: agent 工作线程投递的宿主扩展 API 调用 */
-            return 0;
+            break;
         case XJS_AI_MANUALWRITE:
             AgentManualWriteDrain((long long)(intptr_t)lParam, (long)wParam);
-            return 0;   /* 手动重放 lua_exec 的写盘收口 (完成事件回调转投; UI 线程执行确认框/Toast) */
+            break;   /* 手动重放 lua_exec 的写盘收口 (完成事件回调转投; UI 线程执行确认框/Toast) */
         case XJS_AI_TESTDONE:
             WebConnTestDone((void*)lParam);
-            return 0;   /* 接口测试完成: UI 线程推 testResult (所有权随消息移交, 内部 delete) */
+            break;   /* 接口测试完成: UI 线程推 testResult (所有权随消息移交, 内部 delete) */
         case XJS_AI_RENAMEDONE:
             RenameDoneDrain((void*)lParam);
-            return 0;   /* 一句话解析完成: UI 线程反向 msg.send 回 batch-rename */
+            break;   /* 一句话解析完成: UI 线程反向 msg.send 回 batch-rename */
+        default:
+            break;
+    }
+}
+
+#ifdef _WIN32
+static LRESULT CALLBACK AiMsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case XJS_AI_STREAM:
+        case XJS_AI_UIJOB:
+        case XJS_AI_MANUALWRITE:
+        case XJS_AI_TESTDONE:
+        case XJS_AI_RENAMEDONE:
+            AiUiMessageDispatch(msg, wParam, lParam);
+            return 0;
         default:
             return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
@@ -523,3 +524,34 @@ bool AiMsgWndCreate() {
                                wc.hInstance, NULL);
     return g_msgwnd != NULL;
 }
+
+void AiMsgWndDestroy() {
+    if (g_msgwnd) { DestroyWindow(g_msgwnd); g_msgwnd = NULL; }
+    UnregisterClassW(L"XjsAiAssistantMsg", GetModuleHandleW(NULL));
+}
+#else
+/* 非 Windows：用 QObject 上下文 + queued invoke 把工作线程投递到 UI 线程事件循环，
+ * 不再依赖 Win32 消息窗口；对象销毁时 Qt 自动丢弃尚未执行的投递。 */
+static QObject* s_uiDispatcher = nullptr;
+
+BOOL AiUiPostMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (!s_uiDispatcher) return FALSE;
+    QMetaObject::invokeMethod(s_uiDispatcher, [msg, wParam, lParam]() {
+        AiUiMessageDispatch(msg, wParam, lParam);
+    }, Qt::QueuedConnection);
+    return TRUE;
+}
+
+bool AiMsgWndCreate() {
+    if (!QCoreApplication::instance()) return false;
+    if (!s_uiDispatcher) s_uiDispatcher = new QObject();
+    g_msgwnd = (HWND)s_uiDispatcher;
+    return g_msgwnd != NULL;
+}
+
+void AiMsgWndDestroy() {
+    delete s_uiDispatcher;
+    s_uiDispatcher = nullptr;
+    g_msgwnd = NULL;
+}
+#endif

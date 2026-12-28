@@ -38,7 +38,7 @@ One shared codebase for Windows / Linux / macOS · search-as-you-type · full-di
 | **Speaks plain language** | Type `@` and describe what you want in Chinese: `@一句话:` parses it on the spot into editable condition chips for time, type, size, path, content, attributes, grouping, statistics, and sorting. |
 | **Searches deep** | Find by name, path, pinyin initials/full pinyin, extension, date, size, attributes, and **file contents** — with highlighted hit snippets, line numbers, and synchronized preview. |
 | **Turns results into answers** | Grouped trees with pie charts, statistics columns, duplicate detection, folder sizes, interactive space maps, and programmable Lua charts turn search results into disk analysis reports. |
-| **Extensible by design** | 15 bundled plugins — AI assistant, MCP server, Everything-compatible service, batch rename, disk activity, Lua Charts, and more — plus user-written Lua scripts for fully custom interactive pages. |
+| **Extensible by design** | Bundles four plugins — Batch Rename, Lua Charts, File Type Stats, and the AI assistant (Windows, Linux, and macOS) — while more plugins (MCP server, Everything-compatible service, Disk Activity, Space Map, and more) install online from the plugin marketplace; you can also write your own Lua mini-apps. |
 | **Stable, private, cross-platform** | Indexing, searching, and parsing all run locally with no internet dependency; one C++20 + Qt 6 codebase for Windows, Linux, and macOS with a fully custom-drawn UI, multi-window support, and six UI languages. |
 | **Free, no strings attached** | Every feature is free to use, with no ads, no in-app purchases, and no license to buy; source is available under MIT + NO CLAUDE (MITNC-1.0). |
 
@@ -96,20 +96,21 @@ Treat the search box like a chat box: type `@` and describe what you need in pla
   - Each window keeps one resident Lua state machine so globals persist across searches; `on_search(files, view, draw)` runs automatically after every search.
   - `on_event(ev, view, draw)` handles mouse enter/leave/click/right-click/wheel/double-click and custom input boxes, while `search.run(condition)` triggers a new search.
   - 13 built-in scripts: 地图空间, 时间线, 大小分布, 目录透视, 统计面板, 家庭媒体库, 极光驾驶舱, 琥珀编目, 琉璃画廊, 文件卡片, 文件表格, 搜索语法速查, API参考.
-- **Disk Activity** — see which processes, folders, and files are reading/writing the disk in real time, trace "who read/wrote what", and get alerts for suspicious behavior.
+- **Disk Activity (install from the plugin marketplace)** — see which processes, folders, and files are reading/writing the disk in real time, trace "who read/wrote what", and get alerts for suspicious behavior.
 
-## 🧩 Plugin system: 15 bundled plugins, and room for your own
+## 🧩 Plugin system: 4 bundled plugins, more in the marketplace
 
-Bundled plugins cover search, analysis, productivity, and system integration:
+Release packages bundle the following plugins out of the box:
 
 | Category | Bundled plugins |
 |---|---|
-| **Search & productivity** | **MCP server** (exposes the local index as a local data source for AI and scripts over the Model Context Protocol), **Everything-compatible service**, saved searches, quick filters, SQL generator, batch rename |
-| **Analysis & visualization** | **Lua Charts** (programmable self-drawn charts and miniapps), **Space Map**, type statistics, **Disk Activity** (process/folder/file I/O tracing) |
-| **Interface & info** | **AI assistant** (optional built-in plugin for natural-language file finding, reading, and organizing), **Media Preview**, common places, sidebar groups, volume info |
+| **Search & productivity** | **Batch Rename** (rule-chain batch renaming with preview and undo) |
+| **Analysis & visualization** | **Lua Charts** (programmable self-drawn charts and miniapps), **File Type Stats** (result counts by category, click to filter) |
+| **Interface & info** | **AI assistant** (bundled on Windows, Linux, and macOS for natural-language file finding, reading, and organizing) |
 
-- Plugins use the public host plugin SDK to declare configuration, menus, sidebars, status bar items, preview panels, and multi-window capabilities, with hot reload plus online install/update in the plugin marketplace.
-- Nothing breaks without plugins: AI assistant, Disk Activity, and the rest are all optional.
+- Everything else — **MCP server**, **Everything-compatible service**, **Disk Activity**, **Space Map**, **Media Preview**, Quick Filters, Saved Searches, Common Places, Sidebar Groups, SQL Generator, Volumes, and more — is available from the **plugin marketplace** for online install and update. Windows-only plugins (Disk Activity, Everything-compatible service) are offered for Windows only.
+- Plugins use the public host plugin SDK to declare configuration, menus, sidebars, status bar items, preview panels, and multi-window capabilities, with hot reload.
+- Nothing breaks without extra plugins: the app is fully usable out of the box.
 
 ## 🎨 Experience & integration
 

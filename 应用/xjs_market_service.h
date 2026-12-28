@@ -14,6 +14,7 @@
  */
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 #include <functional>
@@ -26,11 +27,16 @@ struct MarketPlugin {
     QString version;
     QString author;
     QString desc;
+    QString detail;      // 可选「详情」长说明（空 = 详情页沿用简介）
+    QStringList shots;   // 可选「截图」图片地址（已解析为 http(s) 绝对地址）
+    QString videoUrl;    // 可选「视频」演示地址（已解析为 http(s) 绝对地址）
+    QString videoCover;  // 可选「视频封面」图片地址
     QString minHost;
     QString platform;
     QString sizeText;
     QString sha256;      // 64 位十六进制大写（去掉 "SHA256 " 前缀）；空 = 记录没带有效校验，拒绝安装
     QString downloadUrl; // 必须是 http(s) 绝对地址
+    bool official = false; // 官网平台记录里的「签名」通过内置公钥校验（仅表示包来源）
 };
 
 class PluginMarketService : public QObject {

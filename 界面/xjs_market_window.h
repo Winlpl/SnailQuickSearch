@@ -8,18 +8,25 @@
  */
 #include <QColor>
 #include <QFont>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QPixmap>
 #include <QPointF>
 #include <QRectF>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <QWidget>
+
+#include "xjs_lightbox.h"
 
 class QEvent;
 class QKeyEvent;
 class QLineEdit;
 class QMouseEvent;
+class QNetworkAccessManager;
 class QPaintEvent;
 class QPainter;
 class QPlainTextEdit;
@@ -59,13 +66,15 @@ protected:
 
 private:
     enum Category {
-        CatAll = 0,
-        CatAvailable,
-        CatEnabled,
-        CatDisabled,
-        CatLibrary,
-        CatApp,
-        CatError,
+        CatAvailable = 0,   /* 可安装与更新：商城未安装插件 + 本机可更新插件 */
+        CatInstalled,       /* 已安装：本机全部插件（启停/配置入口） */
+        CatAll,             /* 全部插件：本机 + 商城 */
+        CatPreview,         /* 预览与图表 */
+        CatSidebar,         /* 侧边栏 */
+        CatFiles,           /* 文件与磁盘 */
+        CatSearch,          /* 搜索与连接 */
+        CatAI,              /* AI 与自动化 */
+        CatError,           /* 需要处理 */
         CatCount
     };
 
@@ -81,9 +90,14 @@ private:
         PressNotice,
         PressSummaryLink,
         PressDetailToggle,
+        PressDetailInstall,
+        PressPreview,
+        PressIntroImage,
+        PressOverviewToggle,
         PressUninstall,
         PressCrumb,
-        PressCfg
+        PressCfg,
+        PressRetry
     };
 
     struct Item {
@@ -92,12 +106,20 @@ private:
         QString version;
         QString author;
         QString desc;
+        QString detail;
+        QStringList shots;
+        QString videoUrl;
+        QString videoCover;
+        QString sizeText;
+        QString platform;
+        QString minHost;
         QString type;
         QString error;
         QString caps;
         bool enabled = false;
         bool loaded = false;
         bool remote = false;      /* 插件商城远程条目（未安装）：展示「安装」按钮，下载解压后才进本机列表 */
+        bool official = false;    /* 官方签名校验通过：显示「官方」徽标，否则显示「第三方」 */
         bool updateAvailable = false; /* 本机条目：插件商城有更新版本，展示「更新」按钮 */
         QString updateVersion;    /* 商城最新版本（仅 updateAvailable 时有效） */
         bool installing = false;  /* 条目正在下载/安装（远程条目）或热更新（本机条目） */
@@ -113,6 +135,18 @@ private:
         QPointF chevron;
         int item = -1;
         bool featured = false;
+    };
+
+    /* 详情长说明的排版块：轻量 Markdown（段落 / 标题 / 列表 / 图片）。
+       图片是块级元素，独占一段；rect/imageRect 都是内容坐标（已含滚动前原点）。 */
+    struct IntroBlock {
+        enum Kind { Paragraph, Heading, Bullet, Image };
+        Kind kind = Paragraph;
+        QString text;
+        QString url;
+        int level = 0;
+        QRectF rect;
+        QRectF imageRect;
     };
 
     /* 详情页的一行 = 清单「配置」的一项。控件只覆盖当前随包插件用到的档：
@@ -164,6 +198,12 @@ private:
     void SetCategory(int cat);
     void OpenPluginDirectory();
     void Notice(const QString& text, bool err);
+    void StartItemInstall(const Item& it);
+    void EnsurePreviewImages(const Item& it);
+    void SyncImageSpin();
+    void DrawImageLoading(QPainter& p, const QRectF& rect, const QString& text);
+    void OpenImageZoom(const QString& url);
+    void DrawImageZoom(QPainter& p);
 
     int RailWidth() const;
     int ContentTop() const { return 160; }
@@ -172,6 +212,8 @@ private:
     int MaxScroll() const;
     bool IsDetail() const { return !m_detailId.isEmpty(); }
     QVector<int> FeaturedItems() const;
+    int ItemCategory(const Item& item) const;
+    QString CategoryLabel(const Item& item) const;
     QString CategoryTitle(int cat) const;
     QString CategorySubtitle(int cat) const;
     QString TypeLabel(const QString& type) const;
@@ -192,6 +234,9 @@ private:
     void DrawHeader(QPainter& p);
     void DrawGridContent(QPainter& p);
     void DrawDetailContent(QPainter& p);
+    int BuildIntroBlocks(const QString& text, int errH);
+    void DrawIntroBlocks(QPainter& p);
+    void DrawPreviewSection(QPainter& p, const Item& it);
     void DrawScrollbar(QPainter& p);
     void DrawNotice(QPainter& p);
 
@@ -212,6 +257,8 @@ private:
     void DrawCardHeader(QPainter& p, const QRectF& card, const QString& title,
                         const QString& subtitle, int count);
     void DrawRow(QPainter& p, const RowHit& row, const Item& item);
+    QRectF DrawSourceBadge(QPainter& p, const QPointF& topLeft, bool official, int px = 10);
+    QSizeF SourceBadgeSize(bool official, int px = 10) const;
     void DrawSwitch(QPainter& p, const QRectF& track, bool on, bool hot);
 
     QLineEdit* m_search = nullptr;
@@ -226,7 +273,7 @@ private:
     QVector<RowHit> m_rows;
     QVector<QRectF> m_navRects;
 
-    int m_cat = CatAll;
+    int m_cat = CatAvailable;
     QString m_searchText;
     QString m_detailId;
     int m_detailItem = -1;
@@ -259,11 +306,33 @@ private:
     QRectF m_summaryRect;
     QRectF m_featuredCard;
     QRectF m_allCard;
+    QRectF m_retryRect;      /* 商城目录加载失败时的「重新加载」按钮 */
     QRectF m_detailCard;
     QRectF m_detailSwitchRect;
+    QRectF m_detailInstallRect;
     QRectF m_detailUninstallRect;
     QRectF m_overviewCard;
+    QRectF m_overviewToggleRect; /* 概述标题行点击区：已安装默认收起，点这一行展开/收起 */
+    QString m_overviewFor;       /* 当前展开状态对应的插件 id；换插件时按是否已安装重置 */
+    bool m_overviewOpen = true;  /* true = 展开；已安装插件进入详情页默认 false（收起） */
+    bool m_overviewWasInstalled = false; /* 安装完成从远程条目变成本机条目时自动收起概述 */
+    QVector<IntroBlock> m_introBlocks;
+    QVector<QRectF> m_introImageRects;
+    QStringList m_introImageUrls;
+    QRectF m_previewCard;
+    QVector<QRectF> m_previewRects;
+    QStringList m_previewKeys;   /* 与 m_previewRects 同序：img:<url> / vid:<url> */
     QRectF m_infoCard;
+    int m_infoRows = 6;
+    XjsLightbox m_lightbox;   /* 详情页配图/预览图点击后的窗内放大灯箱（不跳浏览器） */
+    int m_zoomRot = 0;        /* 灯箱当前旋转角度（0/90/180/270），随灯箱开关重置 */
+
+    QHash<QString, QPixmap> m_imgCache;
+    QSet<QString> m_imgLoading;
+    QSet<QString> m_imgFailed;
+    QNetworkAccessManager* m_imgNam = nullptr;
+    QTimer* m_imgSpinTimer = nullptr;
+    int m_imgSpinPhase = 0;   /* 0..23：旋转圈、流光带、省略点共用的一套节拍 */
 
     int m_hoverNav = -1;
     int m_hoverRow = -1;
@@ -275,12 +344,16 @@ private:
     bool m_hoverCrumb = false;
     bool m_hoverOpenDir = false;
     bool m_hoverSummaryLink = false;
+    bool m_hoverRetry = false;
     bool m_hoverClear = false;
     bool m_searchClearPressed = false;  // 搜索框是 QLineEdit，× 的按下/松开被它收走；由 eventFilter 拦截并回放
     bool m_hoverNoticeClose = false;
     bool m_hoverSb = false;
     bool m_hoverDetailSwitch = false;
+    bool m_hoverDetailInstall = false;
     bool m_hoverDetailUninstall = false;
+    bool m_hoverIntroImg = false;
+    bool m_hoverOverviewToggle = false;
     bool m_searchFocused = false;
 
     PressKind m_pressKind = PressNone;
