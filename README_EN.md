@@ -42,6 +42,23 @@ One shared codebase for Windows / Linux / macOS · search-as-you-type · full-di
 | **Stable, private, cross-platform** | Indexing, searching, and parsing all run locally with no internet dependency; one C++20 + Qt 6 codebase for Windows, Linux, and macOS with a fully custom-drawn UI, multi-window support, and six UI languages. |
 | **Free, no strings attached** | Every feature is free to use, with no ads, no in-app purchases, and no license to buy; source is available under MIT + NO CLAUDE (MITNC-1.0). |
 
+## ⚡ Benchmarks
+
+> Measured in a standalone engine process without UI rendering. Test environment: AMD Ryzen 7 7700 (8 cores / 16 threads), 32 GB RAM, Windows 11; real index 168.32 MiB with 6,413,892 records. See [engine benchmarks](https://github.com/Winlpl/xunjieso#benchmarks) for the full breakdown and methodology.
+
+| Metric | Measured |
+|---|---:|
+| First-time indexing (full drive D via NTFS MFT, administrator) | **5.81 s / 2,598,901 entries** (about 447k entries/s) |
+| Index load | **0.82–1.08 s** |
+| Resident memory (engine-reported / process private) | **409.90 MiB / 426.50 MiB** |
+| Exact filename `README.md` | **19 ms** (6,517 hits) |
+| Middle fuzzy `*报告*` | **8 ms** (183 hits) |
+| Regex `\.exe$` | **27 ms** (25,920 hits) |
+| Pinyin `baogao` / `bg` | **18 ms / 17 ms** |
+| Full result `*` (6.41 million rows) | query **47 ms**; all IDs **3.3 ms**; all paths **2.31 s** |
+| Incremental sync (USN new file) | **15–124 ms to DB / 14–234 ms searchable** |
+| Idle CPU (16 logical CPUs, whole machine) | **about 0.02%–0.03%** |
+
 ## 🖼️ Gallery
 
 | Grouped results + pie chart | Content search + hit snippets |
@@ -84,7 +101,7 @@ Treat the search box like a chat box: type `@` and describe what you need in pla
 - **Search as you type** — results appear while typing, with no debounce delay; multiple windows, tray residency, and double-Ctrl global summon.
 - **Five search modes** — Wildcard (keywords with built-in pinyin initials/full pinyin), Regex (PCRE2), SQL (PostgreSQL syntax, read-only SELECT), Lua filter, and Lua execute; custom modes can be saved.
 - **Condition chips** — `@分类:`, `@文件名:`, `@扩展名:`, `@路径:`, `@修改时间:`, `@大小:`, `@属性:`, `@文件内容:`, `@排序:`, `@分组:`, and `@统计:` combine freely with normal keywords; chips can be appended, edited, and removed.
-- **Content search** — `@文件内容:` finds text inside documents with highlighted snippets and line numbers; the preview pane follows the match without opening files one by one.
+- **Content search** — `@文件内容:` searches inside plain text and Office documents (`docx` / `xlsx` / `pptx` plus legacy `doc` / `xls` / `ppt`), with highlighted snippets and line numbers; the preview pane follows the match without opening files one by one.
 - **Instant preview** — the preview pane handles images, plain text, Markdown, the first page of PDFs, video first frames, audio tags and cover art, and file properties, with a lightbox view and quick toggle.
 - **Search helpers** — search history and input cache, aliases and ratings, common places, quick filters, saved searches, category sidebar filters, multi-column sorting, virtual scrolling, and multi-select batch operations.
 
