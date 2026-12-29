@@ -477,7 +477,7 @@ private:
     int     appearPos = 0;
     int     createFill = 0;             /* 新窗口初始搜索词: 0 清空 / 1 指定关键词 / 2 上一次搜索的词 */
     QString createKeyword;
-    int     readLimitMB = 2;
+    int     readLimitMB = 5;
     QString hotkey = QStringLiteral("Ctrl + Alt + W");
     int     hotkeyMod = 0;
     int     hotkeyVk = 0;

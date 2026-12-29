@@ -26,6 +26,7 @@ struct MarketPlugin {
     QString name;
     QString version;
     QString author;
+    QString category;    // 服务端分类白名单（AI 与自动化 / 预览与图表 / 侧边栏 / 文件与磁盘 / 搜索与连接）
     QString desc;
     QString detail;      // 可选「详情」长说明（空 = 详情页沿用简介）
     QStringList shots;   // 可选「截图」图片地址（已解析为 http(s) 绝对地址）

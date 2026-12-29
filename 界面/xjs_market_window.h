@@ -105,6 +105,7 @@ private:
         QString name;
         QString version;
         QString author;
+        QString category;         /* 服务端返回的分类名；离线/旧数据为空时回退本地能力/ID 归类 */
         QString desc;
         QString detail;
         QStringList shots;
@@ -122,6 +123,9 @@ private:
         bool official = false;    /* 官方签名校验通过：显示「官方」徽标，否则显示「第三方」 */
         bool updateAvailable = false; /* 本机条目：插件商城有更新版本，展示「更新」按钮 */
         QString updateVersion;    /* 商城最新版本（仅 updateAvailable 时有效） */
+        bool updateOfficial = false;     /* 商城新版本的来源：官方签名 */
+        bool updateSourceChanged = false; /* 商城新版本的来源或作者与当前已安装版本不同 */
+        QString updateAuthor;    /* 商城新版本的作者（用于来源变化提示） */
         bool installing = false;  /* 条目正在下载/安装（远程条目）或热更新（本机条目） */
         QString installPhase;     /* download / verify / extract */
         int installPercent = -1;  /* 0..100；-1 = 总量未知 */

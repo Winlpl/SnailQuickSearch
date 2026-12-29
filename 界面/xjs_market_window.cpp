@@ -697,7 +697,14 @@ void XjsMarketWindow::Reload() {
                本机清单那套偏技术的旧简介；离线或无目录数据时自然回退到本机清单。 */
             if (!p.name.isEmpty()) local.name = p.name;
             if (!p.desc.isEmpty()) local.desc = p.desc;
+            const QString installedAuthor = local.author;
+            local.updateSourceChanged = (local.official != p.official) ||
+                                        (!installedAuthor.isEmpty() && !p.author.isEmpty() &&
+                                         installedAuthor != p.author);
+            local.updateOfficial = p.official;
+            local.updateAuthor = p.author;
             if (!p.author.isEmpty()) local.author = p.author;
+            local.category = p.category;
             local.detail = p.detail;
             local.shots = p.shots;
             local.videoUrl = p.videoUrl;
@@ -719,6 +726,7 @@ void XjsMarketWindow::Reload() {
         it.name = p.name.isEmpty() ? p.id : p.name;
         it.version = p.version;
         it.author = p.author;
+        it.category = p.category;
         it.desc = p.desc;
         it.detail = p.detail;
         it.shots = p.shots;
@@ -842,6 +850,12 @@ QVector<int> XjsMarketWindow::FeaturedItems() const {
 }
 
 int XjsMarketWindow::ItemCategory(const Item& item) const {
+    // 服务端分类优先：官网与客户端使用同一套白名单，新增第三方插件也能自动归类。
+    if (item.category == QStringLiteral("AI 与自动化")) return CatAI;
+    if (item.category == QStringLiteral("预览与图表")) return CatPreview;
+    if (item.category == QStringLiteral("侧边栏")) return CatSidebar;
+    if (item.category == QStringLiteral("文件与磁盘")) return CatFiles;
+    if (item.category == QStringLiteral("搜索与连接")) return CatSearch;
     const QString& id = item.id;
     if (id == QLatin1String("ai-assistant") || id == QLatin1String("mcp-service"))
         return CatAI;
@@ -1996,9 +2010,24 @@ void XjsMarketWindow::StartItemInstall(const Item& it) {
         const QString verTo = it.updateVersion.isEmpty() ? QStringLiteral("最新版本")
                                                           : QStringLiteral("v") + it.updateVersion;
         box.setText(QStringLiteral("把“%1”从 %2 更新到 %3？").arg(it.name, verFrom, verTo));
-        box.setInformativeText(QStringLiteral(
+        QString info = QStringLiteral(
             "更新时会在后台下载并校验新版本，完成后插件自动换成新版并恢复原来的启用状态，"
-            "不需要退出蜗牛快搜；配置和个人数据都会保留。"));
+            "不需要退出蜗牛快搜；配置和个人数据都会保留。");
+        if (it.updateSourceChanged) {
+            const QString oldSrc = it.official ? QStringLiteral("官方") : QStringLiteral("第三方");
+            const QString newSrc = it.updateOfficial ? QStringLiteral("官方") : QStringLiteral("第三方");
+            if (it.official != it.updateOfficial) {
+                info += QStringLiteral("\n\n注意：商城中的新版本来源为「%1」，与当前已安装版本的「%2」不同；"
+                                       "更新后来源标识会变为「%1」。")
+                            .arg(newSrc, oldSrc);
+            } else {
+                info += QStringLiteral("\n\n注意：商城中的新版本作者为「%1」，与当前已安装版本的作者不同，"
+                                       "请确认来源可信后再更新。")
+                            .arg(it.updateAuthor.isEmpty() ? QStringLiteral("未知") : it.updateAuthor);
+            }
+            if (it.official && !it.updateOfficial) box.setIcon(QMessageBox::Warning);
+        }
+        box.setInformativeText(info);
         QAbstractButton* goBtn = box.addButton(QStringLiteral("立即更新"), QMessageBox::AcceptRole);
         QAbstractButton* laterBtn = box.addButton(QStringLiteral("暂不更新"), QMessageBox::RejectRole);
         box.setDefaultButton(qobject_cast<QPushButton*>(laterBtn));
@@ -2455,6 +2484,12 @@ QJsonObject XjsMarketWindow::UiLayout() {
             o.insert(QStringLiteral("官方"), dit.official);
             o.insert(QStringLiteral("来源"), dit.official ? QStringLiteral("官方")
                                                            : QStringLiteral("第三方"));
+            o.insert(QStringLiteral("插件分类"), CategoryLabel(dit));
+            if (dit.updateAvailable) {
+                o.insert(QStringLiteral("新版官方"), dit.updateOfficial);
+                o.insert(QStringLiteral("来源变化"), dit.updateSourceChanged);
+                o.insert(QStringLiteral("新版作者"), dit.updateAuthor);
+            }
         }
     }
     if (!m_searchText.isEmpty()) o.insert(QStringLiteral("搜索"), m_searchText);

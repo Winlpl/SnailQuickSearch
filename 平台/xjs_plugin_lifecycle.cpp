@@ -135,14 +135,15 @@ QSharedPointer<PluginEntry> ScanPluginDirectory(const QFileInfo& di, const QJson
            无签名、签名被改或文件被替换一律按第三方插件显示。 */
         e->official = VerifyOfficialPluginDir(e->dir, e->id, e->version);
     }
-    /* 启用表：mcp-service / 空间地图 / SQL 生成器 / 批量重命名 / 磁盘活动 + 默认侧栏的四个分组来源
-       （常用位置 / 磁盘卷 / 文件类型 / 快捷条件）默认开，其余默认关；侧栏没展开时这些分组
-       不占界面，展开即得默认布局。 */
+    /* 启用表：mcp-service / 空间地图 / SQL 生成器 / 批量重命名 / 磁盘活动 / 媒体预览
+       + 默认侧栏的四个分组来源（常用位置 / 磁盘卷 / 文件类型 / 快捷条件）默认开，
+       其余默认关；侧栏没展开时这些分组不占界面，展开即得默认布局。 */
     bool enabled = (e->id == QLatin1String("mcp-service") ||
                     e->id == QLatin1String("space-map") ||
                     e->id == QLatin1String("sql-generator") ||
                     e->id == QLatin1String("batch-rename") ||
                     e->id == QLatin1String("disk-activity") ||
+                    e->id == QLatin1String("media-preview") ||
                     e->id == QLatin1String("common-places") ||
                     e->id == QLatin1String("volumes") ||
                     e->id == QLatin1String("type-stats") ||

@@ -1954,6 +1954,29 @@ void XjsSettingsWindow::LoadState() {
     readRules("白名单规则", whiteRules);
     readRules("黑名单规则", blackRules);
     m_readStored = o.contains(QStringLiteral("白名单规则"));
+    /* 旧版存档白名单只有文档/纯文本等旧默认组，不含 Office 文档；升级后首次载入补上
+       引擎默认的 Office 抽取组（与 xunjieso/存储/文件读取限制.cpp 的默认白名单同口径），
+       保存时写 "白名单迁移版本" 防止用户删掉后再次自动加回。 */
+    if (m_readStored && o.value(QStringLiteral("白名单迁移版本")).toInt(0) < 1) {
+        bool 已含Office = false;
+        for (const ReadRule& r : whiteRules) {
+            if (r.pattern.contains(QStringLiteral("*.docx")) || r.pattern.contains(QStringLiteral("*.xlsx")) ||
+                r.pattern.contains(QStringLiteral("*.pptx"))) {
+                已含Office = true;
+                break;
+            }
+        }
+        if (!已含Office) {
+            ReadRule 办公;
+            办公.pattern = QStringLiteral(
+                "*.doc;*.dot;*.docx;*.docm;*.dotx;*.dotm;*.xls;*.xlt;*.xlsx;*.xlsm;*.xltx;*.xltm;"
+                "*.ppt;*.pot;*.pptx;*.pptm;*.potx;*.potm");
+            办公.note = QStringLiteral("Office 文档（抽取正文）");
+            办公.sizeMB = 0;
+            whiteRules.push_back(办公);
+            m_readStored = true;   /* ApplyState 把补齐后的白名单下发给引擎 */
+        }
+    }
 
     /* 旧配置迁移：macOS/Linux 早期启动时把引擎的 Windows 默认黑名单原样写进了
        qt_settings.json（55 条 `*:\\Windows\\...`）。引擎现在按平台给默认值，但老配置
@@ -2091,6 +2114,7 @@ void XjsSettingsWindow::SaveState() {
     };
     saveRules("白名单规则", whiteRules);
     saveRules("黑名单规则", blackRules);
+    o.insert(QStringLiteral("白名单迁移版本"), 1);
 #if defined(Q_OS_WIN)
     o.insert(QStringLiteral("规则平台"), QStringLiteral("windows"));
 #elif defined(Q_OS_MACOS)

@@ -35,7 +35,11 @@
     },
     {
       "标识": "quick-filters",
-      "启用": false
+      "启用": true
+    },
+    {
+      "标识": "media-preview",
+      "启用": true
     },
     {
       "标识": "saved-searches",

@@ -1,8 +1,10 @@
 /*
  * media_backend_win.cpp — Windows 媒体播放后端（系统 Media Foundation Media Engine）
  *
- * 纯帧服务器模式：不建播放窗口，引擎软解并把缩放/信箱后的 BGRA 帧交给 WIC 位图，
- * 本后端只做像素拷贝到 QImage，界面层用普通 QWidget 绘制；音频由引擎直接输出。
+ * 纯帧服务器模式：不建播放窗口，引擎软解并把 BGRA 帧交给 WIC 位图，
+ * 本后端做像素拷贝到 QImage；放大显示时引擎只按原生分辨率 1:1 出帧，再由本后端的
+ * Lanczos-3 重采样到显示尺寸（引擎自带的 TransferVideoFrame 缩放只有双线性级，略放大
+ * 时录屏小字会明显发虚）。界面层用普通 QWidget 绘制；音频由引擎直接输出。
  * 该路径沿用旧宿主验证过的零 D3D 方案，避免驱动线程/显存常驻。
  */
 #undef WINVER
@@ -34,8 +36,8 @@
 #include <vector>
 
 namespace {
-constexpr int kFrameCapW = 1280;
-constexpr int kFrameCapH = 720;
+constexpr int kFrameCapW = 1920;
+constexpr int kFrameCapH = 1080;
 constexpr ULONGLONG kLoadTimeoutMs = 15000;
 
 enum : unsigned {
@@ -114,6 +116,122 @@ void ReleaseMf() {
         g_mfUp = false;
     }
 }
+
+/* 高质上采样（Lanczos-3，可分离 6 抽头）。MF 的 TransferVideoFrame 缩放只有双线性级：
+   960×600 的录屏小字放大到最大化/全屏尺寸时明显发虚（比第三方播放器糊）。
+   放大路径改为 MF 按原生分辨率 1:1 取帧，再由这里重采样到显示尺寸。 */
+class LanczosUpscaler {
+public:
+    /* 把 src 放大到 dw×dh 写进 dst；尺寸不变时直接拷贝。返回是否成功。 */
+    bool upscaleInto(const QImage& src, int dw, int dh, QImage& dst) {
+        if (src.isNull() || dw <= 0 || dh <= 0) return false;
+        const int sw = src.width(), sh = src.height();
+        if (sw == dw && sh == dh) { dst = src; return true; }
+        if (sw != m_sw || sh != m_sh || dw != m_dw || dh != m_dh) build(sw, sh, dw, dh);
+        if (dst.width() != dw || dst.height() != dh) dst = QImage(dw, dh, QImage::Format_ARGB32);
+        if (dst.isNull() || m_x.empty() || m_y.empty()) return false;
+
+        for (int y = 0; y < sh; ++y) {
+            const uchar* srow = src.constScanLine(y);
+            uchar* trow = m_tmp.data() + static_cast<size_t>(y) * dw * 4;
+            for (int x = 0; x < dw; ++x) {
+                const Tap& t = m_x[static_cast<size_t>(x)];
+                const uchar* p0 = srow + t.off[0];
+                const uchar* p1 = srow + t.off[1];
+                const uchar* p2 = srow + t.off[2];
+                const uchar* p3 = srow + t.off[3];
+                const uchar* p4 = srow + t.off[4];
+                const uchar* p5 = srow + t.off[5];
+                const float w0 = t.w[0], w1 = t.w[1], w2 = t.w[2];
+                const float w3 = t.w[3], w4 = t.w[4], w5 = t.w[5];
+                uchar* d = trow + static_cast<size_t>(x) * 4;
+                d[0] = ToByte(p0[0] * w0 + p1[0] * w1 + p2[0] * w2 +
+                              p3[0] * w3 + p4[0] * w4 + p5[0] * w5);
+                d[1] = ToByte(p0[1] * w0 + p1[1] * w1 + p2[1] * w2 +
+                              p3[1] * w3 + p4[1] * w4 + p5[1] * w5);
+                d[2] = ToByte(p0[2] * w0 + p1[2] * w1 + p2[2] * w2 +
+                              p3[2] * w3 + p4[2] * w4 + p5[2] * w5);
+                d[3] = 255;
+            }
+        }
+        for (int y = 0; y < dh; ++y) {
+            const Tap& t = m_y[static_cast<size_t>(y)];
+            const uchar* r0 = m_tmp.data() + t.off[0];
+            const uchar* r1 = m_tmp.data() + t.off[1];
+            const uchar* r2 = m_tmp.data() + t.off[2];
+            const uchar* r3 = m_tmp.data() + t.off[3];
+            const uchar* r4 = m_tmp.data() + t.off[4];
+            const uchar* r5 = m_tmp.data() + t.off[5];
+            const float w0 = t.w[0], w1 = t.w[1], w2 = t.w[2];
+            const float w3 = t.w[3], w4 = t.w[4], w5 = t.w[5];
+            uchar* orow = dst.scanLine(y);
+            for (int x = 0; x < dw; ++x) {
+                const size_t o = static_cast<size_t>(x) * 4;
+                uchar* d = orow + o;
+                d[0] = ToByte(r0[o] * w0 + r1[o] * w1 + r2[o] * w2 +
+                              r3[o] * w3 + r4[o] * w4 + r5[o] * w5);
+                d[1] = ToByte(r0[o + 1] * w0 + r1[o + 1] * w1 + r2[o + 1] * w2 +
+                              r3[o + 1] * w3 + r4[o + 1] * w4 + r5[o + 1] * w5);
+                d[2] = ToByte(r0[o + 2] * w0 + r1[o + 2] * w1 + r2[o + 2] * w2 +
+                              r3[o + 2] * w3 + r4[o + 2] * w4 + r5[o + 2] * w5);
+                d[3] = 255;
+            }
+        }
+        return true;
+    }
+
+private:
+    struct Tap { int off[6]; float w[6]; };
+    static double Kernel(double x) {
+        constexpr double kPi = 3.14159265358979323846;
+        constexpr double kA = 3.0;
+        if (x <= -kA || x >= kA) return 0.0;
+        if (std::abs(x) < 1e-9) return 1.0;
+        const double p = kPi * x;
+        return (std::sin(p) / p) * (std::sin(p / kA) / (p / kA));
+    }
+    static uchar ToByte(float v) {
+        const int i = static_cast<int>(v + 0.5f);
+        return static_cast<uchar>(i < 0 ? 0 : (i > 255 ? 255 : i));
+    }
+    void build(int sw, int sh, int dw, int dh) {
+        m_sw = sw; m_sh = sh; m_dw = dw; m_dh = dh;
+        m_x.assign(static_cast<size_t>(dw), Tap{});
+        m_y.assign(static_cast<size_t>(dh), Tap{});
+        const double sx = static_cast<double>(sw) / dw;
+        const double sy = static_cast<double>(sh) / dh;
+        for (int i = 0; i < dw; ++i) {
+            const double c = (i + 0.5) * sx - 0.5;
+            const int base = static_cast<int>(std::floor(c)) - 2;
+            double sum = 0.0, w[6];
+            for (int k = 0; k < 6; ++k) { w[k] = Kernel(c - (base + k)); sum += w[k]; }
+            if (std::abs(sum) < 1e-12) sum = 1.0;
+            Tap& t = m_x[static_cast<size_t>(i)];
+            for (int k = 0; k < 6; ++k) {
+                t.off[k] = std::clamp(base + k, 0, sw - 1) * 4;
+                t.w[k] = static_cast<float>(w[k] / sum);
+            }
+        }
+        for (int i = 0; i < dh; ++i) {
+            const double c = (i + 0.5) * sy - 0.5;
+            const int base = static_cast<int>(std::floor(c)) - 2;
+            double sum = 0.0, w[6];
+            for (int k = 0; k < 6; ++k) { w[k] = Kernel(c - (base + k)); sum += w[k]; }
+            if (std::abs(sum) < 1e-12) sum = 1.0;
+            Tap& t = m_y[static_cast<size_t>(i)];
+            for (int k = 0; k < 6; ++k) {
+                t.off[k] = std::clamp(base + k, 0, sh - 1) * dw * 4;
+                t.w[k] = static_cast<float>(w[k] / sum);
+            }
+        }
+        m_tmp.resize(static_cast<size_t>(sh) * dw * 4);
+    }
+
+    int m_sw = 0, m_sh = 0, m_dw = 0, m_dh = 0;
+    std::vector<Tap> m_x;
+    std::vector<Tap> m_y;
+    std::vector<uchar> m_tmp;
+};
 
 class WinMediaBackend : public MediaBackend {
 public:
@@ -330,19 +448,21 @@ public:
             int cw = m_dispW > 0 ? m_dispW : 640;
             int ch = m_dispH > 0 ? m_dispH : 360;
             CapFrameSize(cw, ch);
-            if (!m_state.playing && std::abs(m_frameW - cw) > 3) {
+            const FramePlan plan = PlanFrame(cw, ch);
+            if (!m_state.playing &&
+                (std::abs(m_frameW - plan.mfW) > 3 || std::abs(m_frameH - plan.mfH) > 3)) {
                 m_wantPoster = true;
                 m_posterTries = 0;
             }
             LONGLONG pts = 0;
             bool pulled = false;
             const HRESULT hr = m_eng->OnVideoStreamTick(&pts);
-            if (hr == S_OK) pulled = PullFrame(cw, ch);
+            if (hr == S_OK) pulled = PullFrame(plan);
             if (!pulled && m_wantPoster &&
                 m_eng->GetReadyState() >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA &&
                 m_posterTries < 250) {
                 ++m_posterTries;
-                pulled = PullFrame(cw, ch);
+                pulled = PullFrame(plan);
                 if (pulled) m_wantPoster = false;
             } else if (pulled) {
                 m_wantPoster = false;
@@ -426,7 +546,38 @@ private:
         return true;
     }
 
-    bool PullFrame(int w, int h) {
+    struct FramePlan { int mfW = 0, mfH = 0, outW = 0, outH = 0; bool upscale = false; };
+
+    /* 决定这一帧怎么出：需要放大时让 MF 按原生分辨率 1:1 取帧（mf = 原生，避免它自带的
+       双线性缩放把字放大糊），再由 LanczosUpscaler 重采样到按原片比例 fit 后的显示尺寸
+       （out）；不放大时沿用 MF 按显示尺寸信箱出帧（缩小质量够用，也省一次重采样）。 */
+    FramePlan PlanFrame(int cw, int ch) const {
+        FramePlan p;
+        p.mfW = p.outW = cw;
+        p.mfH = p.outH = ch;
+        if (m_state.videoW <= 0 || m_state.videoH <= 0 || cw <= 0 || ch <= 0) return p;
+        int tw = cw, th = ch;
+        if (1LL * cw * m_state.videoH <= 1LL * ch * m_state.videoW) {
+            th = std::max(1, static_cast<int>(std::llround(
+                                 static_cast<double>(cw) * m_state.videoH / m_state.videoW)));
+        } else {
+            tw = std::max(1, static_cast<int>(std::llround(
+                                 static_cast<double>(ch) * m_state.videoW / m_state.videoH)));
+        }
+        if (tw > m_state.videoW || th > m_state.videoH) {
+            int sw = m_state.videoW, sh = m_state.videoH;
+            CapFrameSize(sw, sh);
+            p.mfW = sw;
+            p.mfH = sh;
+            p.outW = tw;
+            p.outH = th;
+            p.upscale = (tw > sw || th > sh);
+        }
+        return p;
+    }
+
+    bool PullFrame(const FramePlan& plan) {
+        const int w = plan.mfW, h = plan.mfH;
         if (!m_eng || w <= 0 || h <= 0) return false;
         if (!EnsureFrameTarget(w, h) || !m_frameBmp) return false;
         MFVideoNormalizedRect src = {0, 0, 1, 1};
@@ -458,7 +609,14 @@ private:
                     std::memcpy(img.scanLine(y), ptr + static_cast<size_t>(y) * stride,
                                 static_cast<size_t>(rowBytes));
                 }
-                m_state.frame = img;
+                if (plan.upscale) {
+                    if (!m_scaler.upscaleInto(img, plan.outW, plan.outH, m_scaled)) {
+                        m_scaled = img;
+                    }
+                    m_state.frame = m_scaled;
+                } else {
+                    m_state.frame = img;
+                }
                 ++m_state.frameSerial;
                 ok = true;
             }
@@ -696,6 +854,8 @@ private:
     double m_specNewestT = 0.0;     /* FIFO 尾之后的文件时间（秒） */
     IWICImagingFactory* m_wic = nullptr;
     IWICBitmap* m_frameBmp = nullptr;
+    LanczosUpscaler m_scaler;
+    QImage m_scaled;
     bool m_pbgra = false;
     bool m_holdingMf = false;
     bool m_muted = false;
