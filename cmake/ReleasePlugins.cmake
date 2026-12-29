@@ -1,11 +1,16 @@
-# 发布包插件白名单（三平台统一，2026-12-28 用户口径）。
-# 发布包 plugins/ 只允许自带这 4 个插件：批量重命名 / LUA 图表 / 文件类型统计 / AI 助手。
+# 发布包插件白名单（三平台统一，2026-12-29 用户口径）。
+# 发布包 plugins/ 允许自带这 8 个插件：批量重命名 / LUA 图表 / 文件类型统计 / AI 助手 /
+# 媒体预览 / 常用位置 / 磁盘卷 / 快捷条件。
 # 其余插件一律不准打包进发布包，用户需要时由插件商城在线安装。
 set(XJS_RELEASE_PLUGIN_IDS
     batch-rename
     lua-chart
     type-stats
-    ai-assistant)
+    ai-assistant
+    media-preview
+    common-places
+    volumes
+    quick-filters)
 
 # 用法（stage 打包/压缩前瘦身 + 校验；VERIFY_ONLY=ON 时只校验不改文件）：
 #   cmake -DSTAGE=<stage 根目录> -P cmake/ReleasePlugins.cmake

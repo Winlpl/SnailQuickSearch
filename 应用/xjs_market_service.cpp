@@ -208,6 +208,7 @@ void PluginMarketService::RefreshCatalog() {
             if (p.name.isEmpty()) p.name = p.id;
             p.version = it.value(QStringLiteral("版本")).toString().trimmed();
             p.author = it.value(QStringLiteral("作者")).toString().trimmed();
+            p.category = it.value(QStringLiteral("分类")).toString().trimmed();
             p.desc = it.value(QStringLiteral("简介")).toString().trimmed();
             p.detail = ResolveDetailMedia(base, it.value(QStringLiteral("详情")).toString().trimmed());
             const QJsonValue shotsValue = it.value(QStringLiteral("截图"));

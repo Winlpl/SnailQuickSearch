@@ -616,8 +616,21 @@ public:
         updateDisplaySize();
         update();
     }
+    /* 视频帧按原生像素 1:1 显示的门槛：显示区只比原片大一点（≤1.25×）时，
+       让后端按原生分辨率出帧、画面居中 1:1 呈现，录屏文字保持锐利；
+       需要明显放大（大屏全屏 / 低清小视频铺满面板）仍按显示尺寸出帧铺满。 */
+    static constexpr double kNativeUpscaleMax = 1.25;
+    bool PreferNativeVideoPixels(const QRectF& area) const {
+        if (!m_state.hasVideo || m_state.videoW <= 0 || m_state.videoH <= 0) return false;
+        const qreal dpr = devicePixelRatioF();
+        const double f = std::min(area.width() * dpr / m_state.videoW,
+                                  area.height() * dpr / m_state.videoH);
+        return f > 1.0 && f <= kNativeUpscaleMax;
+    }
     void SetState(const MediaState& st) {
         const bool wasBand = ShowSpecBand();
+        const bool geoChanged = m_state.hasVideo != st.hasVideo ||
+                                m_state.videoW != st.videoW || m_state.videoH != st.videoH;
         const bool changed = m_state.frameSerial != st.frameSerial ||
                              m_state.hasVideo != st.hasVideo ||
                              m_state.playing != st.playing ||
@@ -627,6 +640,8 @@ public:
                              m_state.error != st.error ||
                              m_state.frame.size() != st.frame.size();
         m_state = st;
+        /* 原片尺寸/有无画面变化会改变“按原生像素还是按显示尺寸出帧”的判定，重报一次。 */
+        if (geoChanged) updateDisplaySize();
         if (m_scrubbing && (st.hasVideo || st.loading || st.failed || st.duration <= 0.0)) {
             m_scrubbing = false;
             m_armArmed = false;
@@ -681,8 +696,14 @@ protected:
         const QRectF c = ContentRect();
         if (c.width() < 8 || c.height() < 8) return;
         const qreal dpr = devicePixelRatioF();
-        const int pw = std::max(2, qRound(c.width() * dpr));
-        const int ph = std::max(2, qRound(c.height() * dpr));
+        int pw = std::max(2, qRound(c.width() * dpr));
+        int ph = std::max(2, qRound(c.height() * dpr));
+        /* 显示区只比原片略大：别让后端先放大再贴图（放大后的帧再 1:1 画出来文字会糊），
+           直接按原生分辨率要帧，绘制层 1:1 居中留边。 */
+        if (PreferNativeVideoPixels(c)) {
+            pw = m_state.videoW;
+            ph = m_state.videoH;
+        }
         if (pw != m_lastPw || ph != m_lastPh) {
             m_lastPw = pw;
             m_lastPh = ph;
@@ -827,11 +848,12 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
-        /* 连续播放时每 40ms 重绘一帧：Xvfb/软件渲染下平滑缩放 440x248 图像要耗时
-           上百毫秒，会把事件循环拖到 10fps 以下，导致画面严重落后于进度条；
-           播放中改为快速绘制，暂停海报仍走平滑缩放。 */
-        p.setRenderHint(QPainter::SmoothPixmapTransform,
-                        !(m_state.playing && m_state.hasVideo));
+        /* 始终允许平滑缩放：常态预览里帧位图尺寸 == 绘制区（后端按显示尺寸回写帧目标），
+           走 1:1 直贴、不平滑也不慢；窗口全屏 / 拖宽预览后显示区只比原片略大时，后端改按
+           原生分辨率出帧、这里居中 1:1 呈现（见 PreferNativeVideoPixels）；只有屏幕全屏等
+           需要明显放大的场景才真正重采样，用平滑避免最近邻锯齿马赛克
+           （Xvfb 软件渲染的慢只在真正缩放时才会碰到）。 */
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
         p.fillRect(rect(), m_fullscreen ? QColor(0, 0, 0) : m_skin.panel);
         const QRectF card = ContentRect();
         if (card.width() < 4 || card.height() < 4) return;
@@ -867,8 +889,13 @@ protected:
         if (m_state.hasVideo) {
             if (!m_state.frame.isNull()) {
                 const QSizeF fs = m_state.frame.size();
-                const qreal scale = std::min(card.width() / fs.width(), card.height() / fs.height());
-                const QSizeF dst(fs.width() * scale, fs.height() * scale);
+                const qreal dpr = devicePixelRatioF();
+                /* 帧位图是物理像素：换算成逻辑尺寸再求缩放；原生帧（PreferNative）封顶 1:1，
+                   不再向上重采样——略放大场景宁可靠黑边居中，文字才不糊。 */
+                const QSizeF base(fs.width() / dpr, fs.height() / dpr);
+                qreal scale = std::min(card.width() / base.width(), card.height() / base.height());
+                if (PreferNativeVideoPixels(card)) scale = std::min<qreal>(scale, 1.0);
+                const QSizeF dst(base.width() * scale, base.height() * scale);
                 const QRectF dr(card.center().x() - dst.width() / 2.0,
                                 card.center().y() - dst.height() / 2.0,
                                 dst.width(), dst.height());
